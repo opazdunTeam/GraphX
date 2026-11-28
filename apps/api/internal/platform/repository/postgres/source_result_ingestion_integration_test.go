@@ -170,13 +170,18 @@ func TestStoreApplySourceResultExhaustionBecomesUnavailable(t *testing.T) {
 
 	investigationID := uuid.NewString()
 	jobID := uuid.NewString()
+	const lastAttempt = 1
 	seedRunningInvestigation(t, ctx, pool, investigationID, "Exhaust retries")
-	seedSourceResultJob(t, ctx, pool, jobID, investigationID, jobID)
-	if _, err := pool.Exec(ctx, `update source_jobs set max_attempts = 1 where id = $1`, jobID); err != nil {
-		t.Fatalf("set retry limit: %v", err)
+	if _, err := pool.Exec(ctx, `
+		insert into source_jobs (
+			id, investigation_id, source_id, operation, purpose,
+			max_attempts, request_hash, idempotency_key
+		) values ($1, $2, $3, 'search_subject', 'subject_discovery', $4, $5, $6)
+	`, jobID, investigationID, testSourceID, lastAttempt, strings.Repeat("a", 64), jobID); err != nil {
+		t.Fatalf("seed source job on its last attempt: %v", err)
 	}
 
-	result := testSourceResultCommand(jobID, investigationID, 1, uuid.NewString())
+	result := testSourceResultCommand(jobID, investigationID, lastAttempt, uuid.NewString())
 	result.Status = ingestion.ResultStatusRetryWait
 	result.NextAttemptAt = time.Now().UTC().Add(time.Minute)
 	result.Artifacts = nil
@@ -191,11 +196,16 @@ func TestStoreApplySourceResultExhaustionBecomesUnavailable(t *testing.T) {
 	}
 
 	var status string
-	if err := pool.QueryRow(ctx, `select status from source_jobs where id = $1`, jobID).Scan(&status); err != nil {
+	var finished, retryScheduled bool
+	if err := pool.QueryRow(ctx, `
+		select status, finished_at is not null, next_attempt_at is not null
+		from source_jobs
+		where id = $1
+	`, jobID).Scan(&status, &finished, &retryScheduled); err != nil {
 		t.Fatalf("read exhausted job status: %v", err)
 	}
-	if status != string(ingestion.ResultStatusUnavailable) {
-		t.Fatalf("exhausted job status = %q, want unavailable", status)
+	if status != string(ingestion.ResultStatusUnavailable) || !finished || retryScheduled {
+		t.Fatalf("exhausted job = status %q, finished %t, retry scheduled %t", status, finished, retryScheduled)
 	}
 }
 

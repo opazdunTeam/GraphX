@@ -134,6 +134,10 @@ API использует только переменные окружения. �
 
 Файл `.env` сам по себе приложением не читается: значения передаются процессу через shell, Compose или среду запуска. `POSTGRES_DSN` обязателен для API и publisher; publisher также требует `RABBITMQ_URL`. Адрес HTTP-метрик задаётся через `PUBLISHER_METRICS_ADDR`; по умолчанию publisher слушает `127.0.0.1:9091`, endpoint — `/metrics`. Для сбора метрик из другого контейнера задайте доступный только внутри доверенной сети адрес, например `0.0.0.0:9091`. Метрики агрегируются по результату без UUID в labels; OpenMetrics exemplar и структурированный лог события связывают показатель с investigation, job и outbox message. Для локального smoke-запуска можно использовать тестовую PostgreSQL из `docker-compose.test.yaml`. Publisher по умолчанию ищет JSON Schema в `../../contracts/schemas` относительно `apps/api`; путь можно переопределить через `CONTRACTS_SCHEMA_DIR`.
 
+Для запуска API также задаются `S3_ENDPOINT`, `S3_BUCKET_ARTIFACTS`, `S3_ACCESS_KEY` и `S3_SECRET_KEY`. Параметры региона, path style и таймаутов указаны в `.env.example`. `ARTIFACT_MAX_BYTES` ограничивает размер скачиваемого объекта (по умолчанию 100 MiB). На запрос artifact отдельно отводятся `S3_READ_TIMEOUT` на подготовку и проверку и `API_WRITE_TIMEOUT` на отправку ответа.
+
+Для сценария с evidence создайте в MinIO бакет `graphx-local-artifacts` и укажите его же в настройках worker и consumer.
+
 Команды ниже выполняются из корня репозитория после передачи переменных окружения процессу.
 
 ### Windows (PowerShell)
@@ -142,7 +146,13 @@ API использует только переменные окружения. �
 # API
 cd apps/api
 $env:POSTGRES_DSN = "postgres://test_user:test_password@localhost:5433/graphx_test?sslmode=disable"
+$env:S3_ENDPOINT = "http://localhost:9002"
+$env:S3_BUCKET_ARTIFACTS = "graphx-local-artifacts"
+$env:S3_ACCESS_KEY = "test_access"
+$env:S3_SECRET_KEY = "test_secret_password"
 docker compose -f docker-compose.test.yaml up -d --wait
+docker compose -f ../../workers/docker-compose.test.yaml up -d --wait minio-test
+make migrate-up
 go run ./cmd/api
 ```
 
@@ -164,7 +174,13 @@ make check
 # API
 cd apps/api
 export POSTGRES_DSN='postgres://test_user:test_password@localhost:5433/graphx_test?sslmode=disable'
+export S3_ENDPOINT='http://localhost:9002'
+export S3_BUCKET_ARTIFACTS='graphx-local-artifacts'
+export S3_ACCESS_KEY='test_access'
+export S3_SECRET_KEY='test_secret_password'
 docker compose -f docker-compose.test.yaml up -d --wait
+docker compose -f ../../workers/docker-compose.test.yaml up -d --wait minio-test
+make migrate-up
 go run ./cmd/api
 ```
 

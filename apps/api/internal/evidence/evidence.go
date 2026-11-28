@@ -13,6 +13,8 @@ var (
 	ErrArtifactNotFound    = errors.New("artifact not found")
 	ErrArtifactCorrupt     = errors.New("artifact content does not match its registered metadata")
 	ErrArtifactUnavailable = errors.New("artifact content is unavailable")
+	ErrArtifactBusy        = errors.New("artifact download capacity exhausted")
+	ErrArtifactTooLarge    = errors.New("artifact exceeds configured download size limit")
 )
 
 type Reader interface {
@@ -64,7 +66,7 @@ type Artifact struct {
 	ObjectKey   string
 	SHA256      string
 	ByteSize    int64
-	SourceURI   string
+	SourceURI   *string
 	PublishedAt *time.Time
 	RetrievedAt time.Time
 }

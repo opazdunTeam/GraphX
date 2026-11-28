@@ -1,10 +1,13 @@
 package handlers
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
-	"mime"
+	"io"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
@@ -35,14 +38,20 @@ func uuidPointer(id *uuid.UUID) *openapi_types.UUID {
 	return &value
 }
 
-func (h *Handler) writeEvidenceArtifactError(c *gin.Context, err error) {
+func writeEvidenceArtifactError(c *gin.Context, err error) {
 	switch {
 	case errors.Is(err, evidence.ErrArtifactNotFound):
 		utils.WriteProblem(c, http.StatusNotFound, "ARTIFACT_NOT_FOUND",
 			"Artifact not found", "The requested artifact could not be found.")
 	case errors.Is(err, evidence.ErrArtifactCorrupt):
 		utils.WriteProblem(c, http.StatusUnprocessableEntity, "ARTIFACT_CORRUPTED",
-			"Artifact is corrupted", "The stored artifact does not match its registered size or SHA-256.")
+			"Artifact is corrupted", "The registered metadata is invalid or does not match the stored content.")
+	case errors.Is(err, evidence.ErrArtifactTooLarge):
+		utils.WriteProblem(c, http.StatusUnprocessableEntity, "ARTIFACT_TOO_LARGE",
+			"Artifact is too large", "The artifact exceeds the configured download size limit.")
+	case errors.Is(err, evidence.ErrArtifactBusy):
+		utils.WriteProblem(c, http.StatusServiceUnavailable, "ARTIFACT_DOWNLOAD_BUSY",
+			"Artifact download capacity exhausted", "All artifact download slots are in use. Try again later.")
 	case errors.Is(err, evidence.ErrArtifactUnavailable):
 		utils.WriteProblem(c, http.StatusBadGateway, "ARTIFACT_UNAVAILABLE",
 			"Artifact unavailable", "The stored artifact could not be read.")
@@ -57,32 +66,51 @@ func (h *Handler) GetArtifactContent(
 	artifactID generated.ArtifactID,
 	_ generated.GetArtifactContentParams,
 ) {
+	c.Header("Cache-Control", "no-store")
 	if h.evidence == nil || h.artifacts == nil {
 		h.notImplemented(c)
 		return
 	}
-	artifact, err := h.evidence.ReadArtifact(c.Request.Context(), uuid.UUID(artifactID))
+	artifact, content, err := h.prepareArtifactContent(c, uuid.UUID(artifactID))
 	if err != nil {
-		h.writeEvidenceArtifactError(c, err)
+		writeEvidenceArtifactError(c, err)
 		return
 	}
-	mediaType, _, err := mime.ParseMediaType(artifact.MediaType)
-	if err != nil || strings.ContainsAny(mediaType, "\r\n") {
-		utils.WriteProblem(c, http.StatusUnprocessableEntity, "ARTIFACT_CORRUPTED",
-			"Artifact is corrupted", "The registered artifact metadata is invalid.")
-		return
-	}
-	content, err := h.artifacts.Read(
-		c.Request.Context(), artifact.ObjectKey, artifact.ByteSize, artifact.SHA256,
-	)
-	if err != nil {
-		h.writeEvidenceArtifactError(c, err)
-		return
-	}
+	defer content.Close()
 	c.Header("ETag", `"`+artifact.SHA256+`"`)
-	c.Header("Cache-Control", "public, immutable")
+	c.Header("Content-Disposition", "attachment")
 	c.Header("X-Content-Type-Options", "nosniff")
-	c.Data(http.StatusOK, artifact.MediaType, content)
+	c.DataFromReader(http.StatusOK, artifact.ByteSize, artifact.MediaType, content, nil)
+}
+
+func (h *Handler) prepareArtifactContent(c *gin.Context, id uuid.UUID) (evidence.Artifact, io.ReadCloser, error) {
+	ctx := c.Request.Context()
+	if h.artifactReadTimeout > 0 && h.artifactWriteTimeout > 0 {
+		deadline := time.Now().Add(h.artifactReadTimeout)
+		controller := http.NewResponseController(c.Writer)
+		// Leave a full write budget for either the verified file or a Problem response.
+		_ = controller.SetWriteDeadline(deadline.Add(h.artifactWriteTimeout))
+		defer func() {
+			_ = controller.SetWriteDeadline(time.Now().Add(h.artifactWriteTimeout))
+		}()
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, deadline)
+		defer cancel()
+	}
+
+	artifact, err := h.evidence.ReadArtifact(ctx, id)
+	if err != nil {
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			err = evidence.ErrArtifactUnavailable
+		}
+		return evidence.Artifact{}, nil, err
+	}
+	content, err := h.artifacts.Read(ctx, artifact.ObjectKey, artifact.ByteSize, artifact.SHA256)
+	if err == nil && ctx.Err() != nil {
+		_ = content.Close()
+		return evidence.Artifact{}, nil, evidence.ErrArtifactUnavailable
+	}
+	return artifact, content, err
 }
 
 func (h *Handler) GetClaimEvidence(
@@ -99,11 +127,6 @@ func (h *Handler) GetClaimEvidence(
 		if errors.Is(err, evidence.ErrClaimNotFound) {
 			utils.WriteProblem(c, http.StatusNotFound, "CLAIM_NOT_FOUND",
 				"Claim not found", "The requested claim evidence could not be found.")
-			return
-		}
-		if errors.Is(err, evidence.ErrArtifactCorrupt) {
-			utils.WriteProblem(c, http.StatusUnprocessableEntity, "ARTIFACT_CORRUPTED",
-				"Artifact is corrupted", "The registered provenance artifact metadata is invalid.")
 			return
 		}
 		utils.WriteProblem(c, http.StatusInternalServerError, "INTERNAL_ERROR",
@@ -135,7 +158,7 @@ func (h *Handler) GetClaimEvidence(
 				ValidFromPrecision: generated.DatePrecision(snapshot.Claim.Temporal.ValidFromPrecision),
 				ValidToPrecision:   generated.DatePrecision(snapshot.Claim.Temporal.ValidToPrecision),
 				TemporalBasis:      generated.TemporalBasis(snapshot.Claim.Temporal.TemporalBasis),
-				SnapshotAt:         snapshot.Claim.Temporal.SnapshotAt,
+				SnapshotAt:         optionalEvidenceTimestamp(snapshot.Claim.Temporal.SnapshotAt),
 			},
 		},
 		SourceRecord: generated.SourceRecordDetails{
@@ -157,16 +180,43 @@ func (h *Handler) GetClaimEvidence(
 			Kind:        generated.ArtifactDetailsKind(snapshot.Artifact.Kind),
 			MediaType:   snapshot.Artifact.MediaType,
 			Sha256:      snapshot.Artifact.SHA256,
-			ByteSize:    int(snapshot.Artifact.ByteSize),
+			ByteSize:    snapshot.Artifact.ByteSize,
 			SourceUri:   snapshot.Artifact.SourceURI,
-			PublishedAt: snapshot.Artifact.PublishedAt,
-			RetrievedAt: snapshot.Artifact.RetrievedAt,
+			PublishedAt: optionalEvidenceTimestamp(snapshot.Artifact.PublishedAt),
+			RetrievedAt: evidenceTimestamp(snapshot.Artifact.RetrievedAt),
 			ContentUrl:  "/api/v1/artifacts/" + snapshot.Artifact.ID.String() + "/content",
 		},
 		EvidenceLocator: snapshot.Locator,
 		EvidenceExcerpt: snapshot.Excerpt,
 	}
-	c.JSON(http.StatusOK, response)
+	payload, err := json.Marshal(response)
+	if err != nil {
+		utils.WriteProblem(c, http.StatusInternalServerError, "INTERNAL_ERROR",
+			"Internal server error", "The claim evidence could not be serialized.")
+		return
+	}
+	c.Data(http.StatusOK, "application/json; charset=utf-8", payload)
+}
+
+func optionalEvidenceTimestamp(value *time.Time) *time.Time {
+	if value == nil {
+		return nil
+	}
+	serialized := evidenceTimestamp(*value)
+	return &serialized
+}
+
+func evidenceTimestamp(value time.Time) time.Time {
+	utc := value.UTC()
+	const maxOffsetSeconds = 23*60*60 + 59*60
+	switch utc.Year() {
+	case -1:
+		return utc.In(time.FixedZone("", maxOffsetSeconds))
+	case 10000:
+		return utc.In(time.FixedZone("", -maxOffsetSeconds))
+	default:
+		return utc
+	}
 }
 
 func (h *Handler) GetEntity(

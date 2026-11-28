@@ -574,7 +574,7 @@ func (e TimelineItemKind) Valid() bool {
 
 // ArtifactDetails defines model for ArtifactDetails.
 type ArtifactDetails struct {
-	ByteSize    int                 `json:"byte_size"`
+	ByteSize    int64               `json:"byte_size"`
 	ContentUrl  string              `json:"content_url"`
 	Id          openapi_types.UUID  `json:"id"`
 	Kind        ArtifactDetailsKind `json:"kind"`
@@ -582,7 +582,9 @@ type ArtifactDetails struct {
 	PublishedAt *time.Time          `json:"published_at"`
 	RetrievedAt time.Time           `json:"retrieved_at"`
 	Sha256      string              `json:"sha256"`
-	SourceUri   string              `json:"source_uri"`
+
+	// SourceUri Публичный адрес источника, если сохранён и безопасен для выдачи
+	SourceUri *string `json:"source_uri"`
 }
 
 // ArtifactDetailsKind defines model for ArtifactDetails.Kind.

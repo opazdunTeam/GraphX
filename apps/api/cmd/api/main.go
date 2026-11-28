@@ -79,7 +79,7 @@ func run() error {
 		evidenceStore,
 		artifactReader,
 		investigationCreator,
-	)
+	).WithArtifactTimeouts(cfg.ObjectStore.ReadTimeout, cfg.HTTP.WriteTimeout)
 	server := router.NewServer(cfg, logger, handler)
 
 	errCh := make(chan error, 1)

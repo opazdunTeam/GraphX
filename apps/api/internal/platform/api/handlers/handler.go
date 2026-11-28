@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"time"
 
@@ -21,18 +22,20 @@ type sourceCatalogReader interface {
 }
 
 type artifactContentReader interface {
-	Read(context.Context, string, int64, string) ([]byte, error)
+	Read(context.Context, string, int64, string) (io.ReadCloser, error)
 }
 
 type Handler struct {
-	readiness        readinessChecker
-	readinessTimeout time.Duration
-	investigation    config.Investigation
-	create           investigations.CreateUseCase
-	sources          sourceCatalogReader
-	status           investigations.StatusReader
-	evidence         evidence.Reader
-	artifacts        artifactContentReader
+	readiness            readinessChecker
+	readinessTimeout     time.Duration
+	investigation        config.Investigation
+	create               investigations.CreateUseCase
+	sources              sourceCatalogReader
+	status               investigations.StatusReader
+	evidence             evidence.Reader
+	artifacts            artifactContentReader
+	artifactReadTimeout  time.Duration
+	artifactWriteTimeout time.Duration
 }
 
 func New(
@@ -58,6 +61,12 @@ func New(
 		handler.create = creators[0]
 	}
 	return handler
+}
+
+func (h *Handler) WithArtifactTimeouts(read, write time.Duration) *Handler {
+	h.artifactReadTimeout = read
+	h.artifactWriteTimeout = write
+	return h
 }
 
 func (h *Handler) Liveness(c *gin.Context) {

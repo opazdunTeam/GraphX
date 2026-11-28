@@ -1,12 +1,14 @@
 package postgres
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"mime"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -31,7 +33,6 @@ func (s *EvidenceStore) ReadClaimEvidence(ctx context.Context, claimID uuid.UUID
 
 	var result evidence.ClaimEvidence
 	var rawValue, normalizedValue, qualifiers, locator []byte
-	var normalizedSourceURI *string
 	var validFrom, validTo, snapshotAt *time.Time
 	var claimKind, validFromPrecision, validToPrecision, temporalBasis string
 
@@ -66,7 +67,7 @@ func (s *EvidenceStore) ReadClaimEvidence(ctx context.Context, claimID uuid.UUID
 		&result.Processing.ID, &result.Processing.SchemaVersion, &result.Processing.AdapterVersion, &result.Processing.ParserVersion,
 		&result.Processing.MappingVersion, &result.Processing.NormalizationVersion,
 		&result.Artifact.ID, &result.Artifact.Kind, &result.Artifact.MediaType, &result.Artifact.ObjectKey,
-		&result.Artifact.SHA256, &result.Artifact.ByteSize, &normalizedSourceURI,
+		&result.Artifact.SHA256, &result.Artifact.ByteSize, &result.Artifact.SourceURI,
 		&result.Artifact.PublishedAt, &result.Artifact.RetrievedAt,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -76,12 +77,8 @@ func (s *EvidenceStore) ReadClaimEvidence(ctx context.Context, claimID uuid.UUID
 		return evidence.ClaimEvidence{}, fmt.Errorf("read claim evidence: %w", err)
 	}
 
-	if normalizedSourceURI != nil {
-		result.Artifact.SourceURI = *normalizedSourceURI
-	}
-	if err := validateEvidenceArtifact(result.Artifact); err != nil {
-		return evidence.ClaimEvidence{}, err
-	}
+	result.Artifact.SourceURI = publicSourceURI(result.Artifact.SourceURI)
+	result.Artifact.MediaType = safeArtifactMediaType(result.Artifact.MediaType)
 	result.Claim.Kind = claimKind
 	result.Claim.Temporal = evidence.Temporal{
 		ValidFrom: validFrom, ValidTo: validTo,
@@ -111,7 +108,6 @@ func (s *EvidenceStore) ReadArtifact(ctx context.Context, artifactID uuid.UUID) 
 	}
 
 	var artifact evidence.Artifact
-	var sourceURI *string
 	err := s.pool.QueryRow(ctx, `
 		select id, kind, media_type, object_key, sha256, byte_size,
 		       source_uri, published_at, retrieved_at
@@ -119,7 +115,7 @@ func (s *EvidenceStore) ReadArtifact(ctx context.Context, artifactID uuid.UUID) 
 		where id = $1
 	`, artifactID).Scan(
 		&artifact.ID, &artifact.Kind, &artifact.MediaType, &artifact.ObjectKey,
-		&artifact.SHA256, &artifact.ByteSize, &sourceURI,
+		&artifact.SHA256, &artifact.ByteSize, &artifact.SourceURI,
 		&artifact.PublishedAt, &artifact.RetrievedAt,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -128,47 +124,55 @@ func (s *EvidenceStore) ReadArtifact(ctx context.Context, artifactID uuid.UUID) 
 	if err != nil {
 		return evidence.Artifact{}, fmt.Errorf("read evidence artifact: %w", err)
 	}
-	if sourceURI != nil {
-		artifact.SourceURI = *sourceURI
-	}
-	if err := validateEvidenceArtifact(artifact); err != nil {
-		return evidence.Artifact{}, err
-	}
+	artifact.SourceURI = publicSourceURI(artifact.SourceURI)
+	artifact.MediaType = safeArtifactMediaType(artifact.MediaType)
 	return artifact, nil
 }
 
-func validateEvidenceArtifact(artifact evidence.Artifact) error {
-	if artifact.ID == uuid.Nil ||
-		artifact.Kind == "" ||
-		artifact.MediaType == "" ||
-		!strings.HasPrefix(artifact.ObjectKey, "artifacts/v1/") ||
-		len(artifact.SHA256) != 64 ||
-		artifact.ByteSize < 0 ||
-		artifact.SourceURI == "" {
-		return evidence.ErrArtifactCorrupt
+func safeArtifactMediaType(value string) string {
+	mediaType, _, err := mime.ParseMediaType(value)
+	if err == nil && concreteMediaType(mediaType) && strings.IndexFunc(value, invalidHeaderCharacter) < 0 {
+		return value
 	}
-	for _, character := range artifact.SHA256 {
-		if (character < '0' || character > '9') &&
-			(character < 'a' || character > 'f') {
-			return evidence.ErrArtifactCorrupt
+	base, _, _ := strings.Cut(value, ";")
+	if mediaType, _, err := mime.ParseMediaType(base); err == nil && concreteMediaType(mediaType) {
+		return mediaType
+	}
+	return "application/octet-stream"
+}
+
+func concreteMediaType(value string) bool {
+	return strings.Contains(value, "/") && !strings.Contains(value, "*")
+}
+
+func invalidHeaderCharacter(value rune) bool {
+	return (value < ' ' && value != '\t') || value == '\x7f'
+}
+
+func publicSourceURI(value *string) *string {
+	if value == nil {
+		return nil
+	}
+	parsed, err := url.Parse(*value)
+	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") ||
+		parsed.Hostname() == "" || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
+		return nil
+	}
+	if port := parsed.Port(); port != "" {
+		if number, err := strconv.ParseUint(port, 10, 16); err != nil || number == 0 {
+			return nil
 		}
 	}
-	mediaType, _, err := mime.ParseMediaType(artifact.MediaType)
-	if err != nil || mediaType == "" || strings.ContainsAny(mediaType, "\r\n") {
-		return evidence.ErrArtifactCorrupt
-	}
-	parsed, err := url.Parse(artifact.SourceURI)
-	if err != nil || parsed.Scheme != "http" && parsed.Scheme != "https" ||
-		parsed.Hostname() == "" || parsed.User != nil ||
-		parsed.RawQuery != "" || parsed.Fragment != "" {
-		return evidence.ErrArtifactCorrupt
-	}
-	return nil
+	parsed.ForceQuery = false
+	canonical := parsed.String()
+	return &canonical
 }
 
 func decodeEvidenceJSON(raw []byte, target any) error {
 	if len(raw) == 0 {
 		return errors.New("missing JSON value")
 	}
-	return json.Unmarshal(raw, target)
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.UseNumber()
+	return decoder.Decode(target)
 }
