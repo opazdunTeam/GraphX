@@ -86,7 +86,7 @@ func TestInvestigationStatusRoute(t *testing.T) {
 					UpdatedAt: now, Jobs: tc.jobs, PendingReviewCount: tc.count,
 				}, tc.err
 			})
-			handler := handlers.New(&readinessStub{}, time.Second, config.Investigation{}, nil, reader)
+			handler := handlers.New(&readinessStub{}, time.Second, config.Investigation{}, nil, reader, nil, nil)
 			router := NewRouter(slog.New(slog.NewTextHandler(io.Discard, nil)), handler)
 			response := httptest.NewRecorder()
 			router.ServeHTTP(response, httptest.NewRequest(http.MethodGet, businessBaseURL+"/investigations/"+tc.id+"/status", nil))

@@ -35,6 +35,7 @@ var apiEnvKeys = []string{
 	"S3_USE_PATH_STYLE",
 	"S3_CONNECT_TIMEOUT",
 	"S3_READ_TIMEOUT",
+	"ARTIFACT_MAX_BYTES",
 	"SOURCE_RESULT_TERMINAL_MAX_BYTES",
 	"SOURCE_RESULT_MANIFEST_MAX_BYTES",
 	"INVESTIGATION_DEFAULT_DEPTH",
@@ -60,6 +61,11 @@ func cleanAPIEnv(t *testing.T) {
 			_ = os.Unsetenv(key)
 		})
 	}
+	t.Setenv("S3_ENDPOINT", "http://minio:9000")
+	t.Setenv("S3_REGION", "local")
+	t.Setenv("S3_BUCKET_ARTIFACTS", "graphx-artifacts")
+	t.Setenv("S3_ACCESS_KEY", "test-access")
+	t.Setenv("S3_SECRET_KEY", "test-secret")
 }
 
 func TestLoadAPI_Defaults(t *testing.T) {

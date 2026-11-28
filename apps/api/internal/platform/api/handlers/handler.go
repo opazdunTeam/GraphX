@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/opazdunTeam/GraphX/apps/api/internal/evidence"
 	"github.com/opazdunTeam/GraphX/apps/api/internal/investigations"
 	"github.com/opazdunTeam/GraphX/apps/api/internal/platform/api/utils"
 	"github.com/opazdunTeam/GraphX/apps/api/internal/platform/config"
@@ -19,6 +20,10 @@ type sourceCatalogReader interface {
 	ListSources(context.Context) ([]investigations.CatalogSource, error)
 }
 
+type artifactContentReader interface {
+	Read(context.Context, string, int64, string) ([]byte, error)
+}
+
 type Handler struct {
 	readiness        readinessChecker
 	readinessTimeout time.Duration
@@ -26,6 +31,8 @@ type Handler struct {
 	create           investigations.CreateUseCase
 	sources          sourceCatalogReader
 	status           investigations.StatusReader
+	evidence         evidence.Reader
+	artifacts        artifactContentReader
 }
 
 func New(
@@ -34,6 +41,8 @@ func New(
 	investigation config.Investigation,
 	sources sourceCatalogReader,
 	status investigations.StatusReader,
+	evidenceReader evidence.Reader,
+	artifactReader artifactContentReader,
 	creators ...investigations.CreateUseCase,
 ) *Handler {
 	handler := &Handler{
@@ -42,6 +51,8 @@ func New(
 		investigation:    investigation,
 		sources:          sources,
 		status:           status,
+		evidence:         evidenceReader,
+		artifacts:        artifactReader,
 	}
 	if len(creators) > 0 {
 		handler.create = creators[0]
