@@ -18,6 +18,12 @@ import (
 
 type resultHandlerFunc func(context.Context, ingestion.ResultDeliveryMetadata, []byte) (ingestion.ResultConsumerOutcome, error)
 
+type sourceCodeLookupFunc func(context.Context, string) (string, error)
+
+func (f sourceCodeLookupFunc) SourceCode(ctx context.Context, jobID string) (string, error) {
+	return f(ctx, jobID)
+}
+
 func (f resultHandlerFunc) Handle(ctx context.Context, metadata ingestion.ResultDeliveryMetadata, body []byte) (ingestion.ResultConsumerOutcome, error) {
 	return f(ctx, metadata, body)
 }
@@ -81,7 +87,55 @@ func TestSourceResultDeliveryAcknowledgment(t *testing.T) {
 			if bytes.Contains(logs.Bytes(), []byte(privateValue)) {
 				t.Fatal("log includes unvalidated delivery metadata or failure details")
 			}
+			if test.name == "permanent" {
+				for _, field := range []string{
+					`"message_type":"unknown"`,
+					`"source":"unknown"`,
+					`"attempt_no":0`,
+					`"error_code":"invalid_source_result"`,
+					`"dead_lettered_at":`,
+				} {
+					if !bytes.Contains(logs.Bytes(), []byte(field)) {
+						t.Errorf("permanent failure log does not include %s", field)
+					}
+				}
+			}
 		})
+	}
+}
+
+func TestDeadLetterDiagnosticsContainOnlySafeMetadata(t *testing.T) {
+	const jobID = "22222222-2222-4222-8222-222222222222"
+	consumer := SourceResultConsumer{
+		sourceLookup: sourceCodeLookupFunc(func(_ context.Context, gotJobID string) (string, error) {
+			if gotJobID != jobID {
+				t.Fatalf("source lookup job ID = %q, want %q", gotJobID, jobID)
+			}
+			return "fixture-source", nil
+		}),
+	}
+	fields := consumer.diagnosticFields(t.Context(), amqp.Delivery{
+		MessageId: "11111111-1111-4111-8111-111111111111",
+		Type:      "untrusted type",
+		Body: []byte(`{
+			"type":"source.collect.failed.v1",
+			"payload":{"job_id":"22222222-2222-4222-8222-222222222222","attempt_no":3}
+		}`),
+	})
+	got := make(map[string]any, len(fields)/2)
+	for index := 0; index < len(fields); index += 2 {
+		got[fields[index].(string)] = fields[index+1]
+	}
+	if got["message_type"] != "source.collect.failed.v1" ||
+		got["source"] != "fixture-source" ||
+		got["job_id"] != jobID ||
+		got["attempt_no"] != 3 ||
+		got["message_id"] != "11111111-1111-4111-8111-111111111111" ||
+		got["dead_lettered_at"] == nil {
+		t.Fatalf("diagnostic fields = %#v", got)
+	}
+	if got["message_type"] == "untrusted type" {
+		t.Fatalf("unvalidated message type leaked: %#v", got)
 	}
 }
 
@@ -177,7 +231,16 @@ func TestSourceResultConsumerWithRabbitMQ(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	consumer, err := NewSourceResultConsumer(url, 5*time.Second, 1, handler, slog.New(slog.NewJSONHandler(io.Discard, nil)))
+	consumer, err := NewSourceResultConsumer(
+		url,
+		5*time.Second,
+		1,
+		handler,
+		slog.New(slog.NewJSONHandler(io.Discard, nil)),
+		sourceCodeLookupFunc(func(context.Context, string) (string, error) {
+			return "", errors.New("source lookup unavailable")
+		}),
+	)
 	if err != nil {
 		t.Fatal(err)
 	}

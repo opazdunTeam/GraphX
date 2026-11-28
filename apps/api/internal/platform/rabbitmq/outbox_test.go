@@ -15,6 +15,7 @@ func TestSourceCollectOutboxFactoryProducesValidatedCommand(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+
 	name := "Ada Lovelace"
 	command := investigations.CreateCommand{
 		Subject: investigations.Subject{Type: "person", Name: &name},
@@ -58,6 +59,46 @@ func TestSourceCollectOutboxFactoryProducesValidatedCommand(t *testing.T) {
 		payload.Limits != (CollectLimits{MaxRecords: 50, MaxBytes: 1 << 20, TimeoutSeconds: 30}) ||
 		!payload.Deadline.Equal(now.Add(30*time.Second)) {
 		t.Fatalf("unexpected command: %#v", envelope)
+	}
+}
+
+func TestSourceCollectOutboxFactoryPrepareRetryPreservesRootAndChangesAttemptIdentity(t *testing.T) {
+	registry, envelope := sourceCollectRequestedFixture(t)
+	factory, err := NewSourceCollectOutboxFactory(registry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const failureID = "55555555-5555-4555-8555-555555555555"
+	now := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
+	previous, err := PrepareSourceCollectRequestedMessage(
+		registry, envelope,
+		SourceCollectRequestedIdentity{
+			MessageID: envelope.MessageID, JobID: envelope.Payload.JobID,
+			InvestigationID: envelope.Payload.InvestigationID, AttemptNo: envelope.Payload.AttemptNo,
+		},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	message, err := factory.PrepareRetry([]byte(previous.JSONPayload()), envelope.Payload.AttemptNo+1, failureID, now)
+	if err != nil {
+		t.Fatalf("PrepareRetry() error = %v", err)
+	}
+	decoded, err := registry.ValidateMessage([]byte(message.JSONPayload()))
+	if err != nil {
+		t.Fatalf("retry command schema validation: %v", err)
+	}
+	retry, err := Decode[SourceCollectRequestedPayload](decoded, SourceCollectRequestedType)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if retry.MessageID == envelope.MessageID ||
+		retry.Payload.JobID != envelope.Payload.JobID ||
+		retry.Payload.AttemptNo != envelope.Payload.AttemptNo+1 ||
+		retry.RootCommandID != envelope.RootCommandID ||
+		retry.CausationID == nil || *retry.CausationID != failureID ||
+		!retry.Payload.Deadline.Equal(now.Add(time.Duration(retry.Payload.Limits.TimeoutSeconds)*time.Second)) {
+		t.Fatalf("retry command identity = %#v", retry)
 	}
 }
 

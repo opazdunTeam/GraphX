@@ -78,6 +78,7 @@ func run() error {
 		cfg.Consumer.Prefetch,
 		resultConsumer,
 		logger,
+		postgres.NewStore(pool),
 	)
 	if err != nil {
 		return fmt.Errorf("initialize RabbitMQ source result consumer: %w", err)

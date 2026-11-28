@@ -2,6 +2,7 @@ package rabbitmq
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -32,12 +33,17 @@ type SourceResultHandler interface {
 	) (ingestion.ResultConsumerOutcome, error)
 }
 
+type SourceCodeLookup interface {
+	SourceCode(context.Context, string) (string, error)
+}
+
 type SourceResultConsumer struct {
 	url            string
 	connectTimeout time.Duration
 	prefetch       int
 	handler        SourceResultHandler
 	logger         *slog.Logger
+	sourceLookup   SourceCodeLookup
 }
 
 func NewSourceResultConsumer(
@@ -46,6 +52,7 @@ func NewSourceResultConsumer(
 	prefetch int,
 	handler SourceResultHandler,
 	logger *slog.Logger,
+	sourceLookup SourceCodeLookup,
 ) (*SourceResultConsumer, error) {
 	if strings.TrimSpace(url) == "" {
 		return nil, errors.New("RabbitMQ URL is required")
@@ -62,12 +69,16 @@ func NewSourceResultConsumer(
 	if logger == nil {
 		return nil, errors.New("source result logger is required")
 	}
+	if sourceLookup == nil {
+		return nil, errors.New("source result source lookup is required")
+	}
 	return &SourceResultConsumer{
 		url:            url,
 		connectTimeout: connectTimeout,
 		prefetch:       prefetch,
 		handler:        handler,
 		logger:         logger,
+		sourceLookup:   sourceLookup,
 	}, nil
 }
 
@@ -182,13 +193,18 @@ func (c *SourceResultConsumer) handleDelivery(ctx context.Context, delivery amqp
 			return nil
 		}
 		permanent := ingestion.IsPermanentResultError(err)
-		fields := make([]any, 0, 4)
-		if id, parseErr := uuid.Parse(delivery.MessageId); parseErr == nil {
-			fields = append(fields, "message_id", id.String())
-		}
+		var fields []any
 		if permanent {
-			fields = append(fields, "reason_code", ingestion.PermanentResultErrorCode(err))
+			reasonCode := safeDiagnosticText(ingestion.PermanentResultErrorCode(err), 128)
+			if reasonCode == "" {
+				reasonCode = "invalid_source_result"
+			}
+			fields = append(fields, "error_code", reasonCode)
+			fields = append(fields, c.diagnosticFields(ctx, delivery)...)
 		} else {
+			if id, parseErr := uuid.Parse(delivery.MessageId); parseErr == nil {
+				fields = append(fields, "message_id", id.String())
+			}
 			timer := time.NewTimer(resultRetryDelay)
 			defer timer.Stop()
 			select {
@@ -223,4 +239,75 @@ func (c *SourceResultConsumer) handleDelivery(ctx context.Context, delivery amqp
 		"ignored_reason", outcome.IgnoredReason,
 	)
 	return nil
+}
+
+func (c *SourceResultConsumer) diagnosticFields(ctx context.Context, delivery amqp.Delivery) []any {
+	messageType := "unknown"
+	if isSourceResultType(delivery.Type) {
+		messageType = delivery.Type
+	}
+	source := "unknown"
+	attemptNo := 0
+	jobID := ""
+	messageID := ""
+	if id, err := uuid.Parse(delivery.MessageId); err == nil {
+		messageID = id.String()
+	}
+	var envelope struct {
+		Type    string `json:"type"`
+		Payload struct {
+			JobID     string `json:"job_id"`
+			AttemptNo int    `json:"attempt_no"`
+		} `json:"payload"`
+	}
+	if len(delivery.Body) <= 1<<20 && json.Unmarshal(delivery.Body, &envelope) == nil {
+		if isSourceResultType(envelope.Type) {
+			messageType = envelope.Type
+		}
+		if id, err := uuid.Parse(envelope.Payload.JobID); err == nil {
+			jobID = id.String()
+			if envelope.Payload.AttemptNo > 0 {
+				attemptNo = envelope.Payload.AttemptNo
+			}
+			if c.sourceLookup != nil {
+				if code, err := c.sourceLookup.SourceCode(ctx, jobID); err == nil {
+					if safe := safeDiagnosticText(code, 64); safe != "" {
+						source = safe
+					}
+				}
+			}
+		}
+	}
+	fields := []any{
+		"message_type", messageType,
+		"source", source,
+		"attempt_no", attemptNo,
+		"dead_lettered_at", time.Now().UTC().Format(time.RFC3339Nano),
+	}
+	if jobID != "" {
+		fields = append(fields, "job_id", jobID)
+	}
+	if messageID != "" {
+		fields = append(fields, "message_id", messageID)
+	}
+	return fields
+}
+
+func isSourceResultType(value string) bool {
+	return value == SourceCollectCompletedType || value == SourceCollectFailedType
+}
+
+func safeDiagnosticText(value string, maxLength int) string {
+	if len(value) == 0 || len(value) > maxLength {
+		return ""
+	}
+	for _, character := range value {
+		if !((character >= 'a' && character <= 'z') ||
+			(character >= 'A' && character <= 'Z') ||
+			(character >= '0' && character <= '9') ||
+			character == '.' || character == '_' || character == '-') {
+			return ""
+		}
+	}
+	return value
 }

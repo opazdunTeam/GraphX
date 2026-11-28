@@ -1,10 +1,13 @@
 """RabbitMQ transport for source collection commands and terminal results."""
 
 import asyncio
+import json
 import logging
+import re
 from collections.abc import Awaitable, Callable
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Literal, Protocol
+from uuid import UUID
 
 import aio_pika
 from aio_pika.abc import (
@@ -23,7 +26,11 @@ from graphx_workers.runtime.terminal import PreparedTerminalMessage
 COMMANDS_EXCHANGE = "commands.topic"
 EVENTS_EXCHANGE = "events.topic"
 SOURCE_QUEUE = "source.collect.q"
+DEAD_LETTER_EXCHANGE = "dead-letter.topic"
+SOURCE_COMMANDS_DEAD_LETTER_QUEUE = "source.commands.dlq"
+SOURCE_COMMANDS_DEAD_LETTER_KEY = "source.commands.dlq"
 REQUESTED_ROUTING_KEY: Literal["source.collect.requested.v1"] = "source.collect.requested.v1"
+_SAFE_SOURCE_CODE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 
 
 class IncomingDelivery(Protocol):
@@ -80,8 +87,11 @@ class SourceDeliveryHandler:
         try:
             terminal = await self._processor.prepare(delivery.body)
         except InvalidCommandError:
-            self._logger.warning("rejecting invalid source command")
             await delivery.reject(requeue=False)
+            self._logger.warning(
+                "source command sent to dead letter queue",
+                extra={"context": _dead_letter_context(delivery.body)},
+            )
             return
         except RuntimeFatalError as error:
             context: dict[str, object] = {"error_code": "RUNTIME_FATAL_ERROR"}
@@ -223,7 +233,27 @@ class SourceRabbitRuntime:
             aio_pika.ExchangeType.TOPIC,
             durable=True,
         )
-        self._queue = await self._consumer_channel.declare_queue(SOURCE_QUEUE, durable=True)
+        dead_letter_exchange = await self._consumer_channel.declare_exchange(
+            DEAD_LETTER_EXCHANGE,
+            aio_pika.ExchangeType.TOPIC,
+            durable=True,
+        )
+        dead_letter_queue = await self._consumer_channel.declare_queue(
+            SOURCE_COMMANDS_DEAD_LETTER_QUEUE,
+            durable=True,
+        )
+        await dead_letter_queue.bind(
+            dead_letter_exchange,
+            routing_key=SOURCE_COMMANDS_DEAD_LETTER_KEY,
+        )
+        self._queue = await self._consumer_channel.declare_queue(
+            SOURCE_QUEUE,
+            durable=True,
+            arguments={
+                "x-dead-letter-exchange": DEAD_LETTER_EXCHANGE,
+                "x-dead-letter-routing-key": SOURCE_COMMANDS_DEAD_LETTER_KEY,
+            },
+        )
         await self._queue.bind(command_exchange, routing_key=REQUESTED_ROUTING_KEY)
 
         self._publisher_channel = await self._connection.channel(
@@ -320,3 +350,48 @@ class SourceRabbitRuntime:
                 task.exception()
         for task in pending:
             task.cancel()
+
+
+def _dead_letter_context(body: bytes) -> dict[str, object]:
+    context: dict[str, object] = {
+        "message_type": "unknown",
+        "source": "unknown",
+        "attempt_no": 0,
+        "error_code": "INVALID_SOURCE_COMMAND",
+        "dead_lettered_at": datetime.now(UTC).isoformat(),
+    }
+    if len(body) > 1_048_576:
+        return context
+    try:
+        envelope = json.loads(body)
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError):
+        return context
+    if not isinstance(envelope, dict):
+        return context
+    message_type = envelope.get("type")
+    if message_type == REQUESTED_ROUTING_KEY:
+        context["message_type"] = REQUESTED_ROUTING_KEY
+    for field in ("message_id", "root_command_id", "correlation_id"):
+        value = envelope.get(field)
+        if isinstance(value, str):
+            try:
+                context[field] = str(UUID(value))
+            except ValueError:
+                continue
+    payload = envelope.get("payload")
+    if not isinstance(payload, dict):
+        return context
+    source = payload.get("source")
+    if isinstance(source, str) and _SAFE_SOURCE_CODE.fullmatch(source):
+        context["source"] = source
+    attempt_no = payload.get("attempt_no")
+    if type(attempt_no) is int and 0 < attempt_no <= 2_147_483_647:
+        context["attempt_no"] = attempt_no
+    for field in ("job_id", "investigation_id"):
+        value = payload.get(field)
+        if isinstance(value, str):
+            try:
+                context[field] = str(UUID(value))
+            except ValueError:
+                continue
+    return context

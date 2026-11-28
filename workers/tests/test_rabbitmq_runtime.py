@@ -1034,18 +1034,59 @@ async def test_lost_confirm_nacks_command_for_redelivery() -> None:
 
 
 @pytest.mark.asyncio
-async def test_invalid_command_is_rejected_without_requeue() -> None:
+async def test_invalid_command_is_rejected_and_logged_safely(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     events: list[str] = []
-    delivery = FakeDelivery(b"not-json", events)
+    delivery = FakeDelivery(command_bytes(source="unregistered"), events)
+    logger = logging.getLogger("test-invalid-command")
     handler = SourceDeliveryHandler(
         processor(FakeAdapter()),
         FakePublisher(events),
-        logging.getLogger("test"),
+        logger,
     )
 
-    await handler.handle(delivery)
+    with caplog.at_level(logging.WARNING, logger=logger.name):
+        await handler.handle(delivery)
 
     assert events == ["reject:False"]
+    record = next(record for record in caplog.records if record.name == logger.name)
+    context = getattr(record, "context", None)
+    assert isinstance(context, dict)
+    assert context["error_code"] == "INVALID_SOURCE_COMMAND"
+    assert context["message_type"] == "source.collect.requested.v1"
+    assert context["source"] == "unregistered"
+    assert context["attempt_no"] == 1
+    assert context["dead_lettered_at"]
+    assert "query" not in context
+    assert "payload" not in context
+
+
+@pytest.mark.asyncio
+async def test_invalid_command_does_not_trust_unknown_message_type(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    events: list[str] = []
+    raw = command_bytes(source="unregistered").replace(
+        b'"type":"source.collect.requested.v1"',
+        b'"type":"source.collect.requested.fake"',
+    )
+    delivery = FakeDelivery(raw, events)
+    logger = logging.getLogger("test-invalid-message-type")
+    handler = SourceDeliveryHandler(
+        processor(FakeAdapter()),
+        FakePublisher(events),
+        logger,
+    )
+
+    with caplog.at_level(logging.WARNING, logger=logger.name):
+        await handler.handle(delivery)
+
+    assert events == ["reject:False"]
+    record = next(record for record in caplog.records if record.name == logger.name)
+    context = getattr(record, "context", None)
+    assert isinstance(context, dict)
+    assert context["message_type"] == "unknown"
 
 
 @pytest.mark.asyncio

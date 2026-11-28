@@ -9,7 +9,74 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/opazdunTeam/GraphX/apps/api/internal/orchestration"
+	"github.com/opazdunTeam/GraphX/apps/api/internal/retries"
 )
+
+func (s *Store) ListDueRetries(ctx context.Context, now time.Time, limit int) ([]retries.DueRetry, error) {
+	if s.pool == nil {
+		return nil, errors.New("listing source job retries requires a pool-backed store")
+	}
+	if limit < 1 {
+		return nil, errors.New("retry batch limit must be positive")
+	}
+	rows, err := s.pool.Query(ctx, `
+		select job.id::text, job.attempt_no, result.message_id::text, command.payload::text
+		from source_jobs job
+		join investigations investigation on investigation.id = job.investigation_id
+		join source_job_results result
+			on result.source_job_id = job.id
+			and result.attempt_no = job.attempt_no
+			and result.applied
+		join lateral (
+			select outbox.payload
+			from outbox_messages outbox
+			where outbox.aggregate_type = 'source_job'
+				and outbox.aggregate_id = job.id
+				and outbox.message_type = 'source.collect.requested.v1'
+				and (outbox.payload->'payload'->>'attempt_no')::integer = job.attempt_no
+			order by outbox.created_at desc, outbox.id desc
+			limit 1
+		) command on true
+		where job.status = 'retry_wait'
+			and job.next_attempt_at <= $1
+			and job.attempt_no < job.max_attempts
+			and investigation.status = 'running'
+		order by job.next_attempt_at, job.created_at, job.id
+		limit $2
+	`, now, limit)
+	if err != nil {
+		return nil, fmt.Errorf("query due source job retries: %w", err)
+	}
+	defer rows.Close()
+
+	var due []retries.DueRetry
+	for rows.Next() {
+		var retry retries.DueRetry
+		if err := rows.Scan(
+			&retry.JobID, &retry.AttemptNo, &retry.PreviousResultMessageID, &retry.PreviousCommand,
+		); err != nil {
+			return nil, fmt.Errorf("scan due source job retry: %w", err)
+		}
+		due = append(due, retry)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate due source job retries: %w", err)
+	}
+	return due, nil
+}
+
+func (s *Store) SourceCode(ctx context.Context, jobID string) (string, error) {
+	var code string
+	if err := s.db.QueryRow(ctx, `
+		select source.code
+		from source_jobs job
+		join sources source on source.id = job.source_id
+		where job.id = $1
+	`, jobID).Scan(&code); err != nil {
+		return "", fmt.Errorf("lookup source job source: %w", err)
+	}
+	return code, nil
+}
 
 func (s *Store) Create(ctx context.Context, job orchestration.CreateJob, message orchestration.OutboxMessage) error {
 	if strings.TrimSpace(job.ID) == "" || strings.TrimSpace(job.InvestigationID) == "" ||
@@ -109,15 +176,25 @@ func (s *Store) StartNewAttempt(
 
 	return s.WithinTransaction(ctx, func(txStore *Store) error {
 		var status orchestration.Status
-		var operation, investigationID string
+		var operation, investigationID, investigationStatus string
 		var oldAttempt, maxAttempts int
+		var retryDue bool
 		if err := txStore.db.QueryRow(ctx, `
-			select status, operation, investigation_id::text, attempt_no, max_attempts
+			select status, operation, investigation_id::text, attempt_no, max_attempts,
+			       coalesce(next_attempt_at <= now(), false)
 			from source_jobs
 			where id = $1
 			for update
-		`, jobID).Scan(&status, &operation, &investigationID, &oldAttempt, &maxAttempts); err != nil {
+		`, jobID).Scan(&status, &operation, &investigationID, &oldAttempt, &maxAttempts, &retryDue); err != nil {
 			return fmt.Errorf("lock source job: %w", err)
+		}
+		if err := txStore.db.QueryRow(ctx, `
+			select status from investigations where id = $1 for update
+		`, investigationID).Scan(&investigationStatus); err != nil {
+			return fmt.Errorf("lock retry investigation: %w", err)
+		}
+		if investigationStatus != "running" {
+			return retries.ErrRetryNoLongerDue
 		}
 		if !strings.EqualFold(message.InvestigationID(), investigationID) {
 			return errors.New("source job investigation does not match retry outbox investigation")
@@ -127,10 +204,13 @@ func (s *Store) StartNewAttempt(
 				message.Operation(), operation)
 		}
 		if oldAttempt >= maxAttempts {
-			return fmt.Errorf("source job %s has exhausted attempts", jobID)
+			return retries.ErrRetryNoLongerDue
 		}
 		if status != orchestration.StatusRetryWait && status != orchestration.StatusActionRequired {
-			return fmt.Errorf("source job %s cannot start a new attempt from status %s", jobID, status)
+			return retries.ErrRetryNoLongerDue
+		}
+		if status == orchestration.StatusRetryWait && !retryDue {
+			return retries.ErrRetryNoLongerDue
 		}
 		if err := orchestration.ValidateAttemptTransition(
 			status, orchestration.StatusPending, oldAttempt, expectedAttemptNo,

@@ -85,7 +85,7 @@ func TestStoreRetryAndNewAttemptIncrement(t *testing.T) {
 	}
 	store := NewStore(pool)
 	if err := store.ScheduleRetry(
-		ctx, jobID, time.Now().UTC().Add(time.Minute),
+		ctx, jobID, time.Now().UTC().Add(-time.Second),
 		"SOURCE_TIMEOUT", "timeout",
 	); err != nil {
 		t.Fatalf("ScheduleRetry() error = %v", err)
@@ -130,6 +130,102 @@ func TestStoreRetryAndNewAttemptIncrement(t *testing.T) {
 	}
 }
 
+func TestStoreListDueRetriesFiltersIneligibleJobs(t *testing.T) {
+	ctx := t.Context()
+	pool, err := Open(ctx, testPostgresConfig())
+	if err != nil {
+		t.Fatalf("Open() error = %v", err)
+	}
+	t.Cleanup(pool.Close)
+
+	now := time.Now().UTC()
+	tests := []struct {
+		name       string
+		due        bool
+		cancelled  bool
+		hasReceipt bool
+		wantDue    bool
+	}{
+		{name: "due retry", due: true, hasReceipt: true, wantDue: true},
+		{name: "not due", due: false, hasReceipt: true},
+		{name: "cancelled investigation", due: true, cancelled: true, hasReceipt: true},
+		{name: "missing applied result", due: true},
+	}
+	expectedJobID := ""
+	expectedMessageID := ""
+	for index, test := range tests {
+		investigationID := fmt.Sprintf("10000000-0000-4000-8000-%012d", 700+index)
+		jobID := fmt.Sprintf("20000000-0000-4000-8000-%012d", 700+index)
+		messageID := fmt.Sprintf("30000000-0000-4000-8000-%012d", 700+index)
+		resultID := fmt.Sprintf("40000000-0000-4000-8000-%012d", 700+index)
+		seedRunningInvestigation(t, ctx, pool, investigationID, test.name)
+		if _, err := pool.Exec(ctx, `
+			insert into source_jobs (
+				id, investigation_id, source_id, operation, purpose,
+				max_attempts, request_hash, idempotency_key
+			) values ($1, $2, $3, 'search_subject', 'subject_discovery', 3, $4, $5)
+		`, jobID, investigationID, testSourceID, strings.Repeat("a", 64), test.name); err != nil {
+			t.Fatalf("seed source job for %s: %v", test.name, err)
+		}
+		if test.hasReceipt {
+			command := sourceCollectRequestedOutboxMessage(messageID, jobID, investigationID, 1)
+			if _, err := pool.Exec(ctx, `
+				insert into outbox_messages (
+					id, message_type, aggregate_type, aggregate_id, payload
+				) values ($1, $2, 'source_job', $3, $4::jsonb)
+			`, command.OutboxID(), command.MessageType(), command.AggregateID(), command.JSONPayload()); err != nil {
+				t.Fatalf("seed retry command for %s: %v", test.name, err)
+			}
+			if _, err := pool.Exec(ctx, `
+				insert into source_job_results (
+					id, source_job_id, message_id, attempt_no, result_digest, applied
+				) values ($1, $2, $3, 1, $4, true)
+			`, resultID, jobID, messageID, strings.Repeat("b", 64)); err != nil {
+				t.Fatalf("seed applied result for %s: %v", test.name, err)
+			}
+		}
+		nextAttemptAt := now.Add(-time.Second)
+		if !test.due {
+			nextAttemptAt = now.Add(time.Minute)
+		}
+		if _, err := pool.Exec(ctx, `
+			update source_jobs
+			set status = 'retry_wait', next_attempt_at = $2
+			where id = $1
+		`, jobID, nextAttemptAt); err != nil {
+			t.Fatalf("prepare retry state for %s: %v", test.name, err)
+		}
+		if test.cancelled {
+			if _, err := pool.Exec(ctx, `
+				update investigations set status = 'cancelled' where id = $1
+			`, investigationID); err != nil {
+				t.Fatalf("cancel investigation for %s: %v", test.name, err)
+			}
+		}
+		if test.wantDue {
+			expectedJobID = jobID
+			expectedMessageID = messageID
+		}
+	}
+
+	due, err := NewStore(pool).ListDueRetries(ctx, now, 100)
+	if err != nil {
+		t.Fatalf("ListDueRetries() error = %v", err)
+	}
+	if len(due) != 1 || due[0].JobID != expectedJobID ||
+		due[0].PreviousResultMessageID != expectedMessageID ||
+		due[0].AttemptNo != 1 || len(due[0].PreviousCommand) == 0 {
+		t.Fatalf("due retries = %#v, want only job %s from message %s", due, expectedJobID, expectedMessageID)
+	}
+	sourceCode, err := NewStore(pool).SourceCode(ctx, expectedJobID)
+	if err != nil {
+		t.Fatalf("SourceCode() error = %v", err)
+	}
+	if sourceCode != "fixture" {
+		t.Fatalf("SourceCode() = %q, want fixture", sourceCode)
+	}
+}
+
 func TestStoreRetryRejectsMismatchedExpectedAttemptAtomically(t *testing.T) {
 	ctx := t.Context()
 	pool, err := Open(ctx, testPostgresConfig())
@@ -151,7 +247,7 @@ func TestStoreRetryRejectsMismatchedExpectedAttemptAtomically(t *testing.T) {
 	}
 	store := NewStore(pool)
 	if err := store.ScheduleRetry(
-		ctx, jobID, time.Now().UTC().Add(time.Minute), "SOURCE_TIMEOUT", "timeout",
+		ctx, jobID, time.Now().UTC().Add(-time.Second), "SOURCE_TIMEOUT", "timeout",
 	); err != nil {
 		t.Fatalf("ScheduleRetry() error = %v", err)
 	}
@@ -399,7 +495,7 @@ func TestStoreNewAttemptRollsBackWhenOutboxInsertFails(t *testing.T) {
 	}
 	store := NewStore(pool)
 	if err := store.ScheduleRetry(
-		ctx, jobID, time.Now().UTC().Add(time.Minute), "SOURCE_TIMEOUT", "timeout",
+		ctx, jobID, time.Now().UTC().Add(-time.Second), "SOURCE_TIMEOUT", "timeout",
 	); err != nil {
 		t.Fatalf("ScheduleRetry() error = %v", err)
 	}
@@ -443,7 +539,7 @@ func TestStoreConcurrentNewAttemptCreatesOneCommand(t *testing.T) {
 	}
 	store := NewStore(pool)
 	if err := store.ScheduleRetry(
-		ctx, jobID, time.Now().UTC().Add(time.Minute), "SOURCE_TIMEOUT", "timeout",
+		ctx, jobID, time.Now().UTC().Add(-time.Second), "SOURCE_TIMEOUT", "timeout",
 	); err != nil {
 		t.Fatalf("ScheduleRetry() error = %v", err)
 	}
@@ -511,7 +607,7 @@ func TestPreparedSourceCollectRequestStartsNewAttempt(t *testing.T) {
 	}
 	store := NewStore(pool)
 	if err := store.ScheduleRetry(
-		ctx, jobID, time.Now().UTC().Add(time.Minute), "SOURCE_TIMEOUT", "timeout",
+		ctx, jobID, time.Now().UTC().Add(-time.Second), "SOURCE_TIMEOUT", "timeout",
 	); err != nil {
 		t.Fatalf("ScheduleRetry() error = %v", err)
 	}

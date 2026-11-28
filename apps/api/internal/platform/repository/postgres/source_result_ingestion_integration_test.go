@@ -160,6 +160,45 @@ func TestStoreApplySourceResultMaterializesAtomicallyAndDeduplicates(t *testing.
 	}
 }
 
+func TestStoreApplySourceResultExhaustionBecomesUnavailable(t *testing.T) {
+	ctx := t.Context()
+	pool, err := Open(ctx, testPostgresConfig())
+	if err != nil {
+		t.Fatalf("Open() error = %v", err)
+	}
+	t.Cleanup(pool.Close)
+
+	investigationID := uuid.NewString()
+	jobID := uuid.NewString()
+	seedRunningInvestigation(t, ctx, pool, investigationID, "Exhaust retries")
+	seedSourceResultJob(t, ctx, pool, jobID, investigationID, jobID)
+	if _, err := pool.Exec(ctx, `update source_jobs set max_attempts = 1 where id = $1`, jobID); err != nil {
+		t.Fatalf("set retry limit: %v", err)
+	}
+
+	result := testSourceResultCommand(jobID, investigationID, 1, uuid.NewString())
+	result.Status = ingestion.ResultStatusRetryWait
+	result.NextAttemptAt = time.Now().UTC().Add(time.Minute)
+	result.Artifacts = nil
+	result.ProcessingRuns = nil
+	result.Claims = nil
+	outcome, err := NewStore(pool).ApplySourceResult(ctx, ingestion.DefaultResultConsumerName, result)
+	if err != nil {
+		t.Fatalf("ApplySourceResult() error = %v", err)
+	}
+	if !outcome.Applied || outcome.Duplicate || outcome.Status != ingestion.ResultStatusUnavailable {
+		t.Fatalf("exhausted retry outcome = %#v", outcome)
+	}
+
+	var status string
+	if err := pool.QueryRow(ctx, `select status from source_jobs where id = $1`, jobID).Scan(&status); err != nil {
+		t.Fatalf("read exhausted job status: %v", err)
+	}
+	if status != string(ingestion.ResultStatusUnavailable) {
+		t.Fatalf("exhausted job status = %q, want unavailable", status)
+	}
+}
+
 func TestStoreApplySourceResultRollsBackAndResolvesCrossArtifactClaim(t *testing.T) {
 	ctx := t.Context()
 	pool, err := Open(ctx, testPostgresConfig())
@@ -294,7 +333,7 @@ func TestStoreApplySourceResultKeepsStaleAndCancelledArtifactsWithoutBusinessEff
 			prepare: func(t *testing.T, ctx context.Context, store *Store, jobID, investigationID string) {
 				t.Helper()
 				if err := store.ScheduleRetry(
-					ctx, jobID, time.Now().UTC().Add(time.Minute), "SOURCE_TIMEOUT", "timeout",
+					ctx, jobID, time.Now().UTC().Add(-time.Second), "SOURCE_TIMEOUT", "timeout",
 				); err != nil {
 					t.Fatalf("ScheduleRetry() error = %v", err)
 				}
@@ -335,7 +374,7 @@ func TestStoreApplySourceResultKeepsStaleAndCancelledArtifactsWithoutBusinessEff
 			}
 			t.Cleanup(pool.Close)
 			seedRunningInvestigation(t, ctx, pool, investigationID, test.name)
-			seedSourceResultJob(t, ctx, pool, jobID, investigationID, test.name)
+			seedSourceResultJob(t, ctx, pool, jobID, investigationID, jobID)
 
 			store := NewStore(pool)
 			test.prepare(t, ctx, store, jobID, investigationID)

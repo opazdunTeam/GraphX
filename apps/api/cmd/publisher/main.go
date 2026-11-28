@@ -18,6 +18,7 @@ import (
 	"github.com/opazdunTeam/GraphX/apps/api/internal/platform/logging"
 	"github.com/opazdunTeam/GraphX/apps/api/internal/platform/rabbitmq"
 	"github.com/opazdunTeam/GraphX/apps/api/internal/platform/repository/postgres"
+	"github.com/opazdunTeam/GraphX/apps/api/internal/retries"
 )
 
 const publisherPollInterval = time.Second
@@ -68,6 +69,18 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("initialize schema-validating publisher: %w", err)
 	}
+	retryFactory, err := rabbitmq.NewSourceCollectOutboxFactory(registry)
+	if err != nil {
+		return fmt.Errorf("initialize retry command factory: %w", err)
+	}
+	retryDispatcher, err := retries.NewDispatcher(
+		postgres.NewStore(pool),
+		retryFactory,
+		retries.DefaultBatchSize,
+	)
+	if err != nil {
+		return fmt.Errorf("initialize retry dispatcher: %w", err)
+	}
 
 	publisher, err := outbox.NewPublisher(
 		postgres.NewOutboxStore(pool),
@@ -112,6 +125,14 @@ func run() error {
 			}
 			return fmt.Errorf("publisher metrics server failed: %w", serveErr)
 		default:
+		}
+		retryCount, retryErr := retryDispatcher.DispatchDue(ctx, time.Now().UTC())
+		if retryErr != nil {
+			logger.Error("source retry dispatch failed", "outcome", "failed")
+			return errors.New("source retry dispatch failed")
+		}
+		if retryCount > 0 {
+			logger.Info("source retries dispatched", "count", retryCount)
 		}
 		publishStartedAt := time.Now()
 		result, err := publisher.PublishOne(ctx)

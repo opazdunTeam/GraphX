@@ -7,8 +7,10 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/opazdunTeam/GraphX/apps/api/internal/investigations"
 	"github.com/opazdunTeam/GraphX/apps/api/internal/orchestration"
+	"github.com/opazdunTeam/GraphX/apps/api/internal/retries"
 )
 
 type SourceCollectRequestedIdentity struct {
@@ -44,6 +46,7 @@ type SourceCollectOutboxFactory struct {
 
 var _ investigations.OutboxFactory = (*SourceCollectOutboxFactory)(nil)
 var _ investigations.OutboxMessage = PreparedOutboxMessage{}
+var _ retries.MessageFactory = (*SourceCollectOutboxFactory)(nil)
 
 func NewSourceCollectOutboxFactory(registry *SchemaRegistry) (*SourceCollectOutboxFactory, error) {
 	if registry == nil {
@@ -61,6 +64,7 @@ func (f *SourceCollectOutboxFactory) PrepareSourceCollect(
 		Type:        command.Subject.Type,
 		Identifiers: command.Subject.Identifiers,
 	}
+
 	if command.Subject.Name != nil {
 		query.Name = command.Subject.Name
 	}
@@ -97,6 +101,44 @@ func (f *SourceCollectOutboxFactory) PrepareSourceCollect(
 			JobID:           jobID,
 			InvestigationID: investigationID,
 			AttemptNo:       1,
+		},
+	)
+}
+
+func (f *SourceCollectOutboxFactory) PrepareRetry(
+	previousCommand []byte,
+	attemptNo int,
+	causationID string,
+	now time.Time,
+) (orchestration.OutboxMessage, error) {
+	validated, err := f.registry.ValidateMessage(previousCommand)
+	if err != nil {
+		return nil, fmt.Errorf("validate previous retry command: %w", err)
+	}
+	previous, err := Decode[SourceCollectRequestedPayload](validated, SourceCollectRequestedType)
+	if err != nil {
+		return nil, fmt.Errorf("decode previous retry command: %w", err)
+	}
+	if attemptNo != previous.Payload.AttemptNo+1 {
+		return nil, errors.New("retry attempt number must increment the previous command by one")
+	}
+	if _, err := uuid.Parse(causationID); err != nil {
+		return nil, errors.New("retry causation_id must be a UUID")
+	}
+	messageID := uuid.NewString()
+	previous.Payload.AttemptNo = attemptNo
+	previous.Payload.Deadline = now.Add(time.Duration(previous.Payload.Limits.TimeoutSeconds) * time.Second)
+	previous.MessageID = messageID
+	previous.OccurredAt = now
+	previous.CausationID = &causationID
+	return PrepareSourceCollectRequestedMessage(
+		f.registry,
+		previous,
+		SourceCollectRequestedIdentity{
+			MessageID:       messageID,
+			JobID:           previous.Payload.JobID,
+			InvestigationID: previous.Payload.InvestigationID,
+			AttemptNo:       attemptNo,
 		},
 	)
 }
