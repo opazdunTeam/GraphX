@@ -106,7 +106,6 @@ func sourceResultDigest(rawPayload []byte) (string, error) {
 	if !ok {
 		return "", errors.New("source result payload must be a JSON object")
 	}
-	// json.Number values survive re-encoding; only digest is removed before RFC 8785.
 	delete(payload, "digest")
 	encodedPayload, err := json.Marshal(payload)
 	if err != nil {

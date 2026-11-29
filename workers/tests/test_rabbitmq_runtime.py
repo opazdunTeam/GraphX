@@ -975,6 +975,8 @@ async def test_context_creation_uses_job_timeout_budget() -> None:
 
 
 class FakeDelivery:
+    routing_key: str | None = None
+
     def __init__(self, body: bytes, events: list[str]) -> None:
         self.body = body
         self.events = events
@@ -1019,6 +1021,40 @@ async def test_delivery_is_acked_only_after_confirm() -> None:
 
 
 @pytest.mark.asyncio
+async def test_restart_after_confirm_before_ack_replays_exact_result(tmp_path: Path) -> None:
+    class InterruptedDelivery(FakeDelivery):
+        async def ack(self) -> None:
+            raise asyncio.CancelledError
+
+    raw = command_bytes()
+    adapter = FakeAdapter()
+    first_events: list[str] = []
+    first_publisher = FakePublisher(first_events)
+    first = SourceDeliveryHandler(
+        processor(adapter, replay_store=durable_replay_store(tmp_path)),
+        first_publisher,
+        logging.getLogger("test"),
+    )
+    with pytest.raises(asyncio.CancelledError):
+        await first.handle(InterruptedDelivery(raw, first_events))
+    assert first_events == ["publish", "confirm"]
+    assert adapter.calls == 1
+
+    restarted_adapter = FakeAdapter()
+    second_events: list[str] = []
+    second_publisher = FakePublisher(second_events)
+    second = SourceDeliveryHandler(
+        processor(restarted_adapter, replay_store=durable_replay_store(tmp_path)),
+        second_publisher,
+        logging.getLogger("test"),
+    )
+    await second.handle(FakeDelivery(raw, second_events))
+    assert second_events == ["publish", "confirm", "ack"]
+    assert second_publisher.messages == first_publisher.messages
+    assert restarted_adapter.calls == 0
+
+
+@pytest.mark.asyncio
 async def test_lost_confirm_nacks_command_for_redelivery() -> None:
     events: list[str] = []
     delivery = FakeDelivery(command_bytes(), events)
@@ -1038,7 +1074,9 @@ async def test_invalid_command_is_rejected_and_logged_safely(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     events: list[str] = []
-    delivery = FakeDelivery(command_bytes(source="unregistered"), events)
+    raw = command_bytes().replace(b'"attempt_no":1', b'"attempt_no":1e0')
+    raw = raw.replace(b'"schema_version":1', b'"schema_version":2')
+    delivery = FakeDelivery(raw, events)
     logger = logging.getLogger("test-invalid-command")
     handler = SourceDeliveryHandler(
         processor(FakeAdapter()),
@@ -1055,7 +1093,7 @@ async def test_invalid_command_is_rejected_and_logged_safely(
     assert isinstance(context, dict)
     assert context["error_code"] == "INVALID_SOURCE_COMMAND"
     assert context["message_type"] == "source.collect.requested.v1"
-    assert context["source"] == "unregistered"
+    assert context["source"] == "fixture"
     assert context["attempt_no"] == 1
     assert context["dead_lettered_at"]
     assert "query" not in context
@@ -1087,6 +1125,30 @@ async def test_invalid_command_does_not_trust_unknown_message_type(
     context = getattr(record, "context", None)
     assert isinstance(context, dict)
     assert context["message_type"] == "unknown"
+    assert context["source"] == "unknown"
+    assert "unregistered" not in context.values()
+
+
+@pytest.mark.asyncio
+async def test_invalid_command_diagnostics_handle_oversized_integer(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    events: list[str] = []
+    raw = b'{"oversized":' + b"1" * 5_000 + b"}"
+    logger = logging.getLogger("test-oversized-integer")
+    handler = SourceDeliveryHandler(processor(FakeAdapter()), FakePublisher(events), logger)
+
+    delivery = FakeDelivery(raw, events)
+    delivery.routing_key = "source.collect.requested.v1"
+    with caplog.at_level(logging.WARNING, logger=logger.name):
+        await handler.handle(delivery)
+
+    assert events == ["reject:False"]
+    record = next(record for record in caplog.records if record.name == logger.name)
+    context = getattr(record, "context", None)
+    assert isinstance(context, dict)
+    assert context["error_code"] == "INVALID_SOURCE_COMMAND"
+    assert context["message_type"] == "source.collect.requested.v1"
 
 
 @pytest.mark.asyncio

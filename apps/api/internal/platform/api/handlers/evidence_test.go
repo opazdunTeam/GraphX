@@ -167,7 +167,6 @@ func TestGetClaimEvidencePreservesDTOAndLocator(t *testing.T) {
 	claimID, subjectID, objectID, runID, artifactID := uuid.New(), uuid.New(), uuid.New(), uuid.New(), uuid.New()
 	retrievedAt := time.Date(2026, 11, 20, 11, 30, 0, 0, time.UTC)
 	sourceURI := "https://example.test/evidence"
-	// A one-page PDF with the text "Table 1" on page 1 and a real xref table.
 	const pdf = "%PDF-1.4\n" +
 		"1 0 obj\n" +
 		"<< /Type /Catalog /Pages 2 0 R >>\n" +

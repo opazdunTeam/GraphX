@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/opazdunTeam/GraphX/apps/api/internal/contractjson"
 	"github.com/opazdunTeam/GraphX/apps/api/internal/investigations"
 	"github.com/opazdunTeam/GraphX/apps/api/internal/orchestration"
 	"github.com/opazdunTeam/GraphX/apps/api/internal/retries"
@@ -64,7 +65,6 @@ func (f *SourceCollectOutboxFactory) PrepareSourceCollect(
 		Type:        command.Subject.Type,
 		Identifiers: command.Subject.Identifiers,
 	}
-
 	if command.Subject.Name != nil {
 		query.Name = command.Subject.Name
 	}
@@ -115,11 +115,27 @@ func (f *SourceCollectOutboxFactory) PrepareRetry(
 	if err != nil {
 		return nil, fmt.Errorf("validate previous retry command: %w", err)
 	}
-	previous, err := Decode[SourceCollectRequestedPayload](validated, SourceCollectRequestedType)
+	if validated.Type != SourceCollectRequestedType {
+		return nil, &UnexpectedMessageTypeError{Expected: SourceCollectRequestedType, Actual: validated.Type}
+	}
+	canonical, err := contractjson.Canonicalize(validated.Raw)
 	if err != nil {
+		return nil, fmt.Errorf("normalize previous retry command: %w", err)
+	}
+	var wire struct {
+		Envelope[SourceCollectRequestedPayload]
+		OccurredAt json.RawMessage `json:"occurred_at"`
+		Payload    struct {
+			SourceCollectRequestedPayload
+			Deadline json.RawMessage `json:"deadline"`
+		} `json:"payload"`
+	}
+	if err := json.Unmarshal(canonical, &wire); err != nil {
 		return nil, fmt.Errorf("decode previous retry command: %w", err)
 	}
-	if attemptNo != previous.Payload.AttemptNo+1 {
+	previous := wire.Envelope
+	previous.Payload = wire.Payload.SourceCollectRequestedPayload
+	if attemptNo < 2 || attemptNo-1 != previous.Payload.AttemptNo {
 		return nil, errors.New("retry attempt number must increment the previous command by one")
 	}
 	if _, err := uuid.Parse(causationID); err != nil {
@@ -127,7 +143,9 @@ func (f *SourceCollectOutboxFactory) PrepareRetry(
 	}
 	messageID := uuid.NewString()
 	previous.Payload.AttemptNo = attemptNo
-	previous.Payload.Deadline = now.Add(time.Duration(previous.Payload.Limits.TimeoutSeconds) * time.Second)
+	previous.Payload.Deadline = time.Unix(
+		now.Unix()+int64(previous.Payload.Limits.TimeoutSeconds), int64(now.Nanosecond()),
+	).UTC()
 	previous.MessageID = messageID
 	previous.OccurredAt = now
 	previous.CausationID = &causationID

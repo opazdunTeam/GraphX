@@ -1,8 +1,11 @@
 package rabbitmq
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -80,7 +83,15 @@ func TestSourceCollectOutboxFactoryPrepareRetryPreservesRootAndChangesAttemptIde
 	if err != nil {
 		t.Fatal(err)
 	}
-	message, err := factory.PrepareRetry([]byte(previous.JSONPayload()), envelope.Payload.AttemptNo+1, failureID, now)
+	raw := []byte(previous.JSONPayload())
+	raw = bytes.Replace(raw, []byte(`"schema_version":1`), []byte(`"schema_version":1.0`), 1)
+	raw = bytes.Replace(raw, []byte(`"attempt_no":1`), []byte(`"attempt_no":1e0`), 1)
+	raw = bytes.Replace(raw, []byte(`"timeout_seconds":30`), []byte(`"timeout_seconds":3e1`), 1)
+	for _, timestamp := range []time.Time{envelope.OccurredAt, envelope.Payload.Deadline} {
+		formatted := timestamp.Format(time.RFC3339)
+		raw = bytes.ReplaceAll(raw, []byte(formatted), []byte(strings.ToLower(formatted)))
+	}
+	message, err := factory.PrepareRetry(raw, envelope.Payload.AttemptNo+1, failureID, now)
 	if err != nil {
 		t.Fatalf("PrepareRetry() error = %v", err)
 	}
@@ -99,6 +110,16 @@ func TestSourceCollectOutboxFactoryPrepareRetryPreservesRootAndChangesAttemptIde
 		retry.CausationID == nil || *retry.CausationID != failureID ||
 		!retry.Payload.Deadline.Equal(now.Add(time.Duration(retry.Payload.Limits.TimeoutSeconds)*time.Second)) {
 		t.Fatalf("retry command identity = %#v", retry)
+	}
+	if farPrevious := bytes.Replace(raw, []byte(`"timeout_seconds":3e1`), []byte(`"timeout_seconds":9223372037`), 1); strconv.IntSize == 64 {
+		message, err := factory.PrepareRetry(farPrevious, envelope.Payload.AttemptNo+1, failureID, now)
+		if err != nil {
+			t.Fatalf("prepare long timeout: %v", err)
+		}
+		wantDeadline := time.Unix(now.Unix()+9_223_372_037, 0).UTC().Format(time.RFC3339)
+		if !strings.Contains(message.JSONPayload(), wantDeadline) {
+			t.Fatalf("retry command does not contain deadline %s", wantDeadline)
+		}
 	}
 }
 

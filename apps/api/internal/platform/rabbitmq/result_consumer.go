@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
+	"math/big"
 	"net"
 	"strings"
 	"time"
@@ -24,6 +26,8 @@ const (
 	resultRetryDelay        = time.Second
 	resultCloseTimeout      = time.Second
 )
+
+const resultDiagnosticLookupTimeout = time.Second
 
 type SourceResultHandler interface {
 	Handle(
@@ -200,7 +204,6 @@ func (c *SourceResultConsumer) handleDelivery(ctx context.Context, delivery amqp
 				reasonCode = "invalid_source_result"
 			}
 			fields = append(fields, "error_code", reasonCode)
-			fields = append(fields, c.diagnosticFields(ctx, delivery)...)
 		} else {
 			if id, parseErr := uuid.Parse(delivery.MessageId); parseErr == nil {
 				fields = append(fields, "message_id", id.String())
@@ -217,7 +220,7 @@ func (c *SourceResultConsumer) handleDelivery(ctx context.Context, delivery amqp
 			return fmt.Errorf("reject RabbitMQ source result delivery: %w", nackErr)
 		}
 		if permanent {
-			c.logger.Warn("source result rejected for dead-lettering", fields...)
+			c.logger.Warn("source result rejected for dead-lettering", append(fields, c.diagnosticFields(ctx, delivery)...)...)
 		} else {
 			c.logger.Error("source result processing failed and was requeued", fields...)
 		}
@@ -242,8 +245,11 @@ func (c *SourceResultConsumer) handleDelivery(ctx context.Context, delivery amqp
 }
 
 func (c *SourceResultConsumer) diagnosticFields(ctx context.Context, delivery amqp.Delivery) []any {
+	rejectedAt := time.Now().UTC().Format(time.RFC3339Nano)
 	messageType := "unknown"
-	if isSourceResultType(delivery.Type) {
+	if isSourceResultType(delivery.RoutingKey) {
+		messageType = delivery.RoutingKey
+	} else if isSourceResultType(delivery.Type) {
 		messageType = delivery.Type
 	}
 	source := "unknown"
@@ -254,26 +260,38 @@ func (c *SourceResultConsumer) diagnosticFields(ctx context.Context, delivery am
 		messageID = id.String()
 	}
 	var envelope struct {
-		Type    string `json:"type"`
+		Type    json.RawMessage `json:"type"`
 		Payload struct {
-			JobID     string `json:"job_id"`
-			AttemptNo int    `json:"attempt_no"`
+			JobID     json.RawMessage `json:"job_id"`
+			AttemptNo json.RawMessage `json:"attempt_no"`
 		} `json:"payload"`
 	}
 	if len(delivery.Body) <= 1<<20 && json.Unmarshal(delivery.Body, &envelope) == nil {
-		if isSourceResultType(envelope.Type) {
-			messageType = envelope.Type
+		var envelopeType string
+		if messageType == "unknown" && json.Unmarshal(envelope.Type, &envelopeType) == nil &&
+			isSourceResultType(envelopeType) {
+			messageType = envelopeType
 		}
-		if id, err := uuid.Parse(envelope.Payload.JobID); err == nil {
-			jobID = id.String()
-			if envelope.Payload.AttemptNo > 0 {
-				attemptNo = envelope.Payload.AttemptNo
+		var attempt float64
+		rawAttempt := envelope.Payload.AttemptNo
+		if len(rawAttempt) <= 128 && json.Unmarshal(rawAttempt, &attempt) == nil &&
+			attempt > 0 && attempt <= math.MaxInt32 && attempt == math.Trunc(attempt) {
+			if exact, ok := new(big.Rat).SetString(string(rawAttempt)); ok && exact.IsInt() {
+				attemptNo = int(attempt)
 			}
-			if c.sourceLookup != nil {
-				if code, err := c.sourceLookup.SourceCode(ctx, jobID); err == nil {
-					if safe := safeDiagnosticText(code, 64); safe != "" {
-						source = safe
-					}
+		}
+		var payloadJobID string
+		if json.Unmarshal(envelope.Payload.JobID, &payloadJobID) == nil {
+			if id, err := uuid.Parse(payloadJobID); err == nil {
+				jobID = id.String()
+			}
+		}
+		if jobID != "" && c.sourceLookup != nil {
+			lookupCtx, cancel := context.WithTimeout(ctx, resultDiagnosticLookupTimeout)
+			defer cancel()
+			if code, err := c.sourceLookup.SourceCode(lookupCtx, jobID); err == nil {
+				if safe := safeDiagnosticText(code, 64); safe != "" {
+					source = safe
 				}
 			}
 		}
@@ -282,7 +300,7 @@ func (c *SourceResultConsumer) diagnosticFields(ctx context.Context, delivery am
 		"message_type", messageType,
 		"source", source,
 		"attempt_no", attemptNo,
-		"dead_lettered_at", time.Now().UTC().Format(time.RFC3339Nano),
+		"dead_lettered_at", rejectedAt,
 	}
 	if jobID != "" {
 		fields = append(fields, "job_id", jobID)

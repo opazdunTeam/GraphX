@@ -3,14 +3,18 @@
 package postgres
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/opazdunTeam/GraphX/apps/api/internal/orchestration"
 	"github.com/opazdunTeam/GraphX/apps/api/internal/platform/rabbitmq"
+	"github.com/opazdunTeam/GraphX/apps/api/internal/retries"
 )
 
 func TestStoreMarkQueuedDoesNotLowerTerminalState(t *testing.T) {
@@ -130,7 +134,7 @@ func TestStoreRetryAndNewAttemptIncrement(t *testing.T) {
 	}
 }
 
-func TestStoreListDueRetriesFiltersIneligibleJobs(t *testing.T) {
+func TestStoreDispatchesOnlyDueRetriesOnce(t *testing.T) {
 	ctx := t.Context()
 	pool, err := Open(ctx, testPostgresConfig())
 	if err != nil {
@@ -155,7 +159,7 @@ func TestStoreListDueRetriesFiltersIneligibleJobs(t *testing.T) {
 	expectedMessageID := ""
 	for index, test := range tests {
 		investigationID := fmt.Sprintf("10000000-0000-4000-8000-%012d", 700+index)
-		jobID := fmt.Sprintf("20000000-0000-4000-8000-%012d", 700+index)
+		jobID := fmt.Sprintf("20000000-0000-4000-8000-%012x", 700+index)
 		messageID := fmt.Sprintf("30000000-0000-4000-8000-%012d", 700+index)
 		resultID := fmt.Sprintf("40000000-0000-4000-8000-%012d", 700+index)
 		seedRunningInvestigation(t, ctx, pool, investigationID, test.name)
@@ -168,12 +172,14 @@ func TestStoreListDueRetriesFiltersIneligibleJobs(t *testing.T) {
 			t.Fatalf("seed source job for %s: %v", test.name, err)
 		}
 		if test.hasReceipt {
-			command := sourceCollectRequestedOutboxMessage(messageID, jobID, investigationID, 1)
+			command := sourceCollectRequestedOutboxMessage(messageID, strings.ToUpper(jobID), investigationID, 1)
+			payload := strings.Replace(command.JSONPayload(), `"attempt_no":1`, `"attempt_no":1.0`, 1)
+			payload = strings.Replace(payload, "Ada Lovelace", "Ада Лавлейс", 1)
 			if _, err := pool.Exec(ctx, `
 				insert into outbox_messages (
 					id, message_type, aggregate_type, aggregate_id, payload
 				) values ($1, $2, 'source_job', $3, $4::jsonb)
-			`, command.OutboxID(), command.MessageType(), command.AggregateID(), command.JSONPayload()); err != nil {
+			`, command.OutboxID(), command.MessageType(), command.AggregateID(), payload); err != nil {
 				t.Fatalf("seed retry command for %s: %v", test.name, err)
 			}
 			if _, err := pool.Exec(ctx, `
@@ -208,7 +214,18 @@ func TestStoreListDueRetriesFiltersIneligibleJobs(t *testing.T) {
 		}
 	}
 
-	due, err := NewStore(pool).ListDueRetries(ctx, now, 100)
+	store := NewStore(pool)
+	retryConfig, err := pgxpool.ParseConfig(testPostgresConfig().DSN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	retryConfig.ConnConfig.RuntimeParams["client_encoding"] = "LATIN1"
+	retryPool, err := pgxpool.NewWithConfig(ctx, retryConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(retryPool.Close)
+	due, err := NewStore(retryPool).ListDueRetries(ctx, now, 100)
 	if err != nil {
 		t.Fatalf("ListDueRetries() error = %v", err)
 	}
@@ -217,12 +234,93 @@ func TestStoreListDueRetriesFiltersIneligibleJobs(t *testing.T) {
 		due[0].AttemptNo != 1 || len(due[0].PreviousCommand) == 0 {
 		t.Fatalf("due retries = %#v, want only job %s from message %s", due, expectedJobID, expectedMessageID)
 	}
-	sourceCode, err := NewStore(pool).SourceCode(ctx, expectedJobID)
+	sourceCode, err := store.SourceCode(ctx, expectedJobID)
 	if err != nil {
 		t.Fatalf("SourceCode() error = %v", err)
 	}
 	if sourceCode != "fixture" {
 		t.Fatalf("SourceCode() = %q, want fixture", sourceCode)
+	}
+
+	registry, err := rabbitmq.NewSchemaRegistry(filepath.Join("..", "..", "..", "..", "..", "..", "contracts", "schemas"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	factory, err := rabbitmq.NewSourceCollectOutboxFactory(registry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, err := factory.PrepareRetry(due[0].PreviousCommand, 2, expectedMessageID, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(first.JSONPayload(), "Ада Лавлейс") {
+		t.Fatal("retry command lost the original Unicode query")
+	}
+	second, err := factory.PrepareRetry(due[0].PreviousCommand, 2, expectedMessageID, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, lockQuery := range []string{
+		"select id from source_jobs where id = $1 for update",
+		"select id from investigations where id = (select investigation_id from source_jobs where id = $1) for update",
+	} {
+		tx, err := pool.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, lockErr := tx.Exec(ctx, lockQuery, expectedJobID)
+		claimCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		claimErr := store.StartDueRetry(claimCtx, expectedJobID, 2, first)
+		cancel()
+		if err := tx.Rollback(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if lockErr != nil {
+			t.Fatal(lockErr)
+		}
+		if !errors.Is(claimErr, retries.ErrRetryNoLongerDue) {
+			t.Fatalf("locked row did not skip retry: %v", claimErr)
+		}
+	}
+	start := make(chan struct{})
+	results := make(chan error, 2)
+	for _, message := range []orchestration.OutboxMessage{first, second} {
+		go func() {
+			<-start
+			results <- store.StartDueRetry(ctx, expectedJobID, 2, message)
+		}()
+	}
+	close(start)
+	started := 0
+	for range 2 {
+		switch err := <-results; {
+		case err == nil:
+			started++
+		case errors.Is(err, retries.ErrRetryNoLongerDue):
+		default:
+			t.Fatalf("start concurrent retry: %v", err)
+		}
+	}
+	if started != 1 {
+		t.Fatalf("started retries = %d, want 1", started)
+	}
+	if err := store.ScheduleRetry(ctx, expectedJobID, now, "SOURCE_TIMEOUT", "timeout"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.StartDueRetry(ctx, expectedJobID, 2, first); !errors.Is(err, retries.ErrRetryNoLongerDue) {
+		t.Fatalf("start stale retry after newer failure: %v", err)
+	}
+	var attemptNo, outboxCount int
+	var status string
+	if err := pool.QueryRow(ctx, `
+		select status, attempt_no, (select count(*) from outbox_messages where aggregate_id = $1)
+		from source_jobs where id = $1
+	`, expectedJobID).Scan(&status, &attemptNo, &outboxCount); err != nil {
+		t.Fatal(err)
+	}
+	if status != "retry_wait" || attemptNo != 2 || outboxCount != 2 {
+		t.Fatalf("retry state = %s, attempt %d, outbox count %d", status, attemptNo, outboxCount)
 	}
 }
 

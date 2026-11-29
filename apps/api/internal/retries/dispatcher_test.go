@@ -2,7 +2,6 @@ package retries
 
 import (
 	"context"
-	"errors"
 	"testing"
 	"time"
 
@@ -12,19 +11,19 @@ import (
 type storeStub struct {
 	retries []DueRetry
 	started int
-	err     error
+	skipJob string
 }
 
 func (s *storeStub) ListDueRetries(context.Context, time.Time, int) ([]DueRetry, error) {
 	return s.retries, nil
 }
 
-func (s *storeStub) StartNewAttempt(context.Context, string, int, orchestration.OutboxMessage) error {
-	if errors.Is(s.err, ErrRetryNoLongerDue) {
-		return s.err
+func (s *storeStub) StartDueRetry(_ context.Context, jobID string, _ int, _ orchestration.OutboxMessage) error {
+	if jobID == s.skipJob {
+		return ErrRetryNoLongerDue
 	}
 	s.started++
-	return s.err
+	return nil
 }
 
 type factoryStub struct {
@@ -46,13 +45,14 @@ func (testOutboxMessage) Operation() string       { return "search_subject" }
 func (testOutboxMessage) AttemptNo() int          { return 2 }
 func (testOutboxMessage) JSONPayload() string     { return "{}" }
 
-func TestDispatchDueSkipsRetryClaimedByAnotherDispatcher(t *testing.T) {
+func TestDispatchDueContinuesAfterSkippedRetry(t *testing.T) {
 	now := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
 	store := &storeStub{
 		retries: []DueRetry{
 			{JobID: "job", AttemptNo: 1, PreviousResultMessageID: "failure", PreviousCommand: []byte("{}")},
+			{JobID: "next-job", AttemptNo: 1, PreviousResultMessageID: "failure", PreviousCommand: []byte("{}")},
 		},
-		err: ErrRetryNoLongerDue,
+		skipJob: "job",
 	}
 	factory := &factoryStub{}
 	dispatcher, err := NewDispatcher(store, factory, 10)
@@ -63,7 +63,7 @@ func TestDispatchDueSkipsRetryClaimedByAnotherDispatcher(t *testing.T) {
 	if err != nil {
 		t.Fatalf("DispatchDue() error = %v", err)
 	}
-	if dispatched != 0 || store.started != 0 || factory.calls != 1 {
+	if dispatched != 1 || store.started != 1 || factory.calls != 2 {
 		t.Fatalf("DispatchDue() = %d, starts %d, factory calls %d", dispatched, store.started, factory.calls)
 	}
 }

@@ -88,7 +88,6 @@ func (h *Handler) prepareArtifactContent(c *gin.Context, id uuid.UUID) (evidence
 	if h.artifactReadTimeout > 0 && h.artifactWriteTimeout > 0 {
 		deadline := time.Now().Add(h.artifactReadTimeout)
 		controller := http.NewResponseController(c.Writer)
-		// Leave a full write budget for either the verified file or a Problem response.
 		_ = controller.SetWriteDeadline(deadline.Add(h.artifactWriteTimeout))
 		defer func() {
 			_ = controller.SetWriteDeadline(time.Now().Add(h.artifactWriteTimeout))

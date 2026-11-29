@@ -82,8 +82,6 @@ function isInternalApiPath(node) {
     .join('')
     .replaceAll('\\', '/')
 
-  // A dynamic segment can extend the public barrel into an internal module.
-  // Treat an explicit shared/api path in the static template shape as internal.
   return /(?:^|\/)shared\/api(?:\/|$)/.test(staticPath)
 }
 

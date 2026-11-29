@@ -23,7 +23,6 @@ const investigationStages = new Set<InvestigationStatusSnapshot['stage']>([
   'completed',
 ])
 const uuidPattern = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i
-// Status timestamps use Go time.Time, which cannot represent leap seconds.
 const dateTimePattern =
   /^\d{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/i
 
@@ -31,7 +30,6 @@ function isDateTime(value: unknown): boolean {
   if (typeof value !== 'string') return false
   if (dateTimePattern.exec(value)?.[0] !== value) return false
   const day = value.slice(0, 10)
-  // Date rolls an invalid day of the month into the next month.
   return new Date(`${day}T00:00:00Z`).getUTCDate() === Number(day.slice(-2))
 }
 

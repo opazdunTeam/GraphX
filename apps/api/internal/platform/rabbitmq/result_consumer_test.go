@@ -119,7 +119,7 @@ func TestDeadLetterDiagnosticsContainOnlySafeMetadata(t *testing.T) {
 		Type:      "untrusted type",
 		Body: []byte(`{
 			"type":"source.collect.failed.v1",
-			"payload":{"job_id":"22222222-2222-4222-8222-222222222222","attempt_no":3}
+			"payload":{"job_id":"22222222-2222-4222-8222-222222222222","attempt_no":3e0}
 		}`),
 	})
 	got := make(map[string]any, len(fields)/2)
@@ -136,6 +136,44 @@ func TestDeadLetterDiagnosticsContainOnlySafeMetadata(t *testing.T) {
 	}
 	if got["message_type"] == "untrusted type" {
 		t.Fatalf("unvalidated message type leaked: %#v", got)
+	}
+}
+
+func TestResultIsRejectedBeforeBoundedSourceLookup(t *testing.T) {
+	acknowledger := make(resultAcknowledger, 1)
+	var logs bytes.Buffer
+	consumer := SourceResultConsumer{
+		logger: slog.New(slog.NewJSONHandler(&logs, nil)),
+		handler: resultHandlerFunc(func(context.Context, ingestion.ResultDeliveryMetadata, []byte) (ingestion.ResultConsumerOutcome, error) {
+			return ingestion.ResultConsumerOutcome{}, ingestion.NewPermanentResultError(errors.New("invalid result"))
+		}),
+		sourceLookup: sourceCodeLookupFunc(func(ctx context.Context, _ string) (string, error) {
+			select {
+			case got := <-acknowledger:
+				if got.ack || got.requeue {
+					t.Fatalf("invalid result settlement = %+v, want NACK without requeue", got)
+				}
+			default:
+				t.Fatal("source lookup ran before rejecting the delivery")
+			}
+			if deadline, ok := ctx.Deadline(); !ok || time.Until(deadline) > resultDiagnosticLookupTimeout {
+				t.Fatal("source lookup has no short deadline")
+			}
+			return "", errors.New("database unavailable")
+		}),
+	}
+	err := consumer.handleDelivery(t.Context(), amqp.Delivery{
+		Acknowledger: acknowledger,
+		RoutingKey:   SourceCollectFailedType,
+		Body:         []byte(`{"payload":{"job_id":"22222222-2222-4222-8222-222222222222","attempt_no":1.0000000000000001}}`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, field := range []string{`"message_type":"source.collect.failed.v1"`, `"source":"unknown"`, `"job_id":"22222222-2222-4222-8222-222222222222"`, `"attempt_no":0`} {
+		if !bytes.Contains(logs.Bytes(), []byte(field)) {
+			t.Errorf("missing %s in %s", field, logs.String())
+		}
 	}
 }
 

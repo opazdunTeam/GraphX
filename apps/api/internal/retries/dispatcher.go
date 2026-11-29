@@ -22,7 +22,7 @@ type DueRetry struct {
 
 type Store interface {
 	ListDueRetries(context.Context, time.Time, int) ([]DueRetry, error)
-	StartNewAttempt(context.Context, string, int, orchestration.OutboxMessage) error
+	StartDueRetry(context.Context, string, int, orchestration.OutboxMessage) error
 }
 
 type MessageFactory interface {
@@ -54,7 +54,11 @@ func (d *Dispatcher) DispatchDue(ctx context.Context, now time.Time) (int, error
 		return 0, fmt.Errorf("list due source job retries: %w", err)
 	}
 	dispatched := 0
+	var dispatchErr error
 	for _, retry := range retries {
+		if err := ctx.Err(); err != nil {
+			return dispatched, errors.Join(dispatchErr, err)
+		}
 		message, err := d.factory.PrepareRetry(
 			retry.PreviousCommand,
 			retry.AttemptNo+1,
@@ -62,15 +66,17 @@ func (d *Dispatcher) DispatchDue(ctx context.Context, now time.Time) (int, error
 			now,
 		)
 		if err != nil {
-			return dispatched, fmt.Errorf("prepare retry for source job %s: %w", retry.JobID, err)
+			dispatchErr = errors.Join(dispatchErr, fmt.Errorf("prepare retry for source job %s: %w", retry.JobID, err))
+			continue
 		}
-		if err := d.store.StartNewAttempt(ctx, retry.JobID, retry.AttemptNo+1, message); err != nil {
+		if err := d.store.StartDueRetry(ctx, retry.JobID, retry.AttemptNo+1, message); err != nil {
 			if errors.Is(err, ErrRetryNoLongerDue) {
 				continue
 			}
-			return dispatched, fmt.Errorf("start retry for source job %s: %w", retry.JobID, err)
+			dispatchErr = errors.Join(dispatchErr, fmt.Errorf("start retry for source job %s: %w", retry.JobID, err))
+			continue
 		}
 		dispatched++
 	}
-	return dispatched, nil
+	return dispatched, dispatchErr
 }

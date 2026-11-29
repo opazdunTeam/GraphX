@@ -283,6 +283,24 @@ func TestResultConsumerClassifiesFailedResults(t *testing.T) {
 	}
 }
 
+func TestRetryDelayBoundsJitterAndRetryAfter(t *testing.T) {
+	consumer := ResultConsumer{jitter: randomRetryJitter}
+	for attempt, base := range []time.Duration{
+		30 * time.Second, 2 * time.Minute, 10 * time.Minute, 10 * time.Minute,
+	} {
+		for range 100 {
+			delay := consumer.retryDelay(attempt+1, nil)
+			if delay < base*3/4 || delay > base*5/4 {
+				t.Fatalf("attempt %d delay = %v, want within 25%% of %v", attempt+1, delay, base)
+			}
+		}
+	}
+	retryAfter := 7 * 24 * 60 * 60
+	if got := consumer.retryDelay(1, &retryAfter); got != 24*time.Hour {
+		t.Fatalf("delay with retry_after_seconds = %v, want 24 hours", got)
+	}
+}
+
 func newResultConsumerForTest(
 	t *testing.T,
 	validator ResultMessageValidator,

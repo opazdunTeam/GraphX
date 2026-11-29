@@ -185,7 +185,6 @@ func aggregateSourceState(counts map[orchestration.Status]int) string {
 	}
 }
 
-// Public details are fixed text. Stored adapter diagnostics can contain sensitive data.
 var sourceErrorDetails = map[string]string{
 	"SOURCE_TIMEOUT":               "The source did not respond in time.",
 	"SOURCE_NETWORK_ERROR":         "A network error prevented access to the source.",

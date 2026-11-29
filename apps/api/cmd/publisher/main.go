@@ -113,6 +113,7 @@ func run() error {
 	logger.Info("outbox publisher started")
 	ticker := time.NewTicker(publisherPollInterval)
 	defer ticker.Stop()
+	var nextRetryPoll time.Time
 	for {
 		if err := ctx.Err(); err != nil {
 			logger.Info("outbox publisher stopping")
@@ -126,13 +127,17 @@ func run() error {
 			return fmt.Errorf("publisher metrics server failed: %w", serveErr)
 		default:
 		}
-		retryCount, retryErr := retryDispatcher.DispatchDue(ctx, time.Now().UTC())
-		if retryErr != nil {
-			logger.Error("source retry dispatch failed", "outcome", "failed")
-			return errors.New("source retry dispatch failed")
-		}
-		if retryCount > 0 {
-			logger.Info("source retries dispatched", "count", retryCount)
+		if now := time.Now(); !now.Before(nextRetryPoll) {
+			retryCtx, cancel := context.WithTimeout(ctx, publisherPollInterval)
+			retryCount, retryErr := retryDispatcher.DispatchDue(retryCtx, now.UTC())
+			cancel()
+			nextRetryPoll = time.Now().Add(publisherPollInterval)
+			if retryErr != nil && ctx.Err() == nil {
+				logger.Error("source retry dispatch failed", "error_code", "retry_dispatch_failed")
+			}
+			if retryCount > 0 {
+				logger.Info("source retries dispatched", "count", retryCount)
+			}
 		}
 		publishStartedAt := time.Now()
 		result, err := publisher.PublishOne(ctx)

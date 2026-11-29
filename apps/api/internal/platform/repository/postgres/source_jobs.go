@@ -20,7 +20,7 @@ func (s *Store) ListDueRetries(ctx context.Context, now time.Time, limit int) ([
 		return nil, errors.New("retry batch limit must be positive")
 	}
 	rows, err := s.pool.Query(ctx, `
-		select job.id::text, job.attempt_no, result.message_id::text, command.payload::text
+		select job.id::text, job.attempt_no, result.message_id::text, convert_to(command.payload::text, 'UTF8')
 		from source_jobs job
 		join investigations investigation on investigation.id = job.investigation_id
 		join source_job_results result
@@ -33,7 +33,7 @@ func (s *Store) ListDueRetries(ctx context.Context, now time.Time, limit int) ([
 			where outbox.aggregate_type = 'source_job'
 				and outbox.aggregate_id = job.id
 				and outbox.message_type = 'source.collect.requested.v1'
-				and (outbox.payload->'payload'->>'attempt_no')::integer = job.attempt_no
+				and outbox.payload->'payload'->'attempt_no' = to_jsonb(job.attempt_no)
 			order by outbox.created_at desc, outbox.id desc
 			limit 1
 		) command on true
@@ -167,6 +167,25 @@ func (s *Store) StartNewAttempt(
 	expectedAttemptNo int,
 	message orchestration.OutboxMessage,
 ) error {
+	return s.startNewAttempt(ctx, jobID, expectedAttemptNo, message, false)
+}
+
+func (s *Store) StartDueRetry(
+	ctx context.Context,
+	jobID string,
+	expectedAttemptNo int,
+	message orchestration.OutboxMessage,
+) error {
+	return s.startNewAttempt(ctx, jobID, expectedAttemptNo, message, true)
+}
+
+func (s *Store) startNewAttempt(
+	ctx context.Context,
+	jobID string,
+	expectedAttemptNo int,
+	message orchestration.OutboxMessage,
+	automatic bool,
+) error {
 	if s.pool == nil {
 		return errors.New("new source job attempt requires a pool-backed store")
 	}
@@ -174,6 +193,10 @@ func (s *Store) StartNewAttempt(
 		return fmt.Errorf("validate retry outbox message: %w", err)
 	}
 
+	lock := "for update"
+	if automatic {
+		lock += " skip locked"
+	}
 	return s.WithinTransaction(ctx, func(txStore *Store) error {
 		var status orchestration.Status
 		var operation, investigationID, investigationStatus string
@@ -184,13 +207,21 @@ func (s *Store) StartNewAttempt(
 			       coalesce(next_attempt_at <= now(), false)
 			from source_jobs
 			where id = $1
-			for update
-		`, jobID).Scan(&status, &operation, &investigationID, &oldAttempt, &maxAttempts, &retryDue); err != nil {
+		`+lock, jobID).Scan(&status, &operation, &investigationID, &oldAttempt, &maxAttempts, &retryDue); err != nil {
+			if automatic && errors.Is(err, pgx.ErrNoRows) {
+				return retries.ErrRetryNoLongerDue
+			}
 			return fmt.Errorf("lock source job: %w", err)
 		}
+		if automatic && (status != orchestration.StatusRetryWait || !retryDue || expectedAttemptNo-1 != oldAttempt) {
+			return retries.ErrRetryNoLongerDue
+		}
 		if err := txStore.db.QueryRow(ctx, `
-			select status from investigations where id = $1 for update
-		`, investigationID).Scan(&investigationStatus); err != nil {
+			select status from investigations where id = $1
+		`+lock, investigationID).Scan(&investigationStatus); err != nil {
+			if automatic && errors.Is(err, pgx.ErrNoRows) {
+				return retries.ErrRetryNoLongerDue
+			}
 			return fmt.Errorf("lock retry investigation: %w", err)
 		}
 		if investigationStatus != "running" {
@@ -456,7 +487,7 @@ func validateOutboxMessage(
 	if strings.TrimSpace(message.JSONPayload()) == "" {
 		return errors.New("outbox message payload is required")
 	}
-	if message.AggregateID() != expectedJobID {
+	if !strings.EqualFold(message.AggregateID(), expectedJobID) {
 		return fmt.Errorf(
 			"outbox aggregate %q does not match source job %q",
 			message.AggregateID(), expectedJobID,
