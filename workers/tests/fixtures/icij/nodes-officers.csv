@@ -1,0 +1,3 @@
+node_id,name,countries,country_codes,sourceID,valid_until,note
+99000001,Élia Graphx-fixture,,,Synthetic Fixture,,
+99000002,Élia Graphx-fixture,,,Synthetic Fixture,Synthetic coverage through 2015,"Synthetic note, with comma"
