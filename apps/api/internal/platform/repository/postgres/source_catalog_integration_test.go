@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"testing"
 	"time"
 
@@ -18,7 +19,7 @@ import (
 	"github.com/opazdunTeam/GraphX/apps/api/internal/platform/config"
 )
 
-func TestListSourcesUsesRegisteredFixture(t *testing.T) {
+func TestListSourcesUsesRegisteredCatalog(t *testing.T) {
 	ctx := context.Background()
 	pool, err := Open(ctx, testPostgresConfig())
 	if err != nil {
@@ -37,10 +38,16 @@ func TestListSourcesUsesRegisteredFixture(t *testing.T) {
 	if err := json.Unmarshal(response.Body.Bytes(), &catalog); err != nil {
 		t.Fatal(err)
 	}
-	if len(catalog.Items) != 1 || catalog.UpdatedAt.IsZero() {
+	fixtureIndex := slices.IndexFunc(catalog.Items, func(item generated.SourceCatalogItem) bool {
+		return item.Code == "fixture"
+	})
+	icijIndex := slices.IndexFunc(catalog.Items, func(item generated.SourceCatalogItem) bool {
+		return item.Code == "icij"
+	})
+	if fixtureIndex < 0 || icijIndex <= fixtureIndex || catalog.UpdatedAt.IsZero() {
 		t.Fatalf("unexpected catalog: %#v", catalog)
 	}
-	fixture := catalog.Items[0]
+	fixture := catalog.Items[fixtureIndex]
 	if fixture.Code != "fixture" || fixture.Name != "Fixture" || fixture.Mode != "file" || !fixture.Enabled {
 		t.Fatalf("unexpected fixture: %#v", fixture)
 	}
@@ -48,5 +55,9 @@ func TestListSourcesUsesRegisteredFixture(t *testing.T) {
 		len(fixture.EntityTypes) != 1 || fixture.EntityTypes[0] != generated.EntityTypePerson ||
 		fixture.Health.State != generated.SourceHealthStateUnknown {
 		t.Fatalf("unexpected fixture capabilities: %#v", fixture)
+	}
+	icij := catalog.Items[icijIndex]
+	if icij.Code != "icij" || icij.Name != "ICIJ Offshore Leaks" || icij.Mode != "bulk" || icij.Enabled {
+		t.Fatalf("unexpected ICIJ catalog entry: %#v", icij)
 	}
 }

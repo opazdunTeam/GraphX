@@ -1,7 +1,7 @@
 """Stable adapter boundary; transport and infrastructure stay in the runtime."""
 
 import logging
-from collections.abc import AsyncIterable, AsyncIterator, Mapping
+from collections.abc import AsyncIterable, AsyncIterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Literal, Protocol, Self
@@ -155,6 +155,9 @@ class AdapterContext(Protocol):
     deadline: datetime
     secrets: SecretProvider
     progress: ProgressReporter
+
+    @property
+    def saved_artifacts(self) -> Sequence[ArtifactReference]: ...
 
     def is_cancelled(self) -> bool: ...
 

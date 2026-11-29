@@ -20,6 +20,8 @@ from graphx_workers.runtime.replay import FileTerminalReplayStore
 from graphx_workers.runtime.s3 import build_artifact_store
 from graphx_workers.runtime.terminal import TerminalMessageFactory
 from graphx_workers.sources.fixture import FixtureAdapter
+from graphx_workers.sources.icij.adapter import ICIJAdapter
+from graphx_workers.sources.icij.snapshot import SnapshotStore
 
 
 def build_parser(kind: WorkerKind) -> argparse.ArgumentParser:
@@ -92,14 +94,17 @@ async def run_source_worker(
             }
         },
     )
+    if registrations is None:
+        registrations = (AdapterRegistration(adapter=FixtureAdapter()),)
+        if settings.source_icij_enabled:
+            snapshots = SnapshotStore(settings.icij_snapshot_directory, settings.artifact_max_bytes)
+            registrations += (AdapterRegistration(adapter=ICIJAdapter(snapshots)),)
     processor = SourceCommandProcessor(
         registry,
         TerminalMessageFactory(registry),
         replay_store,
         ArtifactContextFactory(artifact_store, settings, logger),
-        (AdapterRegistration(adapter=FixtureAdapter()),)
-        if registrations is None
-        else registrations,
+        registrations,
         job_timeout=settings.worker_job_timeout,
         result_finalizer=ManifestResultFinalizer(
             registry,

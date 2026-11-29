@@ -42,6 +42,8 @@ class WorkerSettings(BaseSettings):
     worker_job_timeout: timedelta = Field(default=timedelta(minutes=5))
     worker_shutdown_timeout: timedelta = Field(default=timedelta(seconds=30))
     playwright_enabled: bool = False
+    source_icij_enabled: bool = False
+    icij_snapshot_directory: Path = Path(".data/icij")
 
     rabbitmq_url: str | None = None
     rabbitmq_prefetch_source: PositiveInt = 4
@@ -234,6 +236,8 @@ class WorkerSettings(BaseSettings):
             raise ValueError(
                 "ARTIFACT_ALLOWED_MEDIA_TYPES must include application/json for source workers"
             )
+        if self.source_icij_enabled and "application/zip" not in allowed_media_types:
+            raise ValueError("ARTIFACT_ALLOWED_MEDIA_TYPES must include application/zip for ICIJ")
 
     def allowed_artifact_media_types(self) -> frozenset[str]:
         return frozenset(

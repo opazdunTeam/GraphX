@@ -11,7 +11,7 @@ func (s *InvestigationStore) ListSources(ctx context.Context) ([]investigations.
 	rows, err := s.pool.Query(ctx, `
 		select code, name, mode, enabled
 		from sources
-		where code = 'fixture'
+		order by launch_order, code
 	`)
 	if err != nil {
 		return nil, fmt.Errorf("query source catalog: %w", err)

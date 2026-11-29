@@ -3,6 +3,7 @@
 import argparse
 import asyncio
 import hashlib
+import io
 import json
 import os
 import shutil
@@ -13,6 +14,7 @@ from collections.abc import Callable
 from contextlib import ExitStack
 from copy import copy
 from dataclasses import replace
+from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import monotonic, sleep
@@ -20,6 +22,7 @@ from typing import Any
 from urllib.error import URLError
 from urllib.request import ProxyHandler, Request, build_opener
 from uuid import UUID, uuid4
+from zipfile import ZipFile, ZipInfo
 
 import aio_pika
 import boto3  # type: ignore[import-untyped]
@@ -43,6 +46,7 @@ from graphx_workers.runtime.rabbitmq import (
 from graphx_workers.runtime.terminal import COMPLETED_ROUTING_KEY, FAILED_ROUTING_KEY
 from graphx_workers.sources.fixture import FixtureAdapter
 from graphx_workers.sources.fixture.client import FixtureCase, FixtureClient, FixtureResponse
+from graphx_workers.sources.icij.snapshot import ARCHIVE_URL, CSV_NAME, SnapshotStore
 
 ROOT = Path(__file__).resolve().parents[2]
 API = ROOT / "apps/api"
@@ -253,10 +257,14 @@ class Stack:
     def binary_name(name: str) -> str:
         return name + ".exe" if os.name == "nt" else name
 
-    def start_process(self, name: str) -> None:
+    def start_process(self, name: str, *, production_worker: bool = False) -> None:
         command = [str(self.directory / self.binary_name(name))]
         if name == "worker":
-            command = [sys.executable, str(Path(__file__).resolve()), "--worker"]
+            command = (
+                [sys.executable, "-m", "graphx_workers.entrypoints.source_worker"]
+                if production_worker
+                else [sys.executable, str(Path(__file__).resolve()), "--worker"]
+            )
         if name == "publisher":
             self.env["PUBLISHER_METRICS_ADDR"] = free_address()
         with (self.directory / f"{name}.log").open("ab") as log:
@@ -341,13 +349,15 @@ class Stack:
             assert response.status == (202 if data is not None else 200), response.status
             return response.headers, response.read()
 
-    def create(self, sources: list[str], case: str = "success") -> str:
+    def create(
+        self, sources: list[str], case: str = "success", *, name: str = "Ada Fixture"
+    ) -> str:
         _, body = self.http(
             "/api/v1/investigations",
             data={
                 "subject": {
                     "type": "person",
-                    "name": "Ada Fixture",
+                    "name": name,
                     "identifiers": {"fixture_case": case},
                 },
                 "limits": {"sources": sources},
@@ -443,16 +453,28 @@ class Stack:
         assert evidence["evidence_excerpt"] == "Ada Fixture"
         self.download(artifact["content_url"], ORIGINAL, artifact)
 
-    def download(self, path: str, original: bytes, artifact: dict[str, Any]) -> None:
+    def download(
+        self,
+        path: str,
+        original: bytes,
+        artifact: dict[str, Any],
+        media_type: str = "application/json",
+    ) -> None:
         headers, body = self.http(path)
         digest = hashlib.sha256(original).hexdigest()
         assert body == original
         assert artifact["sha256"] == digest and artifact["byte_size"] == len(original)
         assert headers["ETag"] == f'"{digest}"'
         assert headers["Content-Disposition"] == "attachment"
-        assert headers.get_content_type() == "application/json"
+        assert headers.get_content_type() == media_type
 
-    def verify_raw_result(self, job: str, result: dict[str, Any], original: bytes) -> None:
+    def verify_raw_result(
+        self,
+        job: str,
+        result: dict[str, Any],
+        original: bytes,
+        media_type: str = "application/json",
+    ) -> None:
         (artifact,) = result["payload"]["artifacts"]
         assert artifact["kind"] == "raw_response"
         artifact_id = self.sql(f"""
@@ -460,7 +482,9 @@ class Stack:
             join source_job_results result on result.id = link.source_job_result_id
             where result.source_job_id = '{job}' and link.role = 'raw_response';
         """)
-        self.download(f"/api/v1/artifacts/{UUID(artifact_id)}/content", original, artifact)
+        self.download(
+            f"/api/v1/artifacts/{UUID(artifact_id)}/content", original, artifact, media_type
+        )
 
 
 async def receive(queue: AbstractQueue) -> tuple[AbstractIncomingMessage, dict[str, Any]]:
@@ -497,7 +521,7 @@ def check_lineage(command: dict[str, Any], result: dict[str, Any], investigation
     return str(UUID(command["payload"]["job_id"]))
 
 
-async def check_slice(stack: Stack, browser: str) -> None:
+async def check_slice(stack: Stack, browser: str, *, include_icij: bool) -> None:
     async with await aio_pika.connect(stack.env["RABBITMQ_URL"], timeout=10) as connection:
         channel = await connection.channel(publisher_confirms=True, on_return_raises=True)
         commands = await channel.declare_exchange(COMMANDS_EXCHANGE, "topic", durable=True)
@@ -652,6 +676,179 @@ async def check_slice(stack: Stack, browser: str) -> None:
         stack.verify_raw_result(job, result, ORIGINAL)
         await asyncio.to_thread(stack.browser, browser, "cancelled", investigation)
 
+        if include_icij:
+            stack.stop_process(stack.processes["worker"])
+            store = SnapshotStore(stack.directory / "icij")
+            archive = io.BytesIO()
+            fixture = ROOT / "workers/tests/fixtures/icij" / CSV_NAME
+            names = (
+                "99000003,İpek Graphx-fixture,,,Synthetic Fixture,,\n"
+                "99000004,Ipek Graphx-fixture,,,Synthetic Fixture,,\n"
+            ).encode()
+            with ZipFile(archive, "w") as zipped:
+                zipped.writestr(ZipInfo(CSV_NAME), fixture.read_bytes().rstrip() + b"\n" + names)
+            original_zip = archive.getvalue()
+            snapshot = store.install([original_zip], datetime(2026, 11, 30, 12, tzinfo=UTC))
+            stack.env.update(
+                SOURCE_ICIJ_ENABLED="true", ICIJ_SNAPSHOT_DIRECTORY=str(store.directory)
+            )
+            assert stack.sql("select mode, enabled from sources where code = 'icij';") == "bulk|f"
+            stack.sql("update sources set enabled = true where code = 'icij';")
+            stack.start_process("worker", production_worker=True)
+            await wait_for_broker_consumer(connection, "source.collect.q")
+            await check_icij(stack, browser, command_tap, result_tap, original_zip)
+            await check_icij_failure(
+                stack,
+                store,
+                snapshot.checksum,
+                command_tap,
+                result_tap,
+                events,
+                await channel.get_queue("core.events.dlq", ensure=True),
+            )
+
+
+async def check_icij(
+    stack: Stack, browser: str, commands: AbstractQueue, results: AbstractQueue, original: bytes
+) -> None:
+    print("ICIJ: browser to ZIP evidence and not_found", flush=True)
+    browser_run = asyncio.create_task(asyncio.to_thread(stack.browser, browser, "icij"))
+    _, command = await receive(commands)
+    _, result = await receive(results)
+    investigation = await browser_run
+    job = check_lineage(command, result, investigation)
+    assert command["payload"]["source"] == "icij"
+    assert result["payload"]["outcome"] == "succeeded" and result["payload"]["manifest"]
+    stack.committed(result, applied=True, status="succeeded")
+    assert stack.counts(job) == {
+        "receipts": 1,
+        "inbox": 1,
+        "artifacts": 2,
+        "runs": 1,
+        "records": 2,
+        "claims": 2,
+        "outbox": 1,
+    }
+    evidence_ids = stack.sql(f"""
+        select claim.id, record.external_id from source_job_results result
+        join processing_runs run on run.source_job_result_id = result.id
+        join source_records record on record.processing_run_id = run.id
+        join claims claim on claim.subject_source_record_id = record.id
+        where result.source_job_id = '{job}' order by record.external_id;
+    """)
+    for row, line in enumerate(evidence_ids.splitlines(), start=2):
+        claim_id, external_id = line.split("|")
+        _, body = stack.http(f"/api/v1/claims/{UUID(claim_id)}/evidence")
+        evidence = json_object(body)
+        assert evidence["source_record"]["source_code"] == "icij"
+        assert evidence["source_record"]["record_type"] == "Officer"
+        assert evidence["source_record"]["external_id"] == external_id == str(99000000 + row - 1)
+        assert evidence["claim"]["normalized_value"] == "élia graphx-fixture"
+        assert evidence["evidence_locator"] == {"csv_file": CSV_NAME, "csv_row": row}
+        assert {key: value for key, value in evidence["processing"].items() if key != "id"} == {
+            "schema_version": "icij-officer/1",
+            "adapter_version": "icij-adapter/1.0.0",
+            "parser_version": "icij-officers-csv/1.0.0",
+            "mapping_version": "icij-officer-mapper/1.0.0",
+            "normalization_version": "icij-name-normalization/1.0.0",
+        }
+        artifact = evidence["artifact"]
+        assert artifact["source_uri"] == ARCHIVE_URL
+        stack.download(artifact["content_url"], original, artifact, "application/zip")
+
+    investigation = stack.create(["icij"], name="Graphx-fixture Absent")
+    _, command = await receive(commands)
+    _, result = await receive(results)
+    job = check_lineage(command, result, investigation)
+    assert result["payload"]["outcome"] == "not_found"
+    stack.committed(result, applied=True, status="not_found")
+    assert stack.counts(job)["records"] == stack.counts(job)["claims"] == 0
+    stack.verify_raw_result(job, result, original, "application/zip")
+
+    dotted_name = "İpek Graphx-fixture"
+    investigation = stack.create(["icij"], name=dotted_name)
+    _, command = await receive(commands)
+    _, result = await receive(results)
+    job = check_lineage(command, result, investigation)
+    assert command["payload"]["query"]["name"] == dotted_name
+    assert result["payload"]["outcome"] == "succeeded"
+    stack.committed(result, applied=True, status="succeeded")
+    assert (
+        stack.sql(f"""
+        select record.external_id from source_job_results result
+        join processing_runs run on run.source_job_result_id = result.id
+        join source_records record on record.processing_run_id = run.id
+        where result.source_job_id = '{job}';
+    """)
+        == "99000003"
+    )
+
+
+async def check_icij_failure(
+    stack: Stack,
+    store: SnapshotStore,
+    checksum: str,
+    commands: AbstractQueue,
+    results: AbstractQueue,
+    events: AbstractExchange,
+    dlq: AbstractQueue,
+) -> None:
+    print("ICIJ: missing active snapshot, business retry and rejected result DLQ", flush=True)
+    pointer = store.directory / "active"
+    pointer.unlink()
+    investigation = stack.create(["icij"], name="Élia Graphx-fixture")
+    _, command = await receive(commands)
+    _, failure = await receive(results)
+    job = check_lineage(command, failure, investigation)
+    assert failure["type"] == FAILED_ROUTING_KEY
+    assert failure["payload"]["error"]["code"] == "SOURCE_UNAVAILABLE"
+    assert failure["payload"]["error"]["classification"] == "transient"
+    stack.committed(failure, applied=True, status="retry_wait")
+    assert (
+        stack.sql(f"""
+        select next_attempt_at > last_error_at from source_jobs where id = '{job}';
+    """)
+        == "t"
+    )
+    pointer.write_text(checksum + "\n", encoding="ascii")
+    # Make the scheduled attempt due without waiting for randomized production backoff.
+    stack.sql(f"update source_jobs set next_attempt_at = now() where id = '{job}';")
+    _, retry = await receive(commands)
+    _, result = await receive(results)
+    assert (
+        retry["message_id"] != command["message_id"]
+        and retry["causation_id"] == failure["message_id"]
+    )
+    assert retry["root_command_id"] == command["root_command_id"] == result["root_command_id"]
+    assert result["causation_id"] == retry["message_id"]
+    assert retry["payload"]["job_id"] == job == result["payload"]["job_id"]
+    assert retry["payload"]["attempt_no"] == result["payload"]["attempt_no"] == 2
+    assert result["payload"]["outcome"] == "succeeded"
+    stack.committed(result, applied=True, status="succeeded")
+
+    before = stack.counts(job)
+    result["message_id"] = str(uuid4())
+    result["payload"]["digest"] = "0" * 64
+    tampered = json.dumps(result).encode()
+    await events.publish(
+        aio_pika.Message(
+            tampered,
+            message_id=result["message_id"],
+            correlation_id=investigation,
+            type=COMPLETED_ROUTING_KEY,
+            content_type="application/json",
+            delivery_mode=aio_pika.DeliveryMode.PERSISTENT,
+        ),
+        routing_key=COMPLETED_ROUTING_KEY,
+        mandatory=True,
+    )
+    async with asyncio.timeout(15):
+        while (dead := await dlq.get(fail=False, timeout=5)) is None:
+            await asyncio.sleep(0.1)
+        assert dead.routing_key == "core.events.dlq" and dead.body == tampered
+        await dead.ack()
+    assert stack.counts(job) == before
+
 
 async def wait_for_broker_consumer(connection: AbstractConnection, queue: str) -> None:
     async with asyncio.timeout(35):
@@ -676,6 +873,9 @@ def main() -> None:
         return
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--browser", required=True, help="path to local Chromium, Chrome or Edge")
+    parser.add_argument(
+        "--icij", action="store_true", help="also run the offline ICIJ vertical slice"
+    )
     args = parser.parse_args()
     browser = shutil.which(args.browser)
     if browser is None:
@@ -684,7 +884,7 @@ def main() -> None:
         stack = Stack(Path(temporary), cleanup)
         try:
             stack.start()
-            asyncio.run(check_slice(stack, browser))
+            asyncio.run(check_slice(stack, browser, include_icij=args.icij))
         except Exception:
             for path in sorted(stack.directory.glob("*.log")):
                 print(f"{path.name} (last 20 lines)", file=sys.stderr)

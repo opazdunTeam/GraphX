@@ -20,10 +20,10 @@ async function waitFor(description, predicate) {
   throw new Error('Timed out waiting for ' + description)
 }
 
-async function withTimeout(promise, description) {
+async function withTimeout(promise, description, timeout = 5_000) {
   const result = await Promise.race([
     promise.then((value) => ({ value })),
-    delay(5_000, null, { ref: false }),
+    delay(timeout, null, { ref: false }),
   ])
   if (!result) throw new Error('Timed out waiting for ' + description)
   return result.value
@@ -105,34 +105,45 @@ async function inspectBrowser(browser, origin, portFile) {
       return result.value
     })
   } finally {
+    await browserPage.send('Browser.close').catch(() => {})
     browserPage.close()
   }
 }
 
 async function verifyPage(evaluate) {
-  if (scenario === 'success') {
-    await waitFor('fixture in the source catalog', () =>
-      evaluate(() => !!document.querySelector('input[value="fixture"]')),
+  if (scenario === 'success' || scenario === 'icij') {
+    const source = scenario === 'icij' ? 'icij' : 'fixture'
+    const subject = scenario === 'icij' ? 'Élia Graphx-fixture' : 'Ada Fixture'
+    await waitFor(source + ' in the source catalog', () =>
+      evaluate(
+        (code) => !!document.querySelector(`input[value="${code}"]`),
+        source,
+      ),
     )
-    await evaluate(() => {
-      const name = document.querySelector('input[name="subject-name"]')
-      name.value = 'Ada Fixture'
-      name.dispatchEvent(new Event('input', { bubbles: true }))
-      document.querySelector('input[value="fixture"]').click()
-      document.querySelector('button[type="submit"]').click()
-    })
+    await evaluate(
+      (code, displayName) => {
+        const name = document.querySelector('input[name="subject-name"]')
+        name.value = displayName
+        name.dispatchEvent(new Event('input', { bubbles: true }))
+        document.querySelector(`input[value="${code}"]`).click()
+        document.querySelector('button[type="submit"]').click()
+      },
+      source,
+      subject,
+    )
     await waitFor('investigation accepted', () =>
       evaluate(() => document.body.innerText.includes('Принято в работу')),
     )
   }
 
   const expectedSources = {
+    icij: { icij: 'Результат получен' },
     success: { fixture: 'Результат получен' },
     not_found: { fixture: 'Ничего не найдено' },
     partial: { fixture: 'Результат получен', 'fixture-e2e-failure': 'Ошибка' },
     cancelled: { fixture: 'Отменён' },
   }[scenario]
-  const hasResult = scenario === 'success' || scenario === 'partial'
+  const hasResult = ['icij', 'success', 'partial'].includes(scenario)
   const headings = { partial: '2 из 2 известных', cancelled: 'Отменено' }
   await waitFor('Vue status for ' + scenario, () =>
     evaluate(
@@ -199,7 +210,7 @@ async function runBrowser() {
       ],
       { stdio: 'ignore' },
     )
-    const closed = new Promise((resolve) => browser.once('close', resolve))
+    const closed = new Promise((resolve) => browser.once('exit', resolve))
     try {
       await new Promise((resolve, reject) => {
         browser.once('spawn', resolve)
@@ -212,12 +223,13 @@ async function runBrowser() {
       )
       console.log('GRAPHX_INVESTIGATION_ID=' + id)
     } finally {
-      browser.kill()
-      try {
-        await withTimeout(closed, 'Chromium shutdown')
-      } catch {
-        browser.kill('SIGKILL')
-        await withTimeout(closed, 'Chromium termination')
+      if (browser.pid) {
+        try {
+          await withTimeout(closed, 'Chromium shutdown')
+        } catch {
+          browser.kill('SIGKILL')
+          await withTimeout(closed, 'Chromium termination', 15_000)
+        }
       }
     }
   } finally {

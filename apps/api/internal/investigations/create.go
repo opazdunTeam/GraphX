@@ -123,7 +123,8 @@ func (c *Creator) Create(ctx context.Context, command CreateCommand) (Accepted, 
 		return Accepted{}, err
 	}
 
-	command.Subject = normalizedSubject
+	command.Subject.Type = normalizedSubject.Type
+	command.Subject.Identifiers = normalizedSubject.Identifiers
 	investigationID, err := uuid.NewRandom()
 	if err != nil {
 		return Accepted{}, fmt.Errorf("generate investigation id: %w", err)
@@ -157,6 +158,7 @@ func (c *Creator) Create(ctx context.Context, command CreateCommand) (Accepted, 
 			Outbox: message,
 		})
 	}
+	command.Subject = normalizedSubject
 	return c.store.Create(ctx, command, sources)
 }
 
