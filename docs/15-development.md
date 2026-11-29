@@ -151,6 +151,43 @@ pnpm check
 pnpm build
 ```
 
+## Fixture E2E перед подключением ICIJ
+
+Перед подключением адаптера ICIJ (#27) запустите сквозную проверку fixture (#25).
+Подготовьте Docker Compose 2.24.4 или новее, локальный Chromium, Chrome или Edge
+и toolchain проекта. Один раз загрузите зависимости и образы. Выполните из корня:
+
+```text
+docker compose -f testdata/e2e/compose.yaml pull
+cd apps/api
+go mod download
+go install -tags="no_azuresql no_clickhouse no_libsql no_mssql no_mysql no_sqlite3 no_vertica no_ydb" github.com/pressly/goose/v3/cmd/goose@v3.29.0
+cd ../web
+pnpm install --frozen-lockfile
+cd ../../workers
+uv sync --locked
+```
+
+Из `workers` выполните команду, передав имя программы из `PATH` или полный путь:
+
+```text
+uv run --locked --offline python tools/fixture_e2e.py --browser chromium
+```
+
+После подготовки прогон использует локальные образы и кеши. Compose создаёт
+отдельный проект со случайными портами на loopback для PostgreSQL, RabbitMQ и MinIO.
+Проверка поднимает Go API, publisher, consumer и Python worker и открывает собранный
+Vue в headless-браузере.
+Она применяет штатные миграции к чистой базе и очищает окружение при завершении.
+
+Проверяются запуск через форму, provenance от claim до исходных байтов через Go API,
+`not_found`, частичный отказ, повтор command и result без повторной записи и поздний
+результат с `applied = false`. Для частичного отказа добавляется тестовая регистрация
+второго fixture-источника. Для позднего результата тест задаёт состояние отмены в
+изолированной базе между завершением worker и запуском consumer. Тест получает
+идентификатор claim из базы для вызова evidence API. Vue показывает состояния
+источников и сводку результатов.
+
 ## Обязательный CI
 
 Обычный pull request запускает `.github/workflows/ci.yml`. Jobs `Go`, `Python`, `Web` и `PostgreSQL` независимы и выполняются параллельно; workflow не использует path-фильтры, credentials внешних источников, live source smoke или deployment.

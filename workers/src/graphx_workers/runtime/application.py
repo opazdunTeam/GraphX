@@ -56,7 +56,12 @@ async def run_forever(settings: WorkerSettings, logger: logging.Logger) -> None:
         raise
 
 
-async def run_source_worker(settings: WorkerSettings, logger: logging.Logger) -> None:
+async def run_source_worker(
+    settings: WorkerSettings,
+    logger: logging.Logger,
+    *,
+    registrations: Sequence[AdapterRegistration] | None = None,
+) -> None:
     registry = ContractSchemaRegistry(settings.resolve_contract_schema_root())
     artifact_store = build_artifact_store(settings)
     await artifact_store.check_ready()
@@ -92,7 +97,9 @@ async def run_source_worker(settings: WorkerSettings, logger: logging.Logger) ->
         TerminalMessageFactory(registry),
         replay_store,
         ArtifactContextFactory(artifact_store, settings, logger),
-        (AdapterRegistration(adapter=FixtureAdapter()),),
+        (AdapterRegistration(adapter=FixtureAdapter()),)
+        if registrations is None
+        else registrations,
         job_timeout=settings.worker_job_timeout,
         result_finalizer=ManifestResultFinalizer(
             registry,

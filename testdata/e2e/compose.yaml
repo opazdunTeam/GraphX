@@ -1,0 +1,19 @@
+services:
+  postgres:
+    extends:
+      file: ../../apps/api/docker-compose.test.yaml
+      service: postgres-test
+    container_name: !reset null
+    ports: !override ["127.0.0.1::5432"]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "test_user", "-d", "graphx_test"]
+  rabbitmq:
+    extends:
+      file: ../../workers/docker-compose.test.yaml
+      service: rabbitmq-test
+    ports: !override ["127.0.0.1::5672"]
+  minio:
+    extends:
+      file: ../../workers/docker-compose.test.yaml
+      service: minio-test
+    ports: !override ["127.0.0.1::9000"]
