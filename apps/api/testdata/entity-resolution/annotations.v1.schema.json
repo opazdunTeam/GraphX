@@ -1,0 +1,102 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["format_version", "dataset_version", "split", "origins", "scenarios"],
+  "properties": {
+    "format_version": {"const": "v1"},
+    "dataset_version": {"type": "string", "pattern": "^v[1-9][0-9]*(?![\\s\\S])"},
+    "split": {"enum": ["dev", "holdout"]},
+    "origins": {
+      "type": "object",
+      "minProperties": 1,
+      "propertyNames": {"$ref": "#/$defs/id"},
+      "additionalProperties": {"$ref": "#/$defs/origin"}
+    },
+    "scenarios": {
+      "type": "array",
+      "minItems": 1,
+      "items": {"$ref": "#/$defs/scenario"}
+    }
+  },
+  "$defs": {
+    "id": {"type": "string", "pattern": "^[a-z][a-z0-9-]*(?![\\s\\S])"},
+    "text": {
+      "type": "string",
+      "pattern": "\\S",
+      "not": {"pattern": "[\\u0000\\ud800-\\udfff]"}
+    },
+    "origin": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "source", "revision", "storage_basis"],
+      "properties": {
+        "kind": {"enum": ["synthetic", "fixture", "control"]},
+        "source": {"$ref": "#/$defs/text"},
+        "revision": {"$ref": "#/$defs/text"},
+        "storage_basis": {"$ref": "#/$defs/text"}
+      }
+    },
+    "record": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "origin", "locator", "type", "name"],
+      "properties": {
+        "id": {"$ref": "#/$defs/id"},
+        "origin": {"$ref": "#/$defs/id"},
+        "locator": {"$ref": "#/$defs/text"},
+        "type": {"enum": ["person", "organization"]},
+        "name": {"$ref": "#/$defs/text"},
+        "date_of_birth": {"type": "string", "format": "date"},
+        "registration_date": {"type": "string", "format": "date"},
+        "identifiers": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["namespace", "value"],
+            "properties": {
+              "namespace": {"$ref": "#/$defs/id"},
+              "value": {"$ref": "#/$defs/text"}
+            }
+          }
+        },
+        "address": {"$ref": "#/$defs/text"},
+        "organization": {"$ref": "#/$defs/text"}
+      },
+      "if": {"properties": {"type": {"const": "person"}}},
+      "then": {"not": {"required": ["registration_date"]}},
+      "else": {"not": {"required": ["date_of_birth"]}}
+    },
+    "scenario": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "family", "query", "candidates"],
+      "properties": {
+        "id": {"$ref": "#/$defs/id"},
+        "family": {"$ref": "#/$defs/id"},
+        "query": {"$ref": "#/$defs/record"},
+        "candidates": {
+          "type": "array",
+          "minItems": 1,
+          "items": {"$ref": "#/$defs/pair"}
+        }
+      }
+    },
+    "pair": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["record", "label", "forbid_auto_link", "rationale"],
+      "properties": {
+        "record": {"$ref": "#/$defs/record"},
+        "label": {"enum": ["positive", "negative", "ambiguous"]},
+        "forbid_auto_link": {"type": "boolean"},
+        "rationale": {"$ref": "#/$defs/text"}
+      },
+      "if": {"properties": {"label": {"enum": ["negative", "ambiguous"]}}},
+      "then": {"properties": {"forbid_auto_link": {"const": true}}}
+    }
+  }
+}

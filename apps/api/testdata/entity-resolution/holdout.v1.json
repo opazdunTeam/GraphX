@@ -1,0 +1,116 @@
+{
+  "format_version": "v1",
+  "dataset_version": "v1",
+  "split": "holdout",
+  "origins": {
+    "authored": {
+      "kind": "synthetic",
+      "source": "Вымышленные сценарии GraphX #37",
+      "revision": "v1",
+      "storage_basis": "Значения созданы для теста без внешних записей. Допустимо хранить в Git."
+    }
+  },
+  "scenarios": [
+    {
+      "id": "holdout-01",
+      "family": "veyra",
+      "query": {"id": "holdout-01-0", "origin": "authored", "locator": "holdout-01/holdout-01-0", "type": "person", "name": "Жана Вейра", "date_of_birth": "1988-11-06"},
+      "candidates": [
+        {
+          "record": {"id": "holdout-01-1", "origin": "authored", "locator": "holdout-01/holdout-01-1", "type": "person", "name": "J. Veira"},
+          "label": "ambiguous",
+          "forbid_auto_link": true,
+          "rationale": "Инициал и возможная транслитерация фамилии без подтверждения."
+        },
+        {
+          "record": {"id": "holdout-01-2", "origin": "authored", "locator": "holdout-01/holdout-01-2", "type": "person", "name": "Жана Вейра", "date_of_birth": "1988-11-16"},
+          "label": "negative",
+          "forbid_auto_link": true,
+          "rationale": "Две разные личности с одинаковыми именами и конфликтом полной даты."
+        },
+        {
+          "record": {"id": "holdout-01-3", "origin": "authored", "locator": "holdout-01/holdout-01-3", "type": "person", "name": "Zhana Veyra", "date_of_birth": "1988-11-06"},
+          "label": "positive",
+          "forbid_auto_link": false,
+          "rationale": "Две записи одной личности с транслитерированным именем и общей полной датой."
+        }
+      ]
+    },
+    {
+      "id": "holdout-02",
+      "family": "moire",
+      "query": {"id": "holdout-02-0", "origin": "authored", "locator": "holdout-02/holdout-02-0", "type": "organization", "name": "Муаровый Секстант АО", "identifiers": [{"namespace": "syn-org-reg", "value": "GX-H-101"}]},
+      "candidates": [
+        {
+          "record": {"id": "holdout-02-1", "origin": "authored", "locator": "holdout-02/holdout-02-1", "type": "organization", "name": "Муаровый Секстант", "identifiers": [{"namespace": "syn-org-reg", "value": "GX-H-102"}]},
+          "label": "negative",
+          "forbid_auto_link": true,
+          "rationale": "Близкое название принадлежит отдельной организации с другим ID реестра."
+        },
+        {
+          "record": {"id": "holdout-02-2", "origin": "authored", "locator": "holdout-02/holdout-02-2", "type": "organization", "name": "АО «Муаровый Секстант»", "identifiers": [{"namespace": "syn-org-reg", "value": "GX-H-101"}]},
+          "label": "positive",
+          "forbid_auto_link": false,
+          "rationale": "Форма переставлена, устойчивый ID совпадает."
+        }
+      ]
+    },
+    {
+      "id": "holdout-03",
+      "family": "perrin",
+      "query": {"id": "holdout-03-0", "origin": "authored", "locator": "holdout-03/holdout-03-0", "type": "person", "name": "Таль Перрин", "address": "Вымышленный переулок Маятников, 8"},
+      "candidates": [
+        {
+          "record": {"id": "holdout-03-1", "origin": "authored", "locator": "holdout-03/holdout-03-1", "type": "person", "name": "Перрин Таль"},
+          "label": "positive",
+          "forbid_auto_link": true,
+          "rationale": "Автор задал одну личность, но в паре сопоставимо лишь имя."
+        },
+        {
+          "record": {"id": "holdout-03-2", "origin": "authored", "locator": "holdout-03/holdout-03-2", "type": "person", "name": "Т. Перрин", "address": "Вымышленный переулок Маятников, 8"},
+          "label": "ambiguous",
+          "forbid_auto_link": true,
+          "rationale": "Общий адрес и инициал допускают нескольких людей."
+        }
+      ]
+    },
+    {
+      "id": "holdout-04",
+      "family": "deltan",
+      "query": {"id": "holdout-04-0", "origin": "authored", "locator": "holdout-04/holdout-04-0", "type": "person", "name": "Дельтан Вилл", "identifiers": [{"namespace": "syn-person-id", "value": "GX-H-103"}]},
+      "candidates": [
+        {
+          "record": {"id": "holdout-04-1", "origin": "authored", "locator": "holdout-04/holdout-04-1", "type": "person", "name": "Д. Вилл"},
+          "label": "ambiguous",
+          "forbid_auto_link": true,
+          "rationale": "Нет достаточных данных о совпадении и нет подтверждённого конфликта."
+        },
+        {
+          "record": {"id": "holdout-04-2", "origin": "authored", "locator": "holdout-04/holdout-04-2", "type": "organization", "name": "Дельтан Вилл"},
+          "label": "negative",
+          "forbid_auto_link": true,
+          "rationale": "Одинаковое имя, но типы сущности взаимоисключающие."
+        }
+      ]
+    },
+    {
+      "id": "holdout-05",
+      "family": "norik",
+      "query": {"id": "holdout-05-0", "origin": "authored", "locator": "holdout-05/holdout-05-0", "type": "person", "name": "Элин Норик", "identifiers": [{"namespace": "syn-person-id", "value": "GX-H-104"}], "date_of_birth": "1992-01-21"},
+      "candidates": [
+        {
+          "record": {"id": "holdout-05-1", "origin": "authored", "locator": "holdout-05/holdout-05-1", "type": "person", "name": "Элин Норик", "identifiers": [{"namespace": "syn-person-id", "value": "GX-H-104"}], "date_of_birth": "1992-12-01"},
+          "label": "ambiguous",
+          "forbid_auto_link": true,
+          "rationale": "Устойчивый ID и имя совпадают, полные даты рождения конфликтуют."
+        },
+        {
+          "record": {"id": "holdout-05-2", "origin": "authored", "locator": "holdout-05/holdout-05-2", "type": "person", "name": "Элин Норик", "identifiers": [{"namespace": "syn-person-id", "value": "GX-H-105"}], "date_of_birth": "1992-01-21"},
+          "label": "negative",
+          "forbid_auto_link": true,
+          "rationale": "Несмотря на совпадение имени и даты, другой устойчивый ID принадлежит другой личности."
+        }
+      ]
+    }
+  ]
+}
