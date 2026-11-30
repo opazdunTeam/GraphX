@@ -2,10 +2,12 @@ package handlers
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/opazdunTeam/GraphX/apps/api/internal/evidence"
 	"github.com/opazdunTeam/GraphX/apps/api/internal/investigations"
 	"github.com/opazdunTeam/GraphX/apps/api/internal/platform/api/utils"
 	"github.com/opazdunTeam/GraphX/apps/api/internal/platform/config"
@@ -15,28 +17,56 @@ type readinessChecker interface {
 	Ping(context.Context) error
 }
 
+type sourceCatalogReader interface {
+	ListSources(context.Context) ([]investigations.CatalogSource, error)
+}
+
+type artifactContentReader interface {
+	Read(context.Context, string, int64, string) (io.ReadCloser, error)
+}
+
 type Handler struct {
-	readiness        readinessChecker
-	readinessTimeout time.Duration
-	investigation    config.Investigation
-	create           investigations.CreateUseCase
+	readiness            readinessChecker
+	readinessTimeout     time.Duration
+	investigation        config.Investigation
+	create               investigations.CreateUseCase
+	sources              sourceCatalogReader
+	status               investigations.StatusReader
+	evidence             evidence.Reader
+	artifacts            artifactContentReader
+	artifactReadTimeout  time.Duration
+	artifactWriteTimeout time.Duration
 }
 
 func New(
 	readiness readinessChecker,
 	readinessTimeout time.Duration,
 	investigation config.Investigation,
+	sources sourceCatalogReader,
+	status investigations.StatusReader,
+	evidenceReader evidence.Reader,
+	artifactReader artifactContentReader,
 	creators ...investigations.CreateUseCase,
 ) *Handler {
 	handler := &Handler{
 		readiness:        readiness,
 		readinessTimeout: readinessTimeout,
 		investigation:    investigation,
+		sources:          sources,
+		status:           status,
+		evidence:         evidenceReader,
+		artifacts:        artifactReader,
 	}
 	if len(creators) > 0 {
 		handler.create = creators[0]
 	}
 	return handler
+}
+
+func (h *Handler) WithArtifactTimeouts(read, write time.Duration) *Handler {
+	h.artifactReadTimeout = read
+	h.artifactWriteTimeout = write
+	return h
 }
 
 func (h *Handler) Liveness(c *gin.Context) {

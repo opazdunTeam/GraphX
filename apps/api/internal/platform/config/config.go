@@ -32,6 +32,7 @@ const (
 	defaultS3ReadTimeout          = 30 * time.Second
 	defaultResultMessageMaxBytes  = 1 * 1024 * 1024
 	defaultResultManifestMaxBytes = 16 * 1024 * 1024
+	defaultArtifactMaxBytes       = 100 * 1024 * 1024
 	defaultInvestigationDepth     = 1
 	maxInvestigationDepth         = 2
 	defaultInvestigationEntities  = 50
@@ -99,6 +100,7 @@ type ObjectStore struct {
 	ConnectTimeout   time.Duration
 	ReadTimeout      time.Duration
 	MaxManifestBytes int64
+	MaxArtifactBytes int64
 }
 
 type Investigation struct {
@@ -128,12 +130,17 @@ func LoadAPI() (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
+	objectStoreConfig, err := loadObjectStore()
+	if err != nil {
+		return Config{}, err
+	}
 
 	return Config{
 		Process:       process,
 		HTTP:          httpConfig,
 		Postgres:      postgresConfig,
 		Investigation: investigationConfig,
+		ObjectStore:   objectStoreConfig,
 	}, nil
 }
 
@@ -156,7 +163,7 @@ func LoadPublisher() (Config, error) {
 	}
 	_, port, err := net.SplitHostPort(metricsAddr)
 	if err != nil {
-		return Config{}, fmt.Errorf("PUBLISHER_METRICS_ADDR must be a valid host:port: %w", err)
+		return Config{}, fmt.Errorf("PUBLISHER_METRICS_ADDR must be a valid host:port")
 	}
 	portNumber, err := strconv.Atoi(port)
 	if err != nil || portNumber < 1 || portNumber > 65535 {
@@ -421,6 +428,10 @@ func loadObjectStore() (ObjectStore, error) {
 	if err != nil {
 		return ObjectStore{}, err
 	}
+	maxArtifactBytes, err := positiveInt64("ARTIFACT_MAX_BYTES", defaultArtifactMaxBytes)
+	if err != nil {
+		return ObjectStore{}, err
+	}
 	return ObjectStore{
 		Endpoint:         endpoint,
 		Region:           region,
@@ -431,6 +442,7 @@ func loadObjectStore() (ObjectStore, error) {
 		ConnectTimeout:   connectTimeout,
 		ReadTimeout:      readTimeout,
 		MaxManifestBytes: maxManifestBytes,
+		MaxArtifactBytes: maxArtifactBytes,
 	}, nil
 }
 

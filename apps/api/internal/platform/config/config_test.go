@@ -3,6 +3,7 @@ package config
 import (
 	"log/slog"
 	"os"
+	"strings"
 	"testing"
 	"time"
 )
@@ -34,6 +35,7 @@ var apiEnvKeys = []string{
 	"S3_USE_PATH_STYLE",
 	"S3_CONNECT_TIMEOUT",
 	"S3_READ_TIMEOUT",
+	"ARTIFACT_MAX_BYTES",
 	"SOURCE_RESULT_TERMINAL_MAX_BYTES",
 	"SOURCE_RESULT_MANIFEST_MAX_BYTES",
 	"INVESTIGATION_DEFAULT_DEPTH",
@@ -59,6 +61,11 @@ func cleanAPIEnv(t *testing.T) {
 			_ = os.Unsetenv(key)
 		})
 	}
+	t.Setenv("S3_ENDPOINT", "http://minio:9000")
+	t.Setenv("S3_REGION", "local")
+	t.Setenv("S3_BUCKET_ARTIFACTS", "graphx-artifacts")
+	t.Setenv("S3_ACCESS_KEY", "test-access")
+	t.Setenv("S3_SECRET_KEY", "test-secret")
 }
 
 func TestLoadAPI_Defaults(t *testing.T) {
@@ -203,15 +210,21 @@ func TestLoadPublisherRequiresValidRabbitMQURL(t *testing.T) {
 }
 
 func TestLoadPublisherRejectsInvalidMetricsAddress(t *testing.T) {
-	tests := []string{"", "9091", "localhost", "127.0.0.1:service", "127.0.0.1:65536"}
+	const privateMarker = "private-metrics-marker"
+	tests := []string{"", "9091", "localhost", "127.0.0.1:service", "127.0.0.1:65536",
+		"http://user:" + privateMarker + "@localhost:9091"}
 	for _, address := range tests {
 		t.Run(address, func(t *testing.T) {
 			cleanAPIEnv(t)
 			t.Setenv("POSTGRES_DSN", "postgres://graphx:secret@localhost:5432/graphx")
 			t.Setenv("RABBITMQ_URL", "amqp://graphx:secret@rabbitmq:5672/graphx")
 			t.Setenv("PUBLISHER_METRICS_ADDR", address)
-			if _, err := LoadPublisher(); err == nil {
+			_, err := LoadPublisher()
+			if err == nil {
 				t.Fatal("LoadPublisher() error = nil, want metrics address validation error")
+			}
+			if strings.Contains(err.Error(), privateMarker) {
+				t.Fatal("LoadPublisher() error exposed the configured address")
 			}
 		})
 	}

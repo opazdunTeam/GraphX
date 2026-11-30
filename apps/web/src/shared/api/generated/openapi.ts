@@ -319,7 +319,7 @@ export interface paths {
         };
         /**
          * Открыть сохранённый исходный материал
-         * @description Возвращает неизменяемое содержимое artifact через Go API. Object key MinIO наружу не передаётся. Content-Type ответа соответствует сохранённому media type.
+         * @description Возвращает неизменяемое содержимое artifact через Go API. Object key MinIO наружу не передаётся. Ответ выдаётся как вложение с сохранённым Content-Type. При некорректных параметрах заголовка используется распознанный базовый media type, а при неизвестном типе — application/octet-stream.
          */
         get: operations["getArtifactContent"];
         put?: never;
@@ -402,10 +402,19 @@ export interface components {
             stage: components["schemas"]["InvestigationStage"];
             state_version: number;
             progress: {
+                /** @description Число заданий в незавершённых состояниях */
+                active_jobs: number;
                 /** @description Число заданий, достигших конечного состояния */
                 terminal_jobs: number;
                 /** @description Число созданных к этому моменту заданий. Оно может увеличиваться при переходе к enrichment и не используется как точный процент. */
                 known_jobs: number;
+            };
+            /** @description Сводка уже полученных результатов, доступная во время работы */
+            partial_result: {
+                /** @description Число заданий, завершившихся с результатом */
+                succeeded_jobs: number;
+                /** @description Число источников хотя бы с одним успешным заданием */
+                sources_with_results: number;
             };
             sources: components["schemas"]["SourceStatus"][];
             /** @description Есть открытый review или действие по источнику */
@@ -426,6 +435,8 @@ export interface components {
             active_job_count: number;
             terminal_job_count: number;
             known_job_count: number;
+            /** @description Число заданий источника, уже завершившихся с результатом */
+            succeeded_job_count: number;
             /** @description Общее число начатых попыток по заданиям этого источника */
             attempt_count: number;
             error_code: string | null;
@@ -868,9 +879,13 @@ export interface components {
             kind: "raw_response" | "document" | "manifest" | "screenshot" | "other";
             media_type: string;
             sha256: string;
+            /** Format: int64 */
             byte_size: number;
-            /** Format: uri */
-            source_uri: string;
+            /**
+             * Format: uri
+             * @description Публичный адрес источника, если сохранён и безопасен для выдачи
+             */
+            source_uri: string | null;
             /** Format: date-time */
             published_at: string | null;
             /** Format: date-time */
@@ -1067,7 +1082,9 @@ export interface operations {
                     "application/json": components["schemas"]["InvestigationStatus"];
                 };
             };
+            400: components["responses"]["ProblemResponse"];
             404: components["responses"]["ProblemResponse"];
+            500: components["responses"]["ProblemResponse"];
         };
     };
     cancelInvestigation: {
@@ -1460,7 +1477,9 @@ export interface operations {
                     "application/json": components["schemas"]["ClaimEvidence"];
                 };
             };
+            400: components["responses"]["ProblemResponse"];
             404: components["responses"]["ProblemResponse"];
+            500: components["responses"]["ProblemResponse"];
         };
     };
     getArtifactContent: {
@@ -1481,6 +1500,7 @@ export interface operations {
             200: {
                 headers: {
                     "X-Request-ID": components["headers"]["RequestID"];
+                    "Content-Disposition"?: "attachment";
                     /** @description Strong ETag с SHA-256 неизменяемого объекта */
                     ETag?: string;
                     [name: string]: unknown;
@@ -1489,7 +1509,12 @@ export interface operations {
                     "*/*": string;
                 };
             };
+            400: components["responses"]["ProblemResponse"];
             404: components["responses"]["ProblemResponse"];
+            422: components["responses"]["ProblemResponse"];
+            500: components["responses"]["ProblemResponse"];
+            502: components["responses"]["ProblemResponse"];
+            503: components["responses"]["ProblemResponse"];
         };
     };
 }

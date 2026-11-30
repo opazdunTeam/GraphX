@@ -1,0 +1,166 @@
+{
+  "format_version": "v1",
+  "dataset_version": "v1",
+  "split": "dev",
+  "origins": {
+    "authored": {
+      "kind": "synthetic",
+      "source": "Вымышленные сценарии GraphX #37",
+      "revision": "v1",
+      "storage_basis": "Значения созданы для теста без внешних записей. Допустимо хранить в Git."
+    },
+    "graphx-fixture": {
+      "kind": "fixture",
+      "source": "workers/src/graphx_workers/sources/fixture/client.py",
+      "revision": "e491d589f5bee9a2179e63ffd109a10f3c8fee9b",
+      "storage_basis": "Синтетический ответ success из fixture GraphX уже хранится в Git. Допустимо повторно использовать эти поля."
+    }
+  },
+  "scenarios": [
+    {
+      "id": "dev-01",
+      "family": "rowan",
+      "query": {"id": "dev-01-0", "origin": "authored", "locator": "dev-01/dev-01-0", "type": "person", "name": "Мира Ровен", "date_of_birth": "1984-03-05"},
+      "candidates": [
+        {
+          "record": {"id": "dev-01-1", "origin": "authored", "locator": "dev-01/dev-01-1", "type": "person", "name": "Мира Ровен", "date_of_birth": "1984-03-15"},
+          "label": "negative",
+          "forbid_auto_link": true,
+          "rationale": "Тёзка с несовместимой полной датой рождения."
+        },
+        {
+          "record": {"id": "dev-01-2", "origin": "authored", "locator": "dev-01/dev-01-2", "type": "person", "name": "Mira Roven", "date_of_birth": "1984-03-05"},
+          "label": "positive",
+          "forbid_auto_link": false,
+          "rationale": "Автор заложил одну личность. Имя транслитерировано, полная дата рождения совпадает."
+        },
+        {
+          "record": {"id": "dev-01-3", "origin": "authored", "locator": "dev-01/dev-01-3", "type": "person", "name": "М. Ровен"},
+          "label": "ambiguous",
+          "forbid_auto_link": true,
+          "rationale": "Инициал и фамилия дают кандидата, но данных о личности недостаточно."
+        }
+      ]
+    },
+    {
+      "id": "dev-02",
+      "family": "cirrus",
+      "query": {"id": "dev-02-0", "origin": "authored", "locator": "dev-02/dev-02-0", "type": "organization", "name": "ООО «Северный Циррус»", "identifiers": [{"namespace": "syn-org-reg", "value": "GX-D-001"}]},
+      "candidates": [
+        {
+          "record": {"id": "dev-02-1", "origin": "authored", "locator": "dev-02/dev-02-1", "type": "organization", "name": "Северный Циррус LLC", "identifiers": [{"namespace": "syn-org-reg", "value": "GX-D-001"}]},
+          "label": "positive",
+          "forbid_auto_link": false,
+          "rationale": "Одна организация с вариацией формы и тем же синтетическим регистрационным ID."
+        },
+        {
+          "record": {"id": "dev-02-2", "origin": "authored", "locator": "dev-02/dev-02-2", "type": "organization", "name": "Северный Циррус ООО", "identifiers": [{"namespace": "syn-org-reg", "value": "GX-D-002"}]},
+          "label": "negative",
+          "forbid_auto_link": true,
+          "rationale": "Другая организация с близким названием и другим ID того же реестра."
+        }
+      ]
+    },
+    {
+      "id": "dev-03",
+      "family": "selwin",
+      "query": {"id": "dev-03-0", "origin": "authored", "locator": "dev-03/dev-03-0", "type": "person", "name": "Селвин Ор Альв", "date_of_birth": "1990-10-03"},
+      "candidates": [
+        {
+          "record": {"id": "dev-03-1", "origin": "authored", "locator": "dev-03/dev-03-1", "type": "person", "name": "Селвин О. Альв"},
+          "label": "ambiguous",
+          "forbid_auto_link": true,
+          "rationale": "Совпали имя и фамилия, одна часть имени представлена инициалом. Независимого подтверждения нет."
+        },
+        {
+          "record": {"id": "dev-03-2", "origin": "authored", "locator": "dev-03/dev-03-2", "type": "person", "name": "Альв Селвин Ор", "date_of_birth": "1990-10-03"},
+          "label": "positive",
+          "forbid_auto_link": false,
+          "rationale": "Перестановка частей имени одной личности. Полная дата рождения совпадает."
+        }
+      ]
+    },
+    {
+      "id": "dev-04",
+      "family": "quartz",
+      "query": {"id": "dev-04-0", "origin": "authored", "locator": "dev-04/dev-04-0", "type": "person", "name": "Лея Кварц", "organization": "Артель Тёплый Облакомер", "address": "Вымышленный проезд Катушек, 19"},
+      "candidates": [
+        {
+          "record": {"id": "dev-04-1", "origin": "authored", "locator": "dev-04/dev-04-1", "type": "person", "name": "Л. Кварц", "organization": "Артель Тёплый Облакомер", "address": "Вымышленный проезд Катушек, 19"},
+          "label": "ambiguous",
+          "forbid_auto_link": true,
+          "rationale": "Инициал, общий адрес и организация не устанавливают тождество."
+        },
+        {
+          "record": {"id": "dev-04-2", "origin": "authored", "locator": "dev-04/dev-04-2", "type": "person", "name": "Марк Кварц", "organization": "Артель Тёплый Облакомер", "address": "Вымышленный проезд Катушек, 19"},
+          "label": "negative",
+          "forbid_auto_link": true,
+          "rationale": "В сценарии два разных человека с общей фамилией и контекстом."
+        }
+      ]
+    },
+    {
+      "id": "dev-05",
+      "family": "fixture-ada",
+      "query": {"id": "dev-05-0", "origin": "graphx-fixture", "locator": "success:/person; external_id=fixture-person-1", "type": "person", "name": "Ada Fixture"},
+      "candidates": [
+        {
+          "record": {"id": "dev-05-1", "origin": "authored", "locator": "dev-05/dev-05-1", "type": "person", "name": "Adele Fixture"},
+          "label": "negative",
+          "forbid_auto_link": true,
+          "rationale": "Автор сценария задал другую личность с совпавшей фамилией."
+        },
+        {
+          "record": {"id": "dev-05-2", "origin": "authored", "locator": "dev-05/dev-05-2", "type": "person", "name": "Fixture Ada"},
+          "label": "positive",
+          "forbid_auto_link": true,
+          "rationale": "Синтетическая перестановка имени той же личности из fixture. Доступно только имя."
+        },
+        {
+          "record": {"id": "dev-05-3", "origin": "authored", "locator": "dev-05/dev-05-3", "type": "person", "name": "A. Fixture"},
+          "label": "ambiguous",
+          "forbid_auto_link": true,
+          "rationale": "Инициал подходит к нескольким именам, подтверждения нет."
+        }
+      ]
+    },
+    {
+      "id": "dev-06",
+      "family": "lumen",
+      "query": {"id": "dev-06-0", "origin": "authored", "locator": "dev-06/dev-06-0", "type": "person", "name": "Люмен Даль", "identifiers": [{"namespace": "syn-person-id", "value": "GX-D-003"}], "date_of_birth": "1973-02-18"},
+      "candidates": [
+        {
+          "record": {"id": "dev-06-1", "origin": "authored", "locator": "dev-06/dev-06-1", "type": "person", "name": "Liumen Dal", "identifiers": [{"namespace": "syn-person-id", "value": "GX-D-003"}], "date_of_birth": "1973-02-18"},
+          "label": "positive",
+          "forbid_auto_link": false,
+          "rationale": "Одна личность с тем же устойчивым ID и полной датой."
+        },
+        {
+          "record": {"id": "dev-06-2", "origin": "authored", "locator": "dev-06/dev-06-2", "type": "person", "name": "Lumen Dal", "identifiers": [{"namespace": "syn-person-id", "value": "GX-D-003"}], "date_of_birth": "1973-08-12"},
+          "label": "ambiguous",
+          "forbid_auto_link": true,
+          "rationale": "ID совпадает, но полные даты несовместимы. По заданным сведениям нельзя установить, какое поле ошибочно."
+        }
+      ]
+    },
+    {
+      "id": "dev-07",
+      "family": "orbit",
+      "query": {"id": "dev-07-0", "origin": "authored", "locator": "dev-07/dev-07-0", "type": "organization", "name": "Орбита Шёлка", "registration_date": "2014-04-07"},
+      "candidates": [
+        {
+          "record": {"id": "dev-07-1", "origin": "authored", "locator": "dev-07/dev-07-1", "type": "person", "name": "Орбита Шёлка"},
+          "label": "negative",
+          "forbid_auto_link": true,
+          "rationale": "Одинаковая строка имени при разных типах сущности."
+        },
+        {
+          "record": {"id": "dev-07-2", "origin": "authored", "locator": "dev-07/dev-07-2", "type": "organization", "name": "Орбита Шёлка"},
+          "label": "ambiguous",
+          "forbid_auto_link": true,
+          "rationale": "Совпадает лишь название. Дата регистрации и ID отсутствуют у кандидата."
+        }
+      ]
+    }
+  ]
+}

@@ -93,6 +93,36 @@ Pydantic-модели workers располагаются в `src/graphx_workers/
 
 Все команды ниже выполняются из корня репозитория.
 
+## ICIJ Offshore Leaks
+
+Из `workers` явно скачайте и подготовьте снимок командой `uv run --locked graphx-icij-refresh`.
+`ICIJ_SNAPSHOT_DIRECTORY` задаёт каталог с оригинальным архивом, SQLite-индексом, его SHA-256 и указателем
+активного снимка. Для локального запуска по умолчанию используется `.data/icij`. Для контейнеров
+смонтируйте каталог со снимками как локальный том и передайте тот же путь всем source workers.
+Процессу обновления нужна запись в каталог. Worker использует каталог с правами чтения. Подготовка
+сохраняет исходный ZIP перед чтением CSV и ограничивает каждую логическую CSV-запись 256 Ki символов.
+Только успешный импорт переключает указатель на проверенный снимок, включая восстановление того же
+SHA-256. Worker проверяет SHA-256 индекса перед поиском. При `SOURCE_RATE_LIMITED` команда сообщает
+задержку из `Retry-After`, если сервер передал заголовок. Повтор загрузки выполняется оператором.
+Если снимок был подготовлен предыдущей версией импортера, обновите индекс той же командой.
+Для незавершённой попытки с уже сохранённым ZIP нужен индекс именно этого архива по его SHA-256.
+
+После применения миграций запустите все source workers с `SOURCE_ICIJ_ENABLED=true`, затем
+включите запись источника в каталоге:
+
+```sql
+UPDATE sources SET enabled = TRUE, updated_at = NOW() WHERE code = 'icij';
+```
+
+Worker выполняет поиск локально. MinIO хранит оригинальный ZIP под ключом попытки до извлечения
+совпадений из индекса. Для незавершённых попыток сохраняйте доступность индексов предыдущих
+снимков. При отсутствии нужного индекса или активного снимка worker возвращает `SOURCE_UNAVAILABLE`.
+Пока запись `icij` включена, флаг `SOURCE_ICIJ_ENABLED` должен быть задан у всех source workers.
+
+Офлайн-проверка описана в [правилах разработки](../docs/15-development.md#fixture-e2e-перед-подключением-icij).
+Команда обновления служит ручной проверкой реальной загрузки и импорта у International Consortium of
+Investigative Journalists (ICIJ). [Условия использования и ссылки на контрольные записи](../docs/03-sources.md#icij-offshore-leaks).
+
 ## Запуск и проверка
 
 ### Windows (PowerShell)
@@ -127,7 +157,7 @@ uv run pytest
 uv run python tools/integrationtest.py
 ```
 
-Без `--check` source entrypoint требует `RABBITMQ_URL`, объявляет `commands.topic`, `events.topic` и `source.collect.q`, применяет `RABBITMQ_PREFETCH_SOURCE`, ограничивает активные обработчики через `WORKER_CONCURRENCY` и запускает manual-ACK consumer. Runtime проверяет входные и итоговые bytes по общим JSON Schema, передаёт adapter только SDK context, атомарно сохраняет exact terminal bytes в `TERMINAL_REPLAY_ROOT`, публикует их с publisher confirm и лишь затем подтверждает команду. При shutdown новые доставки останавливаются, выполняющиеся задания получают ограниченное время на завершение, после чего повторно отменяются без ACK, а оставшееся время используется для закрытия transport.
+Без `--check` source entrypoint требует `RABBITMQ_URL`, объявляет `commands.topic`, `events.topic`, `dead-letter.topic`, `source.collect.q` и отдельную durable очередь `source.commands.dlq`. Постоянно невалидная команда отклоняется без requeue и попадает только в command DLQ; лог содержит безопасные идентификаторы, тип, источник, попытку, стабильный код ошибки и время отклонения, но не содержимое запроса. Временная ошибка обработки или публикации результата приводит к NACK с requeue. Runtime применяет `RABBITMQ_PREFETCH_SOURCE`, ограничивает активные обработчики через `WORKER_CONCURRENCY` и запускает manual-ACK consumer. Он проверяет входные и итоговые bytes по общим JSON Schema, передаёт adapter только SDK context, атомарно сохраняет exact terminal bytes в `TERMINAL_REPLAY_ROOT`, публикует их с publisher confirm и лишь затем подтверждает команду. При shutdown новые доставки останавливаются, выполняющиеся задания получают ограниченное время на завершение, после чего повторно отменяются без ACK, а оставшееся время используется для закрытия transport.
 
 `TERMINAL_REPLAY_ROOT` должен находиться на durable volume, общем для реплик одной consumer group и поддерживающем advisory file locks и atomic hard links. Межпроцессный claim берётся до adapter execution и автоматически освобождается ядром после смерти владельца. После acquisition runtime сверяет inode открытого lock с актуальным pathname, поэтому waiter на удалённом cleanup inode не может работать параллельно с владельцем вновь созданного lock. Journal сохраняется до первой публикации и обеспечивает точное переиздание результата после потери confirm или перезапуска.
 

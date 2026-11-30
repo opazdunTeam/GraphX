@@ -3,14 +3,18 @@
 package postgres
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/opazdunTeam/GraphX/apps/api/internal/orchestration"
 	"github.com/opazdunTeam/GraphX/apps/api/internal/platform/rabbitmq"
+	"github.com/opazdunTeam/GraphX/apps/api/internal/retries"
 )
 
 func TestStoreMarkQueuedDoesNotLowerTerminalState(t *testing.T) {
@@ -85,7 +89,7 @@ func TestStoreRetryAndNewAttemptIncrement(t *testing.T) {
 	}
 	store := NewStore(pool)
 	if err := store.ScheduleRetry(
-		ctx, jobID, time.Now().UTC().Add(time.Minute),
+		ctx, jobID, time.Now().UTC().Add(-time.Second),
 		"SOURCE_TIMEOUT", "timeout",
 	); err != nil {
 		t.Fatalf("ScheduleRetry() error = %v", err)
@@ -130,6 +134,196 @@ func TestStoreRetryAndNewAttemptIncrement(t *testing.T) {
 	}
 }
 
+func TestStoreDispatchesOnlyDueRetriesOnce(t *testing.T) {
+	ctx := t.Context()
+	pool, err := Open(ctx, testPostgresConfig())
+	if err != nil {
+		t.Fatalf("Open() error = %v", err)
+	}
+	t.Cleanup(pool.Close)
+
+	now := time.Now().UTC()
+	tests := []struct {
+		name       string
+		due        bool
+		cancelled  bool
+		hasReceipt bool
+		wantDue    bool
+	}{
+		{name: "due retry", due: true, hasReceipt: true, wantDue: true},
+		{name: "not due", due: false, hasReceipt: true},
+		{name: "cancelled investigation", due: true, cancelled: true, hasReceipt: true},
+		{name: "missing applied result", due: true},
+	}
+	expectedJobID := ""
+	expectedMessageID := ""
+	for index, test := range tests {
+		investigationID := fmt.Sprintf("10000000-0000-4000-8000-%012d", 700+index)
+		jobID := fmt.Sprintf("20000000-0000-4000-8000-%012x", 700+index)
+		messageID := fmt.Sprintf("30000000-0000-4000-8000-%012d", 700+index)
+		resultID := fmt.Sprintf("40000000-0000-4000-8000-%012d", 700+index)
+		seedRunningInvestigation(t, ctx, pool, investigationID, test.name)
+		if _, err := pool.Exec(ctx, `
+			insert into source_jobs (
+				id, investigation_id, source_id, operation, purpose,
+				max_attempts, request_hash, idempotency_key
+			) values ($1, $2, $3, 'search_subject', 'subject_discovery', 3, $4, $5)
+		`, jobID, investigationID, testSourceID, strings.Repeat("a", 64), test.name); err != nil {
+			t.Fatalf("seed source job for %s: %v", test.name, err)
+		}
+		if test.hasReceipt {
+			command := sourceCollectRequestedOutboxMessage(messageID, strings.ToUpper(jobID), investigationID, 1)
+			payload := strings.Replace(command.JSONPayload(), `"attempt_no":1`, `"attempt_no":1.0`, 1)
+			payload = strings.Replace(payload, "Ada Lovelace", "Ада Лавлейс", 1)
+			if _, err := pool.Exec(ctx, `
+				insert into outbox_messages (
+					id, message_type, aggregate_type, aggregate_id, payload
+				) values ($1, $2, 'source_job', $3, $4::jsonb)
+			`, command.OutboxID(), command.MessageType(), command.AggregateID(), payload); err != nil {
+				t.Fatalf("seed retry command for %s: %v", test.name, err)
+			}
+			if _, err := pool.Exec(ctx, `
+				insert into source_job_results (
+					id, source_job_id, message_id, attempt_no, result_digest, applied
+				) values ($1, $2, $3, 1, $4, true)
+			`, resultID, jobID, messageID, strings.Repeat("b", 64)); err != nil {
+				t.Fatalf("seed applied result for %s: %v", test.name, err)
+			}
+		}
+		nextAttemptAt := now.Add(-time.Second)
+		if !test.due {
+			nextAttemptAt = now.Add(time.Minute)
+		}
+		if _, err := pool.Exec(ctx, `
+			update source_jobs
+			set status = 'retry_wait', next_attempt_at = $2
+			where id = $1
+		`, jobID, nextAttemptAt); err != nil {
+			t.Fatalf("prepare retry state for %s: %v", test.name, err)
+		}
+		if test.cancelled {
+			if _, err := pool.Exec(ctx, `
+				update investigations set status = 'cancelled' where id = $1
+			`, investigationID); err != nil {
+				t.Fatalf("cancel investigation for %s: %v", test.name, err)
+			}
+		}
+		if test.wantDue {
+			expectedJobID = jobID
+			expectedMessageID = messageID
+		}
+	}
+
+	store := NewStore(pool)
+	retryConfig, err := pgxpool.ParseConfig(testPostgresConfig().DSN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	retryConfig.ConnConfig.RuntimeParams["client_encoding"] = "LATIN1"
+	retryPool, err := pgxpool.NewWithConfig(ctx, retryConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(retryPool.Close)
+	due, err := NewStore(retryPool).ListDueRetries(ctx, now, 100)
+	if err != nil {
+		t.Fatalf("ListDueRetries() error = %v", err)
+	}
+	if len(due) != 1 || due[0].JobID != expectedJobID ||
+		due[0].PreviousResultMessageID != expectedMessageID ||
+		due[0].AttemptNo != 1 || len(due[0].PreviousCommand) == 0 {
+		t.Fatalf("due retries = %#v, want only job %s from message %s", due, expectedJobID, expectedMessageID)
+	}
+	sourceCode, err := store.SourceCode(ctx, expectedJobID)
+	if err != nil {
+		t.Fatalf("SourceCode() error = %v", err)
+	}
+	if sourceCode != "fixture" {
+		t.Fatalf("SourceCode() = %q, want fixture", sourceCode)
+	}
+
+	registry, err := rabbitmq.NewSchemaRegistry(filepath.Join("..", "..", "..", "..", "..", "..", "contracts", "schemas"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	factory, err := rabbitmq.NewSourceCollectOutboxFactory(registry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, err := factory.PrepareRetry(due[0].PreviousCommand, 2, expectedMessageID, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(first.JSONPayload(), "Ада Лавлейс") {
+		t.Fatal("retry command lost the original Unicode query")
+	}
+	second, err := factory.PrepareRetry(due[0].PreviousCommand, 2, expectedMessageID, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, lockQuery := range []string{
+		"select id from source_jobs where id = $1 for update",
+		"select id from investigations where id = (select investigation_id from source_jobs where id = $1) for update",
+	} {
+		tx, err := pool.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, lockErr := tx.Exec(ctx, lockQuery, expectedJobID)
+		claimCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		claimErr := store.StartDueRetry(claimCtx, expectedJobID, 2, first)
+		cancel()
+		if err := tx.Rollback(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if lockErr != nil {
+			t.Fatal(lockErr)
+		}
+		if !errors.Is(claimErr, retries.ErrRetryNoLongerDue) {
+			t.Fatalf("locked row did not skip retry: %v", claimErr)
+		}
+	}
+	start := make(chan struct{})
+	results := make(chan error, 2)
+	for _, message := range []orchestration.OutboxMessage{first, second} {
+		go func() {
+			<-start
+			results <- store.StartDueRetry(ctx, expectedJobID, 2, message)
+		}()
+	}
+	close(start)
+	started := 0
+	for range 2 {
+		switch err := <-results; {
+		case err == nil:
+			started++
+		case errors.Is(err, retries.ErrRetryNoLongerDue):
+		default:
+			t.Fatalf("start concurrent retry: %v", err)
+		}
+	}
+	if started != 1 {
+		t.Fatalf("started retries = %d, want 1", started)
+	}
+	if err := store.ScheduleRetry(ctx, expectedJobID, now, "SOURCE_TIMEOUT", "timeout"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.StartDueRetry(ctx, expectedJobID, 2, first); !errors.Is(err, retries.ErrRetryNoLongerDue) {
+		t.Fatalf("start stale retry after newer failure: %v", err)
+	}
+	var attemptNo, outboxCount int
+	var status string
+	if err := pool.QueryRow(ctx, `
+		select status, attempt_no, (select count(*) from outbox_messages where aggregate_id = $1)
+		from source_jobs where id = $1
+	`, expectedJobID).Scan(&status, &attemptNo, &outboxCount); err != nil {
+		t.Fatal(err)
+	}
+	if status != "retry_wait" || attemptNo != 2 || outboxCount != 2 {
+		t.Fatalf("retry state = %s, attempt %d, outbox count %d", status, attemptNo, outboxCount)
+	}
+}
+
 func TestStoreRetryRejectsMismatchedExpectedAttemptAtomically(t *testing.T) {
 	ctx := t.Context()
 	pool, err := Open(ctx, testPostgresConfig())
@@ -151,7 +345,7 @@ func TestStoreRetryRejectsMismatchedExpectedAttemptAtomically(t *testing.T) {
 	}
 	store := NewStore(pool)
 	if err := store.ScheduleRetry(
-		ctx, jobID, time.Now().UTC().Add(time.Minute), "SOURCE_TIMEOUT", "timeout",
+		ctx, jobID, time.Now().UTC().Add(-time.Second), "SOURCE_TIMEOUT", "timeout",
 	); err != nil {
 		t.Fatalf("ScheduleRetry() error = %v", err)
 	}
@@ -180,6 +374,9 @@ func TestStoreRetryRejectsMismatchedExpectedAttemptAtomically(t *testing.T) {
 			message.operation = "collect"
 			return message
 		}()},
+		{name: "different investigation", expectedAttempt: 2, message: sourceCollectRequestedOutboxMessage(
+			valid.id, jobID, "10000000-0000-4000-8000-000000000099", 2,
+		).(testOutboxMessage)},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -396,7 +593,7 @@ func TestStoreNewAttemptRollsBackWhenOutboxInsertFails(t *testing.T) {
 	}
 	store := NewStore(pool)
 	if err := store.ScheduleRetry(
-		ctx, jobID, time.Now().UTC().Add(time.Minute), "SOURCE_TIMEOUT", "timeout",
+		ctx, jobID, time.Now().UTC().Add(-time.Second), "SOURCE_TIMEOUT", "timeout",
 	); err != nil {
 		t.Fatalf("ScheduleRetry() error = %v", err)
 	}
@@ -440,7 +637,7 @@ func TestStoreConcurrentNewAttemptCreatesOneCommand(t *testing.T) {
 	}
 	store := NewStore(pool)
 	if err := store.ScheduleRetry(
-		ctx, jobID, time.Now().UTC().Add(time.Minute), "SOURCE_TIMEOUT", "timeout",
+		ctx, jobID, time.Now().UTC().Add(-time.Second), "SOURCE_TIMEOUT", "timeout",
 	); err != nil {
 		t.Fatalf("ScheduleRetry() error = %v", err)
 	}
@@ -508,7 +705,7 @@ func TestPreparedSourceCollectRequestStartsNewAttempt(t *testing.T) {
 	}
 	store := NewStore(pool)
 	if err := store.ScheduleRetry(
-		ctx, jobID, time.Now().UTC().Add(time.Minute), "SOURCE_TIMEOUT", "timeout",
+		ctx, jobID, time.Now().UTC().Add(-time.Second), "SOURCE_TIMEOUT", "timeout",
 	); err != nil {
 		t.Fatalf("ScheduleRetry() error = %v", err)
 	}
@@ -551,7 +748,7 @@ func TestPreparedSourceCollectRequestStartsNewAttempt(t *testing.T) {
 		registry,
 		envelope,
 		rabbitmq.SourceCollectRequestedIdentity{
-			MessageID: messageID, JobID: jobID, AttemptNo: 2,
+			MessageID: messageID, JobID: jobID, InvestigationID: investigationID, AttemptNo: 2,
 		},
 	)
 	if err != nil {

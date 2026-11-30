@@ -17,6 +17,7 @@ import (
 	"github.com/opazdunTeam/GraphX/apps/api/internal/platform/api/router"
 	"github.com/opazdunTeam/GraphX/apps/api/internal/platform/config"
 	"github.com/opazdunTeam/GraphX/apps/api/internal/platform/logging"
+	"github.com/opazdunTeam/GraphX/apps/api/internal/platform/objectstore"
 	"github.com/opazdunTeam/GraphX/apps/api/internal/platform/rabbitmq"
 	"github.com/opazdunTeam/GraphX/apps/api/internal/platform/repository/postgres"
 )
@@ -47,6 +48,12 @@ func run() error {
 	defer pool.Close()
 
 	investigationStore := postgres.NewInvestigationStore(pool)
+	evidenceStore := postgres.NewEvidenceStore(pool)
+	artifactReader, err := objectstore.NewArtifactReader(cfg.ObjectStore)
+	if err != nil {
+		return fmt.Errorf("initialize artifact object storage: %w", err)
+	}
+	defer artifactReader.Close()
 	schemaDir := strings.TrimSpace(os.Getenv("CONTRACTS_SCHEMA_DIR"))
 	if schemaDir == "" {
 		schemaDir = filepath.Join("..", "..", "contracts", "schemas")
@@ -63,7 +70,16 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("initialize investigation creator: %w", err)
 	}
-	handler := handlers.New(pool, cfg.Postgres.HealthTimeout, cfg.Investigation, investigationCreator)
+	handler := handlers.New(
+		pool,
+		cfg.Postgres.HealthTimeout,
+		cfg.Investigation,
+		investigationStore,
+		investigationStore,
+		evidenceStore,
+		artifactReader,
+		investigationCreator,
+	).WithArtifactTimeouts(cfg.ObjectStore.ReadTimeout, cfg.HTTP.WriteTimeout)
 	server := router.NewServer(cfg, logger, handler)
 
 	errCh := make(chan error, 1)

@@ -20,6 +20,8 @@ from graphx_workers.runtime.replay import FileTerminalReplayStore
 from graphx_workers.runtime.s3 import build_artifact_store
 from graphx_workers.runtime.terminal import TerminalMessageFactory
 from graphx_workers.sources.fixture import FixtureAdapter
+from graphx_workers.sources.icij.adapter import ICIJAdapter
+from graphx_workers.sources.icij.snapshot import SnapshotStore
 
 
 def build_parser(kind: WorkerKind) -> argparse.ArgumentParser:
@@ -56,7 +58,12 @@ async def run_forever(settings: WorkerSettings, logger: logging.Logger) -> None:
         raise
 
 
-async def run_source_worker(settings: WorkerSettings, logger: logging.Logger) -> None:
+async def run_source_worker(
+    settings: WorkerSettings,
+    logger: logging.Logger,
+    *,
+    registrations: Sequence[AdapterRegistration] | None = None,
+) -> None:
     registry = ContractSchemaRegistry(settings.resolve_contract_schema_root())
     artifact_store = build_artifact_store(settings)
     await artifact_store.check_ready()
@@ -87,12 +94,17 @@ async def run_source_worker(settings: WorkerSettings, logger: logging.Logger) ->
             }
         },
     )
+    if registrations is None:
+        registrations = (AdapterRegistration(adapter=FixtureAdapter()),)
+        if settings.source_icij_enabled:
+            snapshots = SnapshotStore(settings.icij_snapshot_directory, settings.artifact_max_bytes)
+            registrations += (AdapterRegistration(adapter=ICIJAdapter(snapshots)),)
     processor = SourceCommandProcessor(
         registry,
         TerminalMessageFactory(registry),
         replay_store,
         ArtifactContextFactory(artifact_store, settings, logger),
-        (AdapterRegistration(adapter=FixtureAdapter()),),
+        registrations,
         job_timeout=settings.worker_job_timeout,
         result_finalizer=ManifestResultFinalizer(
             registry,

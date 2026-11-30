@@ -32,8 +32,11 @@ from graphx_workers.runtime.processor import (
 )
 from graphx_workers.runtime.rabbitmq import (
     COMMANDS_EXCHANGE,
+    DEAD_LETTER_EXCHANGE,
     EVENTS_EXCHANGE,
     REQUESTED_ROUTING_KEY,
+    SOURCE_COMMANDS_DEAD_LETTER_KEY,
+    SOURCE_COMMANDS_DEAD_LETTER_QUEUE,
     SOURCE_QUEUE,
     SourceRabbitRuntime,
 )
@@ -285,7 +288,26 @@ async def prepare_broker(
     events = await channel.declare_exchange(
         EVENTS_EXCHANGE, aio_pika.ExchangeType.TOPIC, durable=True
     )
-    source_queue = await channel.declare_queue(SOURCE_QUEUE, durable=True)
+    dead_letter_exchange = await channel.declare_exchange(
+        DEAD_LETTER_EXCHANGE, aio_pika.ExchangeType.TOPIC, durable=True
+    )
+    dead_letter_queue = await channel.declare_queue(
+        SOURCE_COMMANDS_DEAD_LETTER_QUEUE,
+        durable=True,
+    )
+    await dead_letter_queue.bind(
+        dead_letter_exchange,
+        routing_key=SOURCE_COMMANDS_DEAD_LETTER_KEY,
+    )
+    await dead_letter_queue.purge()
+    source_queue = await channel.declare_queue(
+        SOURCE_QUEUE,
+        durable=True,
+        arguments={
+            "x-dead-letter-exchange": DEAD_LETTER_EXCHANGE,
+            "x-dead-letter-routing-key": SOURCE_COMMANDS_DEAD_LETTER_KEY,
+        },
+    )
     await source_queue.bind(commands, routing_key=REQUESTED_ROUTING_KEY)
     await source_queue.purge()
     result_queue = await channel.declare_queue(exclusive=True, auto_delete=True)
@@ -331,6 +353,36 @@ async def test_runtime_confirms_result_before_ack_and_replays_duplicate() -> Non
         await first.ack()
         await second.ack()
         assert adapter.calls == 1
+    finally:
+        stop.set()
+        await task
+        await connection.close()
+
+
+@pytest.mark.asyncio
+async def test_invalid_command_is_routed_to_command_dlq_only() -> None:
+    assert TEST_URL is not None
+    connection = await aio_pika.connect(TEST_URL)
+    stop = asyncio.Event()
+    adapter = FakeAdapter()
+    runtime = build_runtime(adapter)
+    task = asyncio.create_task(runtime.run(stop))
+    try:
+        await runtime.wait_ready()
+        commands, results = await prepare_broker(connection)
+        channel = await connection.channel()
+        command_dlq = await channel.declare_queue(
+            SOURCE_COMMANDS_DEAD_LETTER_QUEUE,
+            passive=True,
+        )
+        await publish_command(commands, b"not-json")
+
+        rejected = await wait_for_message(command_dlq)
+        assert rejected.body == b"not-json"
+        await rejected.ack()
+        assert await results.get(fail=False, timeout=1) is None
+        assert adapter.calls == 0
+        await channel.close()
     finally:
         stop.set()
         await task

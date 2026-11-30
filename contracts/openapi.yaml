@@ -144,7 +144,11 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/InvestigationStatus"
+        "400":
+          $ref: "#/components/responses/ProblemResponse"
         "404":
+          $ref: "#/components/responses/ProblemResponse"
+        "500":
           $ref: "#/components/responses/ProblemResponse"
   /investigations/{investigation_id}/cancel:
     post:
@@ -471,7 +475,11 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ClaimEvidence"
+        "400":
+          $ref: "#/components/responses/ProblemResponse"
         "404":
+          $ref: "#/components/responses/ProblemResponse"
+        "500":
           $ref: "#/components/responses/ProblemResponse"
   /artifacts/{artifact_id}/content:
     get:
@@ -479,8 +487,9 @@ paths:
       summary: Открыть сохранённый исходный материал
       description: >-
         Возвращает неизменяемое содержимое artifact через Go API. Object key MinIO
-        наружу не передаётся. Content-Type ответа соответствует сохранённому
-        media type.
+        наружу не передаётся. Ответ выдаётся как вложение с сохранённым
+        Content-Type. При некорректных параметрах заголовка используется
+        распознанный базовый media type, а при неизвестном типе — application/octet-stream.
       tags: [evidence]
       parameters:
         - $ref: "#/components/parameters/ArtifactID"
@@ -491,6 +500,10 @@ paths:
           headers:
             X-Request-ID:
               $ref: "#/components/headers/RequestID"
+            Content-Disposition:
+              schema:
+                type: string
+                enum: [attachment]
             ETag:
               description: Strong ETag с SHA-256 неизменяемого объекта
               schema:
@@ -501,7 +514,17 @@ paths:
               schema:
                 type: string
                 format: binary
+        "400":
+          $ref: "#/components/responses/ProblemResponse"
         "404":
+          $ref: "#/components/responses/ProblemResponse"
+        "422":
+          $ref: "#/components/responses/ProblemResponse"
+        "500":
+          $ref: "#/components/responses/ProblemResponse"
+        "502":
+          $ref: "#/components/responses/ProblemResponse"
+        "503":
           $ref: "#/components/responses/ProblemResponse"
 components:
   headers:
@@ -746,6 +769,7 @@ components:
         - stage
         - state_version
         - progress
+        - partial_result
         - sources
         - requires_action
         - pending_review_count
@@ -766,8 +790,12 @@ components:
         progress:
           type: object
           additionalProperties: false
-          required: [terminal_jobs, known_jobs]
+          required: [active_jobs, terminal_jobs, known_jobs]
           properties:
+            active_jobs:
+              type: integer
+              minimum: 0
+              description: Число заданий в незавершённых состояниях
             terminal_jobs:
               type: integer
               minimum: 0
@@ -778,6 +806,20 @@ components:
               description: >-
                 Число созданных к этому моменту заданий. Оно может увеличиваться
                 при переходе к enrichment и не используется как точный процент.
+        partial_result:
+          type: object
+          additionalProperties: false
+          required: [succeeded_jobs, sources_with_results]
+          description: Сводка уже полученных результатов, доступная во время работы
+          properties:
+            succeeded_jobs:
+              type: integer
+              minimum: 0
+              description: Число заданий, завершившихся с результатом
+            sources_with_results:
+              type: integer
+              minimum: 0
+              description: Число источников хотя бы с одним успешным заданием
         sources:
           type: array
           items:
@@ -808,6 +850,7 @@ components:
         - active_job_count
         - terminal_job_count
         - known_job_count
+        - succeeded_job_count
         - attempt_count
         - error_code
         - error_detail
@@ -828,6 +871,10 @@ components:
         known_job_count:
           type: integer
           minimum: 0
+        succeeded_job_count:
+          type: integer
+          minimum: 0
+          description: Число заданий источника, уже завершившихся с результатом
         attempt_count:
           type: integer
           minimum: 0
@@ -2001,10 +2048,12 @@ components:
           pattern: "^[a-f0-9]{64}$"
         byte_size:
           type: integer
+          format: int64
           minimum: 0
         source_uri:
-          type: string
+          type: [string, "null"]
           format: uri
+          description: Публичный адрес источника, если сохранён и безопасен для выдачи
         published_at:
           type: [string, "null"]
           format: date-time

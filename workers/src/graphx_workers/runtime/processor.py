@@ -158,6 +158,9 @@ class SourceCommandProcessor:
         self._inflight: dict[UUID, tuple[str, asyncio.Task[PreparedTerminalMessage]]] = {}
         self._lock = asyncio.Lock()
 
+    def is_registered_source(self, source: str) -> bool:
+        return source in self._adapters
+
     async def prepare(self, raw: bytes) -> PreparedTerminalMessage:
         command = self._parse_command(raw)
         fingerprint = sha256(raw).hexdigest()

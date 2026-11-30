@@ -38,6 +38,44 @@
 
 SEC EDGAR и RDAP вызываются только для объектов, которым они действительно нужны. Источники других стран относятся к следующему этапу.
 
+## ICIJ Offshore Leaks
+
+Для #27 достаточно `search_subject` для `person` по имени в локальном индексе `nodes-officers.csv` из официального ZIP. Начальный поиск сравнивает имя целиком после одинаковой нормализации запроса и индекса: Unicode NFC, case folding и свёртка пробелов. Кандидаты с одинаковым именем и разными ID сохраняются отдельно. Результат ограничивается лимитом задания, при равенстве имён порядок определяется по строковому `node_id`. `not_found` означает отсутствие точного попадания в этот индекс и снимок. Класс `Officer` включает записи людей и организаций, поэтому кандидат сохраняет исходный тип `Officer`. Совпадение имени требует проверки личности. Связь в базе сама по себе не свидетельствует о незаконных действиях или о текущем статусе. Наборы имеют разные периоды покрытия и содержат лишь часть материалов расследований. [Охват и ограничения](https://offshoreleaks.icij.org/pages/faq), [источники данных](https://offshoreleaks.icij.org/pages/data), [пример организации типа Officer](https://offshoreleaks.icij.org/nodes/75595).
+
+### Доступ и условия использования
+
+При использовании данных нужно указывать International Consortium of Investigative Journalists (ICIJ) и ссылку на источник. При распространении через интернет такой материал предоставляется бесплатно. В репозиторий и CI входят только синтетические строки. [Условия ICIJ](https://offshoreleaks.icij.org/pages/database), [ODbL 1.0](https://opendatacommons.org/licenses/odbl/1-0/), [CC BY-SA 3.0](https://creativecommons.org/licenses/by-sa/3.0/).
+
+Выбран ограниченный Bulk. Снимок скачивается по HTTPS без ключа при подготовке или явном обновлении индекса, отдельно от заданий. В рантайме поиск локальный и не отправляет имена ICIJ. Browser automation не нужна. ICIJ не указывает на страницах загрузки и Reconciliation API числовой лимит частоты запросов. `batchSize: 25` в manifest API ограничивает число запросов в пакете. Он не задаёт запросы в секунду. Ошибка загрузки сохраняет предыдущий проверенный снимок. При `429` повтор следует отложить как минимум на `Retry-After`, если заголовок присутствует. [Загрузка ICIJ](https://offshoreleaks.icij.org/pages/database), [Reconciliation API](https://offshoreleaks.icij.org/docs/reconciliation).
+
+Проверенный 30 ноября 2026 года ZIP занимал 72 783 104 байта, SHA-256 — `84f5b491a1ac11b8d3e4afba4a9a1bebcc42b2e7bdf7c80ec60709ab1776e237`. В архиве есть метка `GENERATED_ON_20261126.txt`. `nodes-officers.csv` после распаковки занимает 91 022 489 байт. Импорт ограничен ZIP до 100 MiB с учётом `ARTIFACT_MAX_BYTES` и потоковым чтением `nodes-officers.csv` до 96 MiB. Превышение лимита или несовместимый формат останавливают импорт. Ссылка `LATEST` изменяема. Активный SQLite-индекс привязан к SHA-256 проверенного снимка. Архив и индекс активируются вместе после успешного импорта. [Официальный архив](https://offshoreleaks-data.icij.org/offshoreleaks/csv/full-oldb.LATEST.zip).
+
+### Формат и provenance
+
+| Файл | Поля для первого среза и дальнейшего обогащения |
+| --- | --- |
+| `nodes-entities.csv` | `node_id`, `name`, `original_name`, `former_name`, `jurisdiction`, `incorporation_date`, `struck_off_date`, `status`, `sourceID`, `valid_until` |
+| `nodes-officers.csv` | `node_id`, `name`, `country_codes`, `sourceID`, `valid_until` |
+| `relationships.csv` | `node_id_start`, `node_id_end`, `rel_type`, `link`, `start_date`, `end_date`, `sourceID` |
+
+`node_id` передаётся строкой в `SourceRecord.external_id`. `icij_node_id` обозначает namespace идентификатора при его использовании для сопоставления. `sourceID` указывает опубликованный набор, а `valid_until` содержит текст о его историческом охвате. Это поле не задаёт конец действия факта. Даты `incorporation_date` и `struck_off_date` относятся к организации. В `relationships.csv` связь направлена от `node_id_start` к `node_id_end`, `rel_type` и `link` описывают тип и роль, `start_date` и `end_date` относятся к ребру. Пустая дата остаётся неизвестной. Выборка связей и поиск организаций относятся к обогащению за пределами минимальной операции.
+
+При выполнении задания запись должна ссылаться через `artifact_local_ref` на raw ZIP того же результата с каноническим HTTPS-адресом загрузки, размером, SHA-256 и фактическим временем получения снимка. Результат `not_found` тоже содержит ссылку на ZIP проверенного снимка. Дата генерации и HTTP `Last-Modified` не заменяют время публикации или действия факта. В `evidence_locator` указываются `csv_file` и `csv_row`. Номер считается по логическим CSV-записям с заголовком на позиции 1, включая случай переноса строки внутри поля. Версии исходной схемы, adapter, parser, mapper и normalization передаются штатными полями. [Правила адаптеров](10-source-adapters.md#результат), [временная модель](12-time-model.md).
+
+Текущий контур использует отдельный ключ artifact на попытку задания. После сохранения ZIP повторная доставка той же пары `job_id` и `attempt_no` должна использовать сохранённый ZIP и индекс его SHA-256, даже если активный снимок сменился. Для новой попытки допустим новый снимок. Если индекс сохранённого снимка недоступен, его нужно восстановить из сохранённого ZIP или завершить попытку ошибкой. Расход хранилища при таком подходе зависит от размера ZIP и числа попыток.
+
+Для ICIJ `max_bytes` ограничивает компактный UTF-8 JSON с непустыми массивами `records` и `claims` дополнительно к `max_records` и лимитам терминального сообщения. Адаптер применяет бюджет до 1 MiB и возвращает помещающийся префикс совпадений. Если первая пара record/claim превышает бюджет, возвращается `CONTRACT_VALIDATION_FAILED` с сохранённым архивом. Для исходного ZIP отдельно действует `ARTIFACT_MAX_BYTES`, поэтому стандартная discovery-команда с `max_bytes = 1 MiB` может вернуть ссылку на полный ZIP. [Контракт команды](../contracts/schemas/messages/source-collect-requested.v1.schema.json), [ограничения сообщения](09-messaging.md#формат-сообщения).
+
+### Контрольные записи и fixture
+
+Для ручного smoke выбраны `Officer` `12161442`, связанная компания WINTRIS INC. (`10206223`) и BICO-FIN S. A. (`10067217`) для проверки дат организации. Разбор CSV в UTF-8 подтвердил все три ID. В проверенном снимке `12161442` находится в строке `160557` файла `nodes-officers.csv`. Ребро `12161442 → 10206223` содержит `rel_type = officer_of`, `link = shareholder of` и даты `09-OCT-2007` и `31-DEC-2009`. В CSV у BICO-FIN S. A. даты `25-APR-1985` и `25-JUL-1986`. [Officer](https://offshoreleaks.icij.org/nodes/12161442), [WINTRIS INC.](https://offshoreleaks.icij.org/nodes/10206223), [BICO-FIN S. A.](https://offshoreleaks.icij.org/nodes/10067217).
+
+Reconciliation API оставлен для ручной сверки. `GET /api/v1/reconcile` вернул manifest версии 0.2. Одиночный `POST` по имени из карточки `12161442` с типом `Officer` и `limit: 3` вернул `201 application/json` без токена. Среди кандидатов был `12161442` с `match: true` и ещё два с `match: false`. В обоих ответах отсутствовали заголовки rate limit. Поля `match` и `score` относятся к поиску ICIJ. Общий REST API ICIJ помечен как private beta. [Reconciliation API](https://offshoreleaks.icij.org/docs/reconciliation), [схема REST API](https://offshoreleaks.icij.org/schema/oldb).
+
+Для офлайн-тестов подготовлены [синтетические CSV](../workers/tests/fixtures/icij/README.md) с заголовком официального `nodes-officers.csv`, тёзками, пустыми полями и отдельным повреждённым файлом. Публичные контрольные записи остаются ссылками для ручной сверки.
+
+Миграция `013` добавляет в каталог отключённый источник `icij`. Оператор готовит снимок и регистрирует адаптер в source workers перед включением в каталоге. [Подготовка и включение ICIJ](../workers/README.md#icij-offshore-leaks).
+
 ## Роли источников
 
 - **Discovery** быстро формирует список возможных исходных объектов.

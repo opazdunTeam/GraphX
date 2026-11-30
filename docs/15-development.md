@@ -32,14 +32,22 @@
 
 Команды выполняются из корня репозитория, каждый компонент - в отдельном терминале. Корневой `.env.example` служит каталогом настроек. Значения передаются через shell, Compose или среду запуска; автоматическая загрузка `.env` не является частью runtime.
 
-Для запуска API обязательны доступная PostgreSQL и `POSTGRES_DSN`. Команды ниже используют изолированную тестовую PostgreSQL на `localhost:5433`. После остановки API окружение удаляется командой `docker compose -f docker-compose.test.yaml down -v` из `apps/api`.
+Для запуска API обязательны `POSTGRES_DSN` и параметры S3. Команды ниже используют тестовую PostgreSQL на `localhost:5433` и MinIO на `localhost:9002`. После остановки API эти сервисы можно остановить из `apps/api` командами `docker compose -f docker-compose.test.yaml stop postgres-test` и `docker compose -f ../../workers/docker-compose.test.yaml stop minio-test`.
+
+Для сценария с evidence создайте в MinIO бакет `graphx-local-artifacts` и укажите его же в настройках worker и consumer.
 
 ### Windows (PowerShell): запуск
 
 ```powershell
 cd apps/api
 $env:POSTGRES_DSN = "postgres://test_user:test_password@localhost:5433/graphx_test?sslmode=disable"
+$env:S3_ENDPOINT = "http://localhost:9002"
+$env:S3_BUCKET_ARTIFACTS = "graphx-local-artifacts"
+$env:S3_ACCESS_KEY = "test_access"
+$env:S3_SECRET_KEY = "test_secret_password"
 docker compose -f docker-compose.test.yaml up -d --wait
+docker compose -f ../../workers/docker-compose.test.yaml up -d --wait minio-test
+make migrate-up
 go run ./cmd/api
 ```
 
@@ -68,7 +76,13 @@ pnpm dev
 ```bash
 cd apps/api
 export POSTGRES_DSN='postgres://test_user:test_password@localhost:5433/graphx_test?sslmode=disable'
+export S3_ENDPOINT='http://localhost:9002'
+export S3_BUCKET_ARTIFACTS='graphx-local-artifacts'
+export S3_ACCESS_KEY='test_access'
+export S3_SECRET_KEY='test_secret_password'
 docker compose -f docker-compose.test.yaml up -d --wait
+docker compose -f ../../workers/docker-compose.test.yaml up -d --wait minio-test
+make migrate-up
 go run ./cmd/api
 ```
 
@@ -137,6 +151,48 @@ pnpm check
 pnpm build
 ```
 
+## Fixture E2E перед подключением ICIJ
+
+Перед подключением адаптера ICIJ (#27) запустите сквозную проверку fixture (#25).
+Подготовьте Docker Compose 2.24.4 или новее, локальный Chromium, Chrome или Edge
+и toolchain проекта. Один раз загрузите зависимости и образы. Выполните из корня:
+
+```text
+docker compose -f testdata/e2e/compose.yaml pull
+cd apps/api
+go mod download
+go install -tags="no_azuresql no_clickhouse no_libsql no_mssql no_mysql no_sqlite3 no_vertica no_ydb" github.com/pressly/goose/v3/cmd/goose@v3.29.0
+cd ../web
+pnpm install --frozen-lockfile
+cd ../../workers
+uv sync --locked
+```
+
+Из `workers` выполните команду, передав имя программы из `PATH` или полный путь:
+
+```text
+uv run --locked --offline python tools/fixture_e2e.py --browser chromium
+```
+
+После подготовки прогон использует локальные образы и кеши. Compose создаёт
+отдельный проект со случайными портами на loopback для PostgreSQL, RabbitMQ и MinIO.
+Проверка поднимает Go API, publisher, consumer и Python worker и открывает собранный
+Vue в headless-браузере.
+Она применяет штатные миграции к чистой базе и очищает окружение при завершении.
+
+Проверяются запуск через форму, provenance от claim до исходных байтов через Go API,
+`not_found`, частичный отказ, повтор command и result без повторной записи и поздний
+результат с `applied = false`. Для частичного отказа добавляется тестовая регистрация
+второго fixture-источника. Для позднего результата тест задаёт состояние отмены в
+изолированной базе между завершением worker и запуском consumer. Тест получает
+идентификатор claim из базы для вызова evidence API. Vue показывает состояния
+источников и сводку результатов.
+
+Добавьте `--icij`, чтобы после Fixture E2E запустить тот же контур с production-регистрацией
+ICIJ и синтетическим ZIP. Проверка проходит от формы и Go API до ZIP-артефакта и claim с CSV-локатором,
+проверяет `not_found`, восстановление после недоступности снимка через новую попытку и доставку
+результата с неверным digest в event DLQ. Ручное обновление официального снимка запускается отдельно.
+
 ## Обязательный CI
 
 Обычный pull request запускает `.github/workflows/ci.yml`. Jobs `Go`, `Python`, `Web` и `PostgreSQL` независимы и выполняются параллельно; workflow не использует path-фильтры, credentials внешних источников, live source smoke или deployment.
@@ -164,5 +220,7 @@ pnpm build
 cd ../api
 make test-integration
 ```
+
+В Go job команда `make test-race` получает адрес изолированного RabbitMQ. Интеграционный тест publisher проверяет persistent delivery, ACK, NACK при переполнении очереди, mandatory return без binding и повторную отправку с той же идентичностью. Тест consumer использует `GRAPHX_RESULT_RABBITMQ_TEST_URL` и проверяет повторную доставку при временном сбое, ACK и передачу результата с неверным digest в DLQ.
 
 CI до восстановления кеша проверяет наличие `go.sum`, `uv.lock` и `pnpm-lock.yaml`, а после проверок требует отсутствие tracked-изменений и неожиданных untracked-файлов. Python job поднимает изолированные RabbitMQ 4.2 и MinIO, собирает production worker image через `uv sync --locked`, проводит command→result через сам контейнер и проверяет confirm/ACK, broker NACK, потерю AMQP-соединения до confirm, межпроцессный claim, repeat delivery, concurrency, graceful shutdown, immutable conditional upload, streaming download, conflict и обязательное versioning. После проверки тестовое окружение всегда удаляется. OpenAPI lint входит в `pnpm check`; Go- и TypeScript-генераторы повторно обрабатывают единый `contracts/openapi.yaml` и проверяют ключевую форму generated-типов. Прямой push в `develop` разрешён и запускает полный CI. В `main` изменения попадают только через Pull Request после обязательных checks `Go`, `Python`, `Web` и `PostgreSQL`.

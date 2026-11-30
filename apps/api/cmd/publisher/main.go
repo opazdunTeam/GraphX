@@ -18,6 +18,7 @@ import (
 	"github.com/opazdunTeam/GraphX/apps/api/internal/platform/logging"
 	"github.com/opazdunTeam/GraphX/apps/api/internal/platform/rabbitmq"
 	"github.com/opazdunTeam/GraphX/apps/api/internal/platform/repository/postgres"
+	"github.com/opazdunTeam/GraphX/apps/api/internal/retries"
 )
 
 const publisherPollInterval = time.Second
@@ -68,6 +69,18 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("initialize schema-validating publisher: %w", err)
 	}
+	retryFactory, err := rabbitmq.NewSourceCollectOutboxFactory(registry)
+	if err != nil {
+		return fmt.Errorf("initialize retry command factory: %w", err)
+	}
+	retryDispatcher, err := retries.NewDispatcher(
+		postgres.NewStore(pool),
+		retryFactory,
+		retries.DefaultBatchSize,
+	)
+	if err != nil {
+		return fmt.Errorf("initialize retry dispatcher: %w", err)
+	}
 
 	publisher, err := outbox.NewPublisher(
 		postgres.NewOutboxStore(pool),
@@ -100,6 +113,7 @@ func run() error {
 	logger.Info("outbox publisher started")
 	ticker := time.NewTicker(publisherPollInterval)
 	defer ticker.Stop()
+	var nextRetryPoll time.Time
 	for {
 		if err := ctx.Err(); err != nil {
 			logger.Info("outbox publisher stopping")
@@ -112,6 +126,18 @@ func run() error {
 			}
 			return fmt.Errorf("publisher metrics server failed: %w", serveErr)
 		default:
+		}
+		if now := time.Now(); !now.Before(nextRetryPoll) {
+			retryCtx, cancel := context.WithTimeout(ctx, publisherPollInterval)
+			retryCount, retryErr := retryDispatcher.DispatchDue(retryCtx, now.UTC())
+			cancel()
+			nextRetryPoll = time.Now().Add(publisherPollInterval)
+			if retryErr != nil && ctx.Err() == nil {
+				logger.Error("source retry dispatch failed", "error_code", "retry_dispatch_failed")
+			}
+			if retryCount > 0 {
+				logger.Info("source retries dispatched", "count", retryCount)
+			}
 		}
 		publishStartedAt := time.Now()
 		result, err := publisher.PublishOne(ctx)
@@ -168,6 +194,9 @@ func run() error {
 func deferredReason(err error) string {
 	if errors.Is(err, outbox.ErrLeaseLost) {
 		return "lease_lost"
+	}
+	if errors.Is(err, outbox.ErrProcessingTimeout) {
+		return "processing_timeout"
 	}
 	return "delivery_failed"
 }

@@ -23,6 +23,7 @@ dependencies = [
 graphx-source-worker = "graphx_workers.entrypoints.source_worker:main"
 graphx-document-worker = "graphx_workers.entrypoints.document_worker:main"
 graphx-browser-worker = "graphx_workers.entrypoints.browser_worker:main"
+graphx-icij-refresh = "graphx_workers.entrypoints.icij_refresh:main"
 
 [dependency-groups]
 dev = [

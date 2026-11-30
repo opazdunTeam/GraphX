@@ -1,12 +1,18 @@
 package handlers
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
+	openapi_types "github.com/oapi-codegen/runtime/types"
+	"github.com/opazdunTeam/GraphX/apps/api/internal/evidence"
 	"github.com/opazdunTeam/GraphX/apps/api/internal/investigations"
 	"github.com/opazdunTeam/GraphX/apps/api/internal/platform/api/generated"
 	"github.com/opazdunTeam/GraphX/apps/api/internal/platform/api/utils"
@@ -24,20 +30,192 @@ func (*Handler) notImplemented(c *gin.Context) {
 	)
 }
 
+func uuidPointer(id *uuid.UUID) *openapi_types.UUID {
+	if id == nil {
+		return nil
+	}
+	value := openapi_types.UUID(*id)
+	return &value
+}
+
+func writeEvidenceArtifactError(c *gin.Context, err error) {
+	switch {
+	case errors.Is(err, evidence.ErrArtifactNotFound):
+		utils.WriteProblem(c, http.StatusNotFound, "ARTIFACT_NOT_FOUND",
+			"Artifact not found", "The requested artifact could not be found.")
+	case errors.Is(err, evidence.ErrArtifactCorrupt):
+		utils.WriteProblem(c, http.StatusUnprocessableEntity, "ARTIFACT_CORRUPTED",
+			"Artifact is corrupted", "The registered metadata is invalid or does not match the stored content.")
+	case errors.Is(err, evidence.ErrArtifactTooLarge):
+		utils.WriteProblem(c, http.StatusUnprocessableEntity, "ARTIFACT_TOO_LARGE",
+			"Artifact is too large", "The artifact exceeds the configured download size limit.")
+	case errors.Is(err, evidence.ErrArtifactBusy):
+		utils.WriteProblem(c, http.StatusServiceUnavailable, "ARTIFACT_DOWNLOAD_BUSY",
+			"Artifact download capacity exhausted", "All artifact download slots are in use. Try again later.")
+	case errors.Is(err, evidence.ErrArtifactUnavailable):
+		utils.WriteProblem(c, http.StatusBadGateway, "ARTIFACT_UNAVAILABLE",
+			"Artifact unavailable", "The stored artifact could not be read.")
+	default:
+		utils.WriteProblem(c, http.StatusInternalServerError, "INTERNAL_ERROR",
+			"Internal server error", "The artifact could not be loaded.")
+	}
+}
+
 func (h *Handler) GetArtifactContent(
 	c *gin.Context,
-	_ generated.ArtifactID,
+	artifactID generated.ArtifactID,
 	_ generated.GetArtifactContentParams,
 ) {
-	h.notImplemented(c)
+	c.Header("Cache-Control", "no-store")
+	if h.evidence == nil || h.artifacts == nil {
+		h.notImplemented(c)
+		return
+	}
+	artifact, content, err := h.prepareArtifactContent(c, uuid.UUID(artifactID))
+	if err != nil {
+		writeEvidenceArtifactError(c, err)
+		return
+	}
+	defer content.Close()
+	c.Header("ETag", `"`+artifact.SHA256+`"`)
+	c.Header("Content-Disposition", "attachment")
+	c.Header("X-Content-Type-Options", "nosniff")
+	c.DataFromReader(http.StatusOK, artifact.ByteSize, artifact.MediaType, content, nil)
+}
+
+func (h *Handler) prepareArtifactContent(c *gin.Context, id uuid.UUID) (evidence.Artifact, io.ReadCloser, error) {
+	ctx := c.Request.Context()
+	if h.artifactReadTimeout > 0 && h.artifactWriteTimeout > 0 {
+		deadline := time.Now().Add(h.artifactReadTimeout)
+		controller := http.NewResponseController(c.Writer)
+		_ = controller.SetWriteDeadline(deadline.Add(h.artifactWriteTimeout))
+		defer func() {
+			_ = controller.SetWriteDeadline(time.Now().Add(h.artifactWriteTimeout))
+		}()
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, deadline)
+		defer cancel()
+	}
+
+	artifact, err := h.evidence.ReadArtifact(ctx, id)
+	if err != nil {
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			err = evidence.ErrArtifactUnavailable
+		}
+		return evidence.Artifact{}, nil, err
+	}
+	content, err := h.artifacts.Read(ctx, artifact.ObjectKey, artifact.ByteSize, artifact.SHA256)
+	if err == nil && ctx.Err() != nil {
+		_ = content.Close()
+		return evidence.Artifact{}, nil, evidence.ErrArtifactUnavailable
+	}
+	return artifact, content, err
 }
 
 func (h *Handler) GetClaimEvidence(
 	c *gin.Context,
-	_ generated.ClaimID,
+	claimID generated.ClaimID,
 	_ generated.GetClaimEvidenceParams,
 ) {
-	h.notImplemented(c)
+	if h.evidence == nil {
+		h.notImplemented(c)
+		return
+	}
+	snapshot, err := h.evidence.ReadClaimEvidence(c.Request.Context(), uuid.UUID(claimID))
+	if err != nil {
+		if errors.Is(err, evidence.ErrClaimNotFound) {
+			utils.WriteProblem(c, http.StatusNotFound, "CLAIM_NOT_FOUND",
+				"Claim not found", "The requested claim evidence could not be found.")
+			return
+		}
+		utils.WriteProblem(c, http.StatusInternalServerError, "INTERNAL_ERROR",
+			"Internal server error", "The claim evidence could not be loaded.")
+		return
+	}
+
+	var validFrom, validTo *openapi_types.Date
+	if snapshot.Claim.Temporal.ValidFrom != nil {
+		validFrom = &openapi_types.Date{Time: *snapshot.Claim.Temporal.ValidFrom}
+	}
+	if snapshot.Claim.Temporal.ValidTo != nil {
+		validTo = &openapi_types.Date{Time: *snapshot.Claim.Temporal.ValidTo}
+	}
+
+	response := generated.ClaimEvidence{
+		Claim: generated.ClaimDetails{
+			Id:                    openapi_types.UUID(snapshot.Claim.ID),
+			Kind:                  generated.ClaimDetailsKind(snapshot.Claim.Kind),
+			SubjectSourceRecordId: openapi_types.UUID(snapshot.Claim.SubjectSourceRecordID),
+			ObjectSourceRecordId:  uuidPointer(snapshot.Claim.ObjectSourceRecordID),
+			Predicate:             snapshot.Claim.Predicate,
+			RawValue:              snapshot.Claim.RawValue,
+			NormalizedValue:       snapshot.Claim.NormalizedValue,
+			Qualifiers:            snapshot.Claim.Qualifiers,
+			Temporal: generated.TemporalSpan{
+				ValidFrom:          validFrom,
+				ValidTo:            validTo,
+				ValidFromPrecision: generated.DatePrecision(snapshot.Claim.Temporal.ValidFromPrecision),
+				ValidToPrecision:   generated.DatePrecision(snapshot.Claim.Temporal.ValidToPrecision),
+				TemporalBasis:      generated.TemporalBasis(snapshot.Claim.Temporal.TemporalBasis),
+				SnapshotAt:         optionalEvidenceTimestamp(snapshot.Claim.Temporal.SnapshotAt),
+			},
+		},
+		SourceRecord: generated.SourceRecordDetails{
+			Id:         openapi_types.UUID(snapshot.SourceRecord.ID),
+			SourceCode: snapshot.SourceRecord.SourceCode,
+			RecordType: snapshot.SourceRecord.RecordType,
+			ExternalId: snapshot.SourceRecord.ExternalID,
+		},
+		Processing: generated.ProcessingDetails{
+			Id:                   openapi_types.UUID(snapshot.Processing.ID),
+			SchemaVersion:        snapshot.Processing.SchemaVersion,
+			AdapterVersion:       snapshot.Processing.AdapterVersion,
+			ParserVersion:        snapshot.Processing.ParserVersion,
+			MappingVersion:       snapshot.Processing.MappingVersion,
+			NormalizationVersion: snapshot.Processing.NormalizationVersion,
+		},
+		Artifact: generated.ArtifactDetails{
+			Id:          openapi_types.UUID(snapshot.Artifact.ID),
+			Kind:        generated.ArtifactDetailsKind(snapshot.Artifact.Kind),
+			MediaType:   snapshot.Artifact.MediaType,
+			Sha256:      snapshot.Artifact.SHA256,
+			ByteSize:    snapshot.Artifact.ByteSize,
+			SourceUri:   snapshot.Artifact.SourceURI,
+			PublishedAt: optionalEvidenceTimestamp(snapshot.Artifact.PublishedAt),
+			RetrievedAt: evidenceTimestamp(snapshot.Artifact.RetrievedAt),
+			ContentUrl:  "/api/v1/artifacts/" + snapshot.Artifact.ID.String() + "/content",
+		},
+		EvidenceLocator: snapshot.Locator,
+		EvidenceExcerpt: snapshot.Excerpt,
+	}
+	payload, err := json.Marshal(response)
+	if err != nil {
+		utils.WriteProblem(c, http.StatusInternalServerError, "INTERNAL_ERROR",
+			"Internal server error", "The claim evidence could not be serialized.")
+		return
+	}
+	c.Data(http.StatusOK, "application/json; charset=utf-8", payload)
+}
+
+func optionalEvidenceTimestamp(value *time.Time) *time.Time {
+	if value == nil {
+		return nil
+	}
+	serialized := evidenceTimestamp(*value)
+	return &serialized
+}
+
+func evidenceTimestamp(value time.Time) time.Time {
+	utc := value.UTC()
+	const maxOffsetSeconds = 23*60*60 + 59*60
+	switch utc.Year() {
+	case -1:
+		return utc.In(time.FixedZone("", maxOffsetSeconds))
+	case 10000:
+		return utc.In(time.FixedZone("", -maxOffsetSeconds))
+	default:
+		return utc
+	}
 }
 
 func (h *Handler) GetEntity(
@@ -178,7 +356,7 @@ func (h *Handler) CreateInvestigation(
 }
 
 func subjectFromGenerated(input generated.SubjectInput) (investigations.Subject, error) {
-	if named, err := input.AsNamedSubjectInput(); err == nil {
+	if named, err := input.AsNamedSubjectInput(); err == nil && named.Name != "" {
 		identifiers := copyIdentifierPointer(named.Identifiers)
 		return investigations.Subject{
 			Type:        string(named.Type),
@@ -259,14 +437,6 @@ func (h *Handler) ListInvestigationReviews(
 	h.notImplemented(c)
 }
 
-func (h *Handler) GetInvestigationStatus(
-	c *gin.Context,
-	_ generated.InvestigationID,
-	_ generated.GetInvestigationStatusParams,
-) {
-	h.notImplemented(c)
-}
-
 func (h *Handler) GetInvestigationTimeline(
 	c *gin.Context,
 	_ generated.InvestigationID,
@@ -303,13 +473,6 @@ func (h *Handler) RevertReviewDecision(
 	c *gin.Context,
 	_ generated.ReviewID,
 	_ generated.RevertReviewDecisionParams,
-) {
-	h.notImplemented(c)
-}
-
-func (h *Handler) ListSources(
-	c *gin.Context,
-	_ generated.ListSourcesParams,
 ) {
 	h.notImplemented(c)
 }
