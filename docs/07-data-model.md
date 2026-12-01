@@ -105,7 +105,7 @@ flowchart LR
 - пара `(source_job_result_id, artifact_id)` в `processing_runs` ссылается на `source_job_result_artifacts`; для `processing_scope = 'source_collection'` result обязателен;
 - `applied = true` требует `ignored_reason IS NULL`, а `applied = false` - непустую причину;
 - source record уникален по `(processing_run_id, local_ref)`, но межrecord-ссылки claim после ingest хранятся как UUID, а не как local refs;
-- shared extension `pg_trgm` устанавливается стартовой серией; неизменяемый для обычного DML ownership marker позволяет rollback удалить только extension, созданный GraphX, и сохранить заранее установленный объект. Индекс активных нормализованных имён относится к отдельной задаче candidate generation #31;
+- shared extension `pg_trgm` устанавливается стартовой серией; неизменяемый для обычного DML ownership marker позволяет rollback удалить только extension, созданный GraphX, и сохранить заранее установленный объект. Миграция 014 создаёт частичный GIN `pg_trgm` индекс только для активных `entity_names`;
 - применённый result обязан относиться к текущей попытке активного job и работающего investigation; поздние и stale results сохраняются только как неприменённые receipts;
 - artifacts, result-artifact links, records и claims append-only; processing run допускает только контролируемый lifecycle и однонаправленную деактивацию;
 - object-ссылка claim не может пересекать границу `source_job_result`;
