@@ -4,6 +4,7 @@ package postgres
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 	"sync"
@@ -36,11 +37,20 @@ func TestInvestigationCreationStoreIsIdempotentAndTransactional(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ResolveSources() error = %v", err)
 	}
-	name := "Ada Lovelace"
+	name := "  ИВАНОВ   Иван\tИванович "
+	rawSubject, err := json.Marshal(map[string]any{
+		"subject": map[string]string{
+			"type": "person",
+			"name": name,
+		},
+	})
+	if err != nil {
+		t.Fatalf("marshal raw subject: %v", err)
+	}
 	command := investigations.CreateCommand{
 		IdempotencyKey: "00000000-0000-4000-8000-000000000091",
 		RequestHash:    strings.Repeat("a", 64),
-		RawSubject:     []byte(`{"subject":{"type":"person","name":"Ada Lovelace"}}`),
+		RawSubject:     rawSubject,
 		Subject: investigations.Subject{
 			Type: "person",
 			Name: &name,
@@ -75,19 +85,45 @@ func TestInvestigationCreationStoreIsIdempotentAndTransactional(t *testing.T) {
 
 	var status, stage string
 	var stateVersion int
-	var rawSubject, normalizedSubject, limits []byte
+	var storedRawSubject, normalizedSubject, limits []byte
 	if err := pool.QueryRow(ctx, `
 		select status, stage, state_version, raw_subject::text,
 			normalized_subject::text, limits::text
 		from investigations where id = $1
-	`, accepted.ID).Scan(&status, &stage, &stateVersion, &rawSubject, &normalizedSubject, &limits); err != nil {
+	`, accepted.ID).Scan(&status, &stage, &stateVersion, &storedRawSubject, &normalizedSubject, &limits); err != nil {
 		t.Fatalf("read investigation: %v", err)
 	}
 	if status != "running" || stage != "subject_discovery" || stateVersion != 1 {
 		t.Fatalf("investigation state = %s/%s/%d, want running/subject_discovery/1", status, stage, stateVersion)
 	}
-	if len(rawSubject) == 0 || len(normalizedSubject) == 0 || len(limits) == 0 {
+	if len(storedRawSubject) == 0 || len(normalizedSubject) == 0 || len(limits) == 0 {
 		t.Fatal("investigation subject or limits were not stored")
+	}
+	var storedRaw struct {
+		Subject struct {
+			Name string `json:"name"`
+		} `json:"subject"`
+	}
+	if err := json.Unmarshal(storedRawSubject, &storedRaw); err != nil {
+		t.Fatalf("decode stored raw subject: %v", err)
+	}
+	if storedRaw.Subject.Name != name {
+		t.Fatalf("stored raw name = %q, want unchanged %q", storedRaw.Subject.Name, name)
+	}
+	var storedNormalized struct {
+		Name                 string `json:"name"`
+		NormalizationVersion string `json:"normalization_version"`
+	}
+	if err := json.Unmarshal(normalizedSubject, &storedNormalized); err != nil {
+		t.Fatalf("decode stored normalized subject: %v", err)
+	}
+	if storedNormalized.Name != "иванов иван иванович" {
+		t.Fatalf("stored normalized name = %q, want %q",
+			storedNormalized.Name, "иванов иван иванович")
+	}
+	if storedNormalized.NormalizationVersion != investigations.SubjectNameNormalizationVersion {
+		t.Fatalf("stored normalization version = %q, want %q",
+			storedNormalized.NormalizationVersion, investigations.SubjectNameNormalizationVersion)
 	}
 
 	var jobs, outboxes, idem int
