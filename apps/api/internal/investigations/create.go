@@ -7,16 +7,20 @@ import (
 	"fmt"
 	"strings"
 	"time"
-	"unicode"
 
 	"github.com/google/uuid"
 	"github.com/opazdunTeam/GraphX/apps/api/internal/contractjson"
+	"golang.org/x/text/cases"
+	"golang.org/x/text/unicode/norm"
 )
 
+const SubjectNameNormalizationVersion = "graphx-subject-name/1.0.0"
+
 type Subject struct {
-	Type        string
-	Name        *string
-	Identifiers map[string]string
+	Type                 string
+	Name                 *string
+	Identifiers          map[string]string
+	NormalizationVersion string
 }
 
 type Limits struct {
@@ -175,6 +179,7 @@ func NormalizeSubject(subject Subject) (Subject, error) {
 			return Subject{}, errors.New("subject name must not be empty")
 		}
 		normalized.Name = &name
+		normalized.NormalizationVersion = SubjectNameNormalizationVersion
 	}
 	for name, value := range subject.Identifiers {
 		key := normalizeIdentifierName(name)
@@ -202,13 +207,12 @@ func normalizeIdentifierName(name string) string {
 }
 
 func normalizeText(value string) string {
-	value = strings.Join(strings.Fields(strings.TrimSpace(value)), " ")
-	return strings.Map(func(r rune) rune {
-		if unicode.IsSpace(r) {
-			return ' '
-		}
-		return unicode.ToLower(r)
-	}, value)
+	components := strings.Fields(norm.NFC.String(value))
+	fold := cases.Fold()
+	for i, component := range components {
+		components[i] = norm.NFC.String(fold.String(component))
+	}
+	return strings.Join(components, " ")
 }
 
 func normalizedRawSubject(raw []byte) []byte {
@@ -245,12 +249,17 @@ func (e *IdempotencyInProgressError) Error() string {
 }
 
 func MarshalNormalizedSubject(subject Subject) ([]byte, error) {
-	value := map[string]any{"type": subject.Type}
-	if subject.Name != nil {
-		value["name"] = *subject.Name
+	normalized, err := NormalizeSubject(subject)
+	if err != nil {
+		return nil, err
 	}
-	if len(subject.Identifiers) > 0 {
-		value["identifiers"] = subject.Identifiers
+	value := map[string]any{"type": normalized.Type}
+	if normalized.Name != nil {
+		value["name"] = *normalized.Name
+		value["normalization_version"] = normalized.NormalizationVersion
+	}
+	if len(normalized.Identifiers) > 0 {
+		value["identifiers"] = normalized.Identifiers
 	}
 	raw, err := json.Marshal(value)
 	if err != nil {
