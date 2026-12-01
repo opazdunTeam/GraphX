@@ -3,6 +3,10 @@ package matching
 import (
 	"errors"
 	"fmt"
+	"math"
+	"sort"
+	"strings"
+	"time"
 )
 
 const (
@@ -55,4 +59,310 @@ type NameCandidate struct {
 	NormalizedName   string
 	Similarity       float64
 	AlgorithmVersion string
+}
+
+type Identifier struct {
+	Type         string `json:"type"`
+	Value        string `json:"value"`
+	Jurisdiction string `json:"jurisdiction"`
+	Issuer       string `json:"issuer"`
+}
+
+type Query struct {
+	EntityType   string
+	Jurisdiction string
+	Names        []string
+	Identifiers  []Identifier
+	Dates        map[string]string
+}
+
+type NameEvidence struct {
+	NormalizedName string
+	Similarity     float64
+}
+
+type CandidateEvidence struct {
+	EntityID    string
+	EntityType  string
+	Names       []NameEvidence
+	Identifiers []Identifier
+	Dates       map[string][]string
+}
+
+type ScoreComponent struct {
+	Name  string  `json:"name"`
+	Score float64 `json:"score"`
+}
+
+type Candidate struct {
+	EntityID         string
+	Score            float64
+	Features         []ScoreComponent
+	Conflicts        []string
+	Recommendation   string
+	AlgorithmVersion string
+}
+
+func GenerateCandidates(
+	query Query,
+	evidence []CandidateEvidence,
+	config CandidateConfig,
+) ([]Candidate, error) {
+	if err := config.Validate(); err != nil {
+		return nil, fmt.Errorf("invalid matching candidate configuration: %w", err)
+	}
+	if query.EntityType != "person" && query.EntityType != "organization" {
+		return nil, errors.New("matching query entity type must be person or organization")
+	}
+
+	queryIdentifiers := normalizeIdentifiers(query.Identifiers)
+	queryDates, err := normalizeQueryDates(query.Dates)
+	if err != nil {
+		return nil, err
+	}
+	queryNames := make(map[string]struct{}, len(query.Names))
+	for _, name := range query.Names {
+		name = strings.TrimSpace(name)
+		if name != "" {
+			queryNames[name] = struct{}{}
+		}
+	}
+
+	candidates := make([]Candidate, 0, len(evidence))
+	for _, item := range evidence {
+		if strings.TrimSpace(item.EntityID) == "" {
+			return nil, errors.New("candidate entity id is required")
+		}
+		if item.EntityType != query.EntityType {
+			continue
+		}
+
+		matchedIdentifiers := make(map[string]struct{})
+		candidateIdentifiers := normalizeIdentifiers(item.Identifiers)
+		for _, queryIdentifier := range queryIdentifiers {
+			for _, candidateIdentifier := range candidateIdentifiers {
+				if sameIdentifierNamespace(queryIdentifier, candidateIdentifier) &&
+					queryIdentifier.Value == candidateIdentifier.Value {
+					matchedIdentifiers[identifierKey(queryIdentifier)] = struct{}{}
+				}
+			}
+		}
+
+		bestSimilarity := 0.0
+		exactName := false
+		for _, name := range item.Names {
+			normalizedName := strings.TrimSpace(name.NormalizedName)
+			if normalizedName == "" {
+				continue
+			}
+			if math.IsNaN(name.Similarity) || math.IsInf(name.Similarity, 0) ||
+				name.Similarity < 0 || name.Similarity > 1 {
+				return nil, fmt.Errorf("candidate %s has invalid name similarity", item.EntityID)
+			}
+			if name.Similarity > bestSimilarity {
+				bestSimilarity = name.Similarity
+			}
+			if _, ok := queryNames[normalizedName]; ok {
+				exactName = true
+			}
+		}
+
+		candidateDates := normalizeCandidateDates(item.Dates)
+		matchingDates := make([]string, 0, len(queryDates))
+		conflicts := make([]string, 0)
+		for field, queryDate := range queryDates {
+			values := candidateDates[field]
+			matched, conflict := false, false
+			for _, candidateDate := range values {
+				if candidateDate == queryDate {
+					matched = true
+				} else {
+					conflict = true
+				}
+			}
+			if matched {
+				matchingDates = append(matchingDates, field)
+			}
+			if conflict {
+				conflicts = append(conflicts, "conflicting_"+field)
+			}
+		}
+
+		for _, queryIdentifier := range queryIdentifiers {
+			conflict := false
+			for _, candidateIdentifier := range candidateIdentifiers {
+				if !sameIdentifierNamespace(queryIdentifier, candidateIdentifier) {
+					continue
+				}
+				if queryIdentifier.Value != candidateIdentifier.Value {
+					conflict = true
+				}
+			}
+			if conflict {
+				conflicts = append(conflicts, "conflicting_identifier:"+identifierKey(queryIdentifier))
+			}
+		}
+		sort.Strings(conflicts)
+		conflicts = compactStrings(conflicts)
+
+		if len(matchedIdentifiers) == 0 && !exactName &&
+			bestSimilarity <= config.NameSimilarityThreshold() && len(matchingDates) == 0 {
+			continue
+		}
+
+		matchedIdentifierKeys := make([]string, 0, len(matchedIdentifiers))
+		for key := range matchedIdentifiers {
+			matchedIdentifierKeys = append(matchedIdentifierKeys, key)
+		}
+		sort.Strings(matchedIdentifierKeys)
+		sort.Strings(matchingDates)
+
+		features := make([]ScoreComponent, 0, len(matchedIdentifierKeys)+3)
+		for _, key := range matchedIdentifierKeys {
+			features = append(features, ScoreComponent{Name: "exact_identifier:" + key, Score: 1})
+		}
+		if exactName {
+			features = append(features, ScoreComponent{Name: "exact_name", Score: 1})
+		}
+		for _, field := range matchingDates {
+			features = append(features, ScoreComponent{Name: "exact_" + field, Score: 0.8})
+		}
+		if bestSimilarity > 0 {
+			features = append(features, ScoreComponent{Name: "trigram_name_similarity", Score: bestSimilarity})
+		}
+
+		score := bestSimilarity
+		if exactName || len(matchedIdentifierKeys) > 0 {
+			score = 1
+		} else if len(matchingDates) > 0 && score < 0.8 {
+			score = 0.8
+		}
+		candidates = append(candidates, Candidate{
+			EntityID:         item.EntityID,
+			Score:            score,
+			Features:         features,
+			Conflicts:        conflicts,
+			Recommendation:   "review",
+			AlgorithmVersion: config.AlgorithmVersion(),
+		})
+	}
+
+	sort.Slice(candidates, func(i, j int) bool {
+		left, right := candidateRank(candidates[i]), candidateRank(candidates[j])
+		if left.identifierCount != right.identifierCount {
+			return left.identifierCount > right.identifierCount
+		}
+		if left.exactName != right.exactName {
+			return left.exactName
+		}
+		if left.exactDate != right.exactDate {
+			return left.exactDate
+		}
+		if candidates[i].Score != candidates[j].Score {
+			return candidates[i].Score > candidates[j].Score
+		}
+		return candidates[i].EntityID < candidates[j].EntityID
+	})
+	if len(candidates) > config.MaxCandidates() {
+		candidates = candidates[:config.MaxCandidates()]
+	}
+	return candidates, nil
+}
+
+type candidateOrdering struct {
+	identifierCount int
+	exactName       bool
+	exactDate       bool
+}
+
+func candidateRank(candidate Candidate) candidateOrdering {
+	rank := candidateOrdering{identifierCount: 0}
+	for _, feature := range candidate.Features {
+		switch {
+		case strings.HasPrefix(feature.Name, "exact_identifier:"):
+			rank.identifierCount++
+		case feature.Name == "exact_name":
+			rank.exactName = true
+		case strings.HasPrefix(feature.Name, "exact_date_of_birth"),
+			strings.HasPrefix(feature.Name, "exact_registration_date"):
+			rank.exactDate = true
+		}
+	}
+	return rank
+}
+
+func normalizeIdentifiers(identifiers []Identifier) []Identifier {
+	normalized := make([]Identifier, 0, len(identifiers))
+	for _, identifier := range identifiers {
+		identifier.Type = strings.TrimSpace(identifier.Type)
+		identifier.Value = strings.TrimSpace(identifier.Value)
+		identifier.Jurisdiction = strings.TrimSpace(identifier.Jurisdiction)
+		identifier.Issuer = strings.TrimSpace(identifier.Issuer)
+		if identifier.Type != "" && identifier.Value != "" {
+			normalized = append(normalized, identifier)
+		}
+	}
+	sort.Slice(normalized, func(i, j int) bool {
+		return identifierKey(normalized[i]) < identifierKey(normalized[j])
+	})
+	return normalized
+}
+
+func normalizeQueryDates(dates map[string]string) (map[string]string, error) {
+	normalized := make(map[string]string, len(dates))
+	for field, value := range dates {
+		field = strings.TrimSpace(field)
+		value = strings.TrimSpace(value)
+		if field != "date_of_birth" && field != "registration_date" {
+			continue
+		}
+		parsed, err := time.Parse("2006-01-02", value)
+		if err != nil || parsed.Format("2006-01-02") != value {
+			return nil, fmt.Errorf("matching query %s must be a full ISO date", field)
+		}
+		normalized[field] = value
+	}
+	return normalized, nil
+}
+
+func normalizeCandidateDates(dates map[string][]string) map[string][]string {
+	normalized := make(map[string][]string, len(dates))
+	for field, values := range dates {
+		if field != "date_of_birth" && field != "registration_date" {
+			continue
+		}
+		for _, value := range values {
+			value = strings.TrimSpace(value)
+			parsed, err := time.Parse("2006-01-02", value)
+			if err == nil && parsed.Format("2006-01-02") == value {
+				normalized[field] = append(normalized[field], value)
+			}
+		}
+		sort.Strings(normalized[field])
+		normalized[field] = compactStrings(normalized[field])
+	}
+	return normalized
+}
+
+func sameIdentifierNamespace(left, right Identifier) bool {
+	return left.Type == right.Type &&
+		left.Jurisdiction == right.Jurisdiction &&
+		left.Issuer == right.Issuer
+}
+
+func identifierKey(identifier Identifier) string {
+	return strings.Join([]string{identifier.Type, identifier.Jurisdiction, identifier.Issuer}, ":")
+}
+
+func compactStrings(values []string) []string {
+	if len(values) == 0 {
+		return values
+	}
+	compacted := values[:1]
+	for _, value := range values[1:] {
+		if value != compacted[len(compacted)-1] {
+			compacted = append(compacted, value)
+		}
+	}
+	return compacted
 }
