@@ -29,32 +29,22 @@ func TestSearchNameCandidatesUsesActiveTrigramIndexAndFilters(t *testing.T) {
 		t.Fatalf("seed source result: %v", err)
 	}
 
-	var sourceRecordID string
+	var sourceRecordID, processingRunID, reviewID string
 	if err := pool.QueryRow(ctx, `
-		select record.id
+		select record.id, run.id, review.id
 		from source_records record
 		join processing_runs run on run.id = record.processing_run_id
+		join match_reviews review on review.source_record_id = record.id
 		where run.source_job_result_id = $1
-	`, resultID).Scan(&sourceRecordID); err != nil {
-		t.Fatalf("read fixture source record: %v", err)
+	`, resultID).Scan(&sourceRecordID, &processingRunID, &reviewID); err != nil {
+		t.Fatalf("read generated fixture review: %v", err)
 	}
-	var processingRunID string
-	if err := pool.QueryRow(ctx, `
-		select id from processing_runs where source_job_result_id = $1
-	`, resultID).Scan(&processingRunID); err != nil {
-		t.Fatalf("read fixture processing run: %v", err)
-	}
-	entityID, reviewID, candidateID, decisionID := uuid.NewString(), uuid.NewString(), uuid.NewString(), uuid.NewString()
+	entityID, candidateID, decisionID := uuid.NewString(), uuid.NewString(), uuid.NewString()
 	if _, err := pool.Exec(ctx, `
 		insert into entities (id, entity_type, display_name)
 		values ($1, 'person', 'Alexander Hamilton')
 	`, entityID); err != nil {
 		t.Fatalf("insert candidate entity: %v", err)
-	}
-	if _, err := pool.Exec(ctx, `
-		insert into match_reviews (id, source_record_id) values ($1, $2)
-	`, reviewID, sourceRecordID); err != nil {
-		t.Fatalf("insert candidate review: %v", err)
 	}
 	if _, err := pool.Exec(ctx, `
 		insert into match_candidates (
@@ -214,10 +204,11 @@ func TestSearchNameCandidatesUsesActiveTrigramIndexAndFilters(t *testing.T) {
 	rows, err := tx.Query(
 		ctx,
 		"explain (analyze, buffers, costs off) "+nameCandidatesQuery,
-		"alexander hamilton",
+		[]string{"alexander hamilton"},
 		"person",
 		"US",
 		config.MaxCandidates(),
+		config.NameSimilarityThreshold(),
 	)
 	if err != nil {
 		t.Fatalf("EXPLAIN candidate query: %v", err)

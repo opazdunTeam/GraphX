@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -12,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/opazdunTeam/GraphX/apps/api/internal/ingestion"
+	"github.com/opazdunTeam/GraphX/apps/api/internal/matching"
 	"github.com/opazdunTeam/GraphX/apps/api/internal/orchestration"
 )
 
@@ -447,6 +449,20 @@ func (s *Store) insertSourceResultProcessing(
 			claim.TemporalBasis, claim.SnapshotAt, string(evidenceLocator), claim.EvidenceExcerpt,
 			run.ParserVersion, run.MappingVersion, run.NormalizationVersion); err != nil {
 			return sourceResultDataError("insert source result claim", err)
+		}
+	}
+	recordRefs := make([]string, 0, len(recordIDs))
+	for localRef := range recordIDs {
+		recordRefs = append(recordRefs, localRef)
+	}
+	sort.Strings(recordRefs)
+	for _, localRef := range recordRefs {
+		if _, err := s.createMatchReview(
+			ctx,
+			recordIDs[localRef],
+			matching.Version1CandidateConfig(),
+		); err != nil {
+			return fmt.Errorf("generate match review for source record %q: %w", localRef, err)
 		}
 	}
 	return nil

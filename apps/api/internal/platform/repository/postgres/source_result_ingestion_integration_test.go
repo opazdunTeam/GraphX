@@ -12,6 +12,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/opazdunTeam/GraphX/apps/api/internal/ingestion"
+	"github.com/opazdunTeam/GraphX/apps/api/internal/matching"
 )
 
 func TestStoreApplySourceResultMaterializesAtomicallyAndDeduplicates(t *testing.T) {
@@ -29,6 +30,10 @@ func TestStoreApplySourceResultMaterializesAtomicallyAndDeduplicates(t *testing.
 
 	store := NewStore(pool)
 	result := testSourceResultCommand(jobID, investigationID, 1, uuid.NewString())
+	isolatedName := "ingestion-" + uuid.NewString()
+	result.ProcessingRuns[0].Records[0].RawData["name"] = isolatedName
+	result.Claims[0].RawValue = isolatedName
+	result.Claims[0].NormalizedValue = strings.ToLower(isolatedName)
 	outcome, err := store.ApplySourceResult(ctx, ingestion.DefaultResultConsumerName, result)
 	if err != nil {
 		t.Fatalf("ApplySourceResult() error = %v", err)
@@ -100,7 +105,8 @@ func TestStoreApplySourceResultMaterializesAtomicallyAndDeduplicates(t *testing.
 
 	var inboxCount, resultCount, artifactCount, linkCount int
 	var runCount, recordCount, claimCount int
-	var status, adapterVersion string
+	var reviewCount, candidateCount int
+	var status, adapterVersion, algorithmVersion string
 	if err := pool.QueryRow(ctx, `
 		select
 			(select count(*) from consumed_messages where consumer_name = $1 and source_job_result_id = $4),
@@ -113,22 +119,36 @@ func TestStoreApplySourceResultMaterializesAtomicallyAndDeduplicates(t *testing.
 			(select count(*) from claims where subject_source_record_id in
 			 (select id from source_records where processing_run_id in
 			  (select id from processing_runs where source_job_result_id = $4))),
+			(select count(*) from match_reviews where source_record_id in
+			 (select id from source_records where processing_run_id in
+			  (select id from processing_runs where source_job_result_id = $4))),
+			(select count(*) from match_candidates where match_review_id in
+			 (select id from match_reviews where source_record_id in
+			  (select id from source_records where processing_run_id in
+			   (select id from processing_runs where source_job_result_id = $4)))),
 			(select status from source_jobs where id = $2),
-			(select adapter_version from artifacts where object_key = $3)
+			(select adapter_version from artifacts where object_key = $3),
+			(select review.algorithm_version from match_reviews review
+			 join source_records record on record.id = review.source_record_id
+			 join processing_runs run on run.id = record.processing_run_id
+			 where run.source_job_result_id = $4)
 	`, ingestion.DefaultResultConsumerName, jobID,
 		result.Artifacts[0].ObjectKey, result.ID).Scan(
 		&inboxCount, &resultCount, &artifactCount, &linkCount, &runCount,
-		&recordCount, &claimCount, &status, &adapterVersion,
+		&recordCount, &claimCount, &reviewCount, &candidateCount, &status,
+		&adapterVersion, &algorithmVersion,
 	); err != nil {
 		t.Fatalf("read materialized result state: %v", err)
 	}
 	if inboxCount != 2 || resultCount != 1 || artifactCount != 1 ||
 		linkCount != 1 || runCount != 1 || recordCount != 1 || claimCount != 1 ||
-		status != "succeeded" || adapterVersion != "fixture-adapter/1" {
+		reviewCount != 1 || candidateCount != 0 ||
+		status != "succeeded" || adapterVersion != "fixture-adapter/1" ||
+		algorithmVersion != matching.AlgorithmVersion1 {
 		t.Fatalf(
-			"materialized result state = inbox %d receipts %d artifacts %d links %d runs %d records %d claims %d status %s adapter %s",
+			"materialized result state = inbox %d receipts %d artifacts %d links %d runs %d records %d claims %d reviews %d candidates %d status %s adapter %s matcher %s",
 			inboxCount, resultCount, artifactCount, linkCount, runCount, recordCount, claimCount,
-			status, adapterVersion,
+			reviewCount, candidateCount, status, adapterVersion, algorithmVersion,
 		)
 	}
 

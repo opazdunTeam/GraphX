@@ -72,7 +72,8 @@ func TestMigrationOwnershipMarkerAndResolutionIndexes(t *testing.T) {
 	`)
 	requireDatabaseRejection(t, err, "forged extension ownership marker")
 
-	var entityRecordIndexIsFull, entityRecordIndexIsUnique, resolvedEntityIndexIsPartial bool
+	var entityRecordIndexIsFull, entityRecordIndexIsUnique bool
+	var resolvedEntityIndexIsPartial, dateClaimIndexIsPartial bool
 	if err := pool.QueryRow(ctx, `
 		select
 			(select indpred is null from pg_index
@@ -80,14 +81,21 @@ func TestMigrationOwnershipMarkerAndResolutionIndexes(t *testing.T) {
 			(select indisunique from pg_index
 			 where indexrelid = 'idx_entity_records_match_decision'::regclass),
 			(select indpred is not null from pg_index
-			 where indexrelid = 'idx_match_decisions_resolved_entity'::regclass)
-	`).Scan(&entityRecordIndexIsFull, &entityRecordIndexIsUnique, &resolvedEntityIndexIsPartial); err != nil {
+			 where indexrelid = 'idx_match_decisions_resolved_entity'::regclass),
+			(select indpred is not null from pg_index
+			 where indexrelid = 'idx_claims_entity_resolution_dates'::regclass)
+	`).Scan(
+		&entityRecordIndexIsFull, &entityRecordIndexIsUnique,
+		&resolvedEntityIndexIsPartial, &dateClaimIndexIsPartial,
+	); err != nil {
 		t.Fatalf("read resolution index definitions: %v", err)
 	}
-	if !entityRecordIndexIsFull || !entityRecordIndexIsUnique || !resolvedEntityIndexIsPartial {
+	if !entityRecordIndexIsFull || !entityRecordIndexIsUnique ||
+		!resolvedEntityIndexIsPartial || !dateClaimIndexIsPartial {
 		t.Fatalf(
-			"resolution indexes = entity_records full %t unique %t, resolved_entity partial %t",
-			entityRecordIndexIsFull, entityRecordIndexIsUnique, resolvedEntityIndexIsPartial,
+			"resolution indexes = entity_records full %t unique %t, resolved_entity partial %t, date_claims partial %t",
+			entityRecordIndexIsFull, entityRecordIndexIsUnique,
+			resolvedEntityIndexIsPartial, dateClaimIndexIsPartial,
 		)
 	}
 }

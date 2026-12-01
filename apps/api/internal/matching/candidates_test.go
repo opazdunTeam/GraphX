@@ -1,6 +1,10 @@
 package matching
 
-import "testing"
+import (
+	"fmt"
+	"reflect"
+	"testing"
+)
 
 func TestCandidateConfigValidation(t *testing.T) {
 	valid := Version1CandidateConfig()
@@ -14,5 +18,138 @@ func TestCandidateConfigValidation(t *testing.T) {
 	}
 	if err := valid.Validate(); err != nil {
 		t.Fatalf("Version1CandidateConfig().Validate() error = %v", err)
+	}
+}
+
+func TestGenerateCandidatesRanksExactIdentifiersBeforeNamesDeterministically(t *testing.T) {
+	query := Query{
+		EntityType: "person",
+		Names:      []string{"ada lovelace"},
+		Identifiers: []Identifier{
+			{Type: "registration", Value: "42", Jurisdiction: "GB"},
+		},
+	}
+	evidence := []CandidateEvidence{
+		{
+			EntityID:   "00000000-0000-4000-8000-000000000003",
+			EntityType: "person",
+			Names:      []NameEvidence{{NormalizedName: "ada lovelace", Similarity: 1}},
+			Identifiers: []Identifier{
+				{Type: "registration", Value: "43", Jurisdiction: "GB"},
+			},
+		},
+		{
+			EntityID:   "00000000-0000-4000-8000-000000000002",
+			EntityType: "person",
+			Names:      []NameEvidence{{NormalizedName: "ada lovelace", Similarity: 1}},
+			Identifiers: []Identifier{
+				{Type: "registration", Value: "42", Jurisdiction: "GB"},
+			},
+		},
+		{
+			EntityID:   "00000000-0000-4000-8000-000000000001",
+			EntityType: "person",
+			Names:      []NameEvidence{{NormalizedName: "ada l.", Similarity: 0.5}},
+		},
+	}
+
+	first, err := GenerateCandidates(query, evidence, Version1CandidateConfig())
+	if err != nil {
+		t.Fatalf("GenerateCandidates() error = %v", err)
+	}
+	second, err := GenerateCandidates(query, evidence, Version1CandidateConfig())
+	if err != nil {
+		t.Fatalf("GenerateCandidates() second call error = %v", err)
+	}
+	if !reflect.DeepEqual(first, second) {
+		t.Fatalf("repeated generation differs:\nfirst: %#v\nsecond: %#v", first, second)
+	}
+	if len(first) != 3 ||
+		first[0].EntityID != "00000000-0000-4000-8000-000000000002" ||
+		first[1].EntityID != "00000000-0000-4000-8000-000000000003" ||
+		first[2].EntityID != "00000000-0000-4000-8000-000000000001" {
+		t.Fatalf("candidate order = %#v", first)
+	}
+	for _, candidate := range first {
+		if candidate.Recommendation != "review" {
+			t.Fatalf("generation must not make identity decisions: %#v", candidate)
+		}
+	}
+	if len(first[1].Conflicts) != 1 || first[1].Conflicts[0] != "conflicting_identifier:registration:GB:" {
+		t.Fatalf("identifier conflict = %#v", first[1].Conflicts)
+	}
+}
+
+func TestGenerateCandidatesUsesFullDatesAndTypeFilter(t *testing.T) {
+	query := Query{
+		EntityType: "organization",
+		Dates:      map[string]string{"registration_date": "2020-03-04"},
+	}
+	got, err := GenerateCandidates(query, []CandidateEvidence{
+		{
+			EntityID:   "matching-date",
+			EntityType: "organization",
+			Dates:      map[string][]string{"registration_date": {"2020-03-04"}},
+		},
+		{
+			EntityID:   "conflicting-date",
+			EntityType: "organization",
+			Dates:      map[string][]string{"registration_date": {"2020-03-05"}},
+		},
+		{
+			EntityID:   "wrong-type",
+			EntityType: "person",
+			Dates:      map[string][]string{"registration_date": {"2020-03-04"}},
+		},
+	}, Version1CandidateConfig())
+	if err != nil {
+		t.Fatalf("GenerateCandidates() error = %v", err)
+	}
+	if len(got) != 1 || got[0].EntityID != "matching-date" || got[0].Score != 0.8 {
+		t.Fatalf("date candidates = %#v, want exact-date review candidate only", got)
+	}
+}
+
+func TestGenerateCandidatesUsesStrictNameSimilarityThreshold(t *testing.T) {
+	query := Query{EntityType: "person", Names: []string{"query name"}}
+	got, err := GenerateCandidates(query, []CandidateEvidence{
+		{
+			EntityID:   "at-threshold",
+			EntityType: "person",
+			Names:      []NameEvidence{{NormalizedName: "equal", Similarity: 0.3}},
+		},
+		{
+			EntityID:   "above-threshold",
+			EntityType: "person",
+			Names:      []NameEvidence{{NormalizedName: "similar", Similarity: 0.300001}},
+		},
+	}, Version1CandidateConfig())
+	if err != nil {
+		t.Fatalf("GenerateCandidates() error = %v", err)
+	}
+	if len(got) != 1 || got[0].EntityID != "above-threshold" {
+		t.Fatalf("threshold candidates = %#v, want only the score above 0.3", got)
+	}
+}
+
+func TestGenerateCandidatesEnforcesTopN(t *testing.T) {
+	query := Query{EntityType: "person", Names: []string{"same"}}
+	evidence := make([]CandidateEvidence, 0, 60)
+	for i := 59; i >= 0; i-- {
+		evidence = append(evidence, CandidateEvidence{
+			EntityID:   fmt.Sprintf("%03d", i),
+			EntityType: "person",
+			Names:      []NameEvidence{{NormalizedName: "same", Similarity: 1}},
+		})
+	}
+	got, err := GenerateCandidates(query, evidence, Version1CandidateConfig())
+	if err != nil {
+		t.Fatalf("GenerateCandidates() error = %v", err)
+	}
+	if len(got) != Version1CandidateConfig().MaxCandidates() {
+		t.Fatalf("candidate count = %d, want %d", len(got), Version1CandidateConfig().MaxCandidates())
+	}
+	if got[0].EntityID != "000" || got[len(got)-1].EntityID != "049" {
+		t.Fatalf("top-N order = first %q last %q", got[0].EntityID, got[len(got)-1].EntityID)
 	}
 }
