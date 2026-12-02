@@ -391,8 +391,8 @@ func TestCandidateRecallGoldenDataset(t *testing.T) {
 				}
 			}
 			for _, limit := range []int{1, 2, config.MaxCandidates()} {
-				t.Logf("dataset=%s split=%s normalization=graphx-subject-name/1.0.0 matcher=%s name_variants=%s variant_limit=%d name_threshold=%.1f top_n=%d recall@%d=%d/%d misses=%v",
-					dataset.DatasetVersion, dataset.Split, config.AlgorithmVersion(),
+				t.Logf("dataset=%s split=%s normalization=%s matcher=%s name_variants=%s variant_limit=%d name_threshold=%.1f top_n=%d recall@%d=%d/%d misses=%v",
+					dataset.DatasetVersion, dataset.Split, investigations.SubjectNameNormalizationVersion, config.AlgorithmVersion(),
 					matching.NameVariantVersion, matching.MaxNameVariantsPerQuery,
 					config.NameSimilarityThreshold(), config.MaxCandidates(), limit,
 					recallHits[limit], positiveCount, recallMisses[limit])
@@ -426,6 +426,7 @@ func seedGoldenMatchCandidate(
 	if err != nil {
 		t.Fatalf("normalize golden candidate %q: %v", record.ID, err)
 	}
+	result.ProcessingRuns[0].NormalizationVersion = normalized.NormalizationVersion
 	result.Claims[0].RawValue = record.Name
 	result.Claims[0].NormalizedValue = *normalized.Name
 	for _, identifier := range record.Identifiers {

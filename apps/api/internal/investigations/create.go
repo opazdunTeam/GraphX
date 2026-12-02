@@ -10,11 +10,9 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/opazdunTeam/GraphX/apps/api/internal/contractjson"
-	"golang.org/x/text/cases"
-	"golang.org/x/text/unicode/norm"
 )
 
-const SubjectNameNormalizationVersion = "graphx-subject-name/1.0.0"
+const SubjectNameNormalizationVersion = "graphx-subject-name/1.1.0"
 
 type Subject struct {
 	Type                 string
@@ -206,15 +204,6 @@ func normalizeIdentifierName(name string) string {
 	return strings.ToLower(strings.Join(strings.Fields(strings.TrimSpace(name)), "_"))
 }
 
-func normalizeText(value string) string {
-	components := strings.Fields(norm.NFC.String(value))
-	fold := cases.Fold()
-	for i, component := range components {
-		components[i] = norm.NFC.String(fold.String(component))
-	}
-	return strings.Join(components, " ")
-}
-
 func normalizedRawSubject(raw []byte) []byte {
 	canonical, err := contractjson.Canonicalize(raw)
 	if err == nil {
@@ -249,17 +238,18 @@ func (e *IdempotencyInProgressError) Error() string {
 }
 
 func MarshalNormalizedSubject(subject Subject) ([]byte, error) {
-	normalized, err := NormalizeSubject(subject)
-	if err != nil {
-		return nil, err
+	value := map[string]any{"type": subject.Type}
+	if subject.Name != nil {
+		if subject.NormalizationVersion == "" {
+			return nil, errors.New("normalized subject name requires a normalization version")
+		}
+		value["name"] = *subject.Name
+		value["normalization_version"] = subject.NormalizationVersion
+	} else if subject.NormalizationVersion != "" {
+		return nil, errors.New("subject name normalization version requires a name")
 	}
-	value := map[string]any{"type": normalized.Type}
-	if normalized.Name != nil {
-		value["name"] = *normalized.Name
-		value["normalization_version"] = normalized.NormalizationVersion
-	}
-	if len(normalized.Identifiers) > 0 {
-		value["identifiers"] = normalized.Identifiers
+	if len(subject.Identifiers) > 0 {
+		value["identifiers"] = subject.Identifiers
 	}
 	raw, err := json.Marshal(value)
 	if err != nil {
