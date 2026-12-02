@@ -2,6 +2,8 @@ import asyncio
 import io
 import sqlite3
 import struct
+import sys
+from collections.abc import Iterator
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from email.message import Message
@@ -27,12 +29,24 @@ from graphx_workers.sdk import (
     RateLimitedError,
     TransientAdapterError,
 )
-from graphx_workers.sources.icij.adapter import ICIJAdapter
+from graphx_workers.sources.icij import snapshot as snapshot_module
+from graphx_workers.sources.icij.adapter import (
+    PARTIAL_RAW_REF,
+    PATRONYMIC_RAW_REF,
+    RAW_REF,
+    SEARCH_RAW_REF,
+    ICIJAdapter,
+)
+from graphx_workers.sources.icij.names import NAME_SEARCH_VERSION
 from graphx_workers.sources.icij.snapshot import (
     ARCHIVE_NAME,
     ARCHIVE_URL,
     CSV_NAME,
     INDEX_NAME,
+    LEGACY_INDEX_VERSION,
+    PARTIAL_INDEX_VERSION,
+    PATRONYMIC_INDEX_VERSION,
+    SEARCH_INDEX_VERSION,
     SnapshotFormatError,
     SnapshotStore,
 )
@@ -50,6 +64,13 @@ def archive_for(content: bytes) -> bytes:
     with ZipFile(buffer, "w") as archive:
         archive.writestr(ZipInfo(CSV_NAME), content)
     return buffer.getvalue()
+
+
+def named_archive(*rows: tuple[str, str]) -> bytes:
+    header = (FIXTURES / CSV_NAME).read_bytes().splitlines()[0]
+    return archive_for(
+        header + b"\n" + "".join(f"{key},{name},,,,,\n" for key, name in rows).encode()
+    )
 
 
 def collect_request(
@@ -89,6 +110,10 @@ async def test_officer_lookup_preserves_original_and_logical_csv_rows(tmp_path: 
         assert record.record_type == "Officer" and record.artifact_local_ref == artifact.local_ref
         assert claim.subject_local_ref == record.local_ref
         assert claim.normalized_value == "élia graphx-fixture"
+        assert claim.qualifiers["icij_name_search"] == {
+            "version": NAME_SEARCH_VERSION,
+            "methods": ["exact"],
+        }
         assert claim.valid_to is None and claim.temporal_basis == "unknown"
     assert result.records[1].raw_data["valid_until"] == "Synthetic coverage through 2015"
     assert result.records[1].raw_data["note"] == "Synthetic note,\n with comma"
@@ -97,6 +122,215 @@ async def test_officer_lookup_preserves_original_and_logical_csv_rows(tmp_path: 
     with pytest.raises(AdapterError) as too_small:
         await adapter.collect(collect_request(max_bytes=100), cast(AdapterContext, context))
     assert too_small.value.code is ErrorCode.CONTRACT_VALIDATION_FAILED
+
+
+@pytest.mark.asyncio
+async def test_search_ranks_variants_and_preserves_source_names(tmp_path: Path) -> None:
+    archive = named_archive(
+        ("90", "ALEXANDR VELINOV"),
+        ("91", "ALEXANDR VELINOV"),
+        ("10", "Velinov Alexandr"),
+        ("20", "Alexandr Velinova"),
+        ("30", "Alexandr Veldinova"),
+    )
+    store = SnapshotStore(tmp_path)
+    store.install([archive], NOW)
+    adapter = ICIJAdapter(store)
+
+    exact = await adapter.collect(
+        collect_request("Alexandr Velinov", max_records=4), cast(AdapterContext, RecordingContext())
+    )
+    assert [record.external_id for record in exact.records] == ["90", "91", "10", "20"]
+    assert [claim.qualifiers["icij_name_search"]["methods"] for claim in exact.claims] == [
+        ["exact"],
+        ["exact"],
+        ["component_order"],
+        ["one_edit"],
+    ]
+
+    for query, methods in (
+        (
+            "Вэлинов Александр Яковлевич",
+            {"transliteration", "component_order", "without_patronymic"},
+        ),
+        ("Александр Вэлинов", {"transliteration"}),
+        ("Velinov Alexandr", {"component_order"}),
+        ("Aleksandr Velinov", {"spelling_variant"}),
+        ("Alexandr Velnov", {"one_edit"}),
+        ("Alexandr Vleinov", {"one_edit"}),
+    ):
+        result = await adapter.collect(
+            collect_request(query), cast(AdapterContext, RecordingContext())
+        )
+        claims = {
+            record.external_id: claim
+            for record, claim in zip(result.records, result.claims, strict=True)
+        }
+        assert {"90", "91", "10"} <= claims.keys(), query
+        claim = claims["90"]
+        assert claim.raw_value == "ALEXANDR VELINOV"
+        assert claim.normalized_value == "alexandr velinov"
+        assert claim.evidence_locator == {"csv_file": CSV_NAME, "csv_row": 2}
+        assert set(claim.qualifiers["icij_name_search"]["methods"]) == methods
+        assert "30" not in claims
+
+    not_found = await adapter.collect(
+        collect_request("Alxandr Velnov"), cast(AdapterContext, RecordingContext())
+    )
+    assert not_found.outcome == "not_found"
+
+
+def test_partial_lookup_ranks_recognized_patronymics_first(tmp_path: Path) -> None:
+    snapshot = SnapshotStore(tmp_path).install(
+        [named_archive(("2", "Alexandr Velinov Yakovlevich"), ("1", "Alexandr Velinov James"))],
+        NOW,
+    )
+    preferred, partial = snapshot.search("alexandr velinov", 10)
+    assert preferred.fields["node_id"] == "2"
+    assert preferred.search_methods == ("without_patronymic",)
+    assert partial.fields["node_id"] == "1"
+    assert partial.search_methods == ("omitted_component",)
+
+
+def test_partial_lookup_requires_two_matching_components(tmp_path: Path) -> None:
+    snapshot = SnapshotStore(tmp_path).install(
+        [
+            named_archive(
+                ("1", "Sævar Miló Þórsdoð"),
+                ("2", "Sævar Jasmin Þórsdoð"),
+                ("3", "Þórsdoð Sævar"),
+            )
+        ],
+        NOW,
+    )
+    for query in ("saevar milo", "miló sævar", "milo thorsdod"):
+        (match,) = snapshot.search(query, 10)
+        assert match.fields["node_id"] == "1"
+        assert "omitted_component" in match.search_methods
+    full, partial = snapshot.search("Sævar Miló Þórsdoð".casefold(), 10)
+    assert full.fields["node_id"] == "1"
+    assert partial.fields["node_id"] == "3"
+    assert partial.search_methods == ("component_order", "omitted_component")
+    for query in ("thorsdod", "mila thorsdod", "al saevar", "saevar saevar"):
+        assert not list(snapshot.search(query, 10))
+
+
+def test_phonetic_lookup_requires_full_signature_and_an_anchor(tmp_path: Path) -> None:
+    snapshot = SnapshotStore(tmp_path).install(
+        [
+            named_archive(
+                ("1", "Mira Laurdon Surov"),
+                ("2", "Mira Lardun Surav"),
+                ("3", "Petra Baudrin"),
+                ("4", "Petra Boydrin"),
+            )
+        ],
+        NOW,
+    )
+    (match,) = snapshot.search("лёйрдон мира сюрёв", 10)
+    assert match.fields["node_id"] == "1"
+    assert match.search_methods == ("transliteration", "component_order", "phonetic_variant")
+    for query in ("мйира лёйрдон сюрёв", "мира лёйрдон", "мира лёйрдон сурович", "мира"):
+        assert not list(snapshot.search(query, 10))
+    (exact,) = snapshot.search("petra boydrin", 10)
+    assert exact.fields["node_id"] == "4"
+    assert exact.search_methods == ("exact",)
+
+
+@pytest.mark.asyncio
+async def test_phonetic_lookup_preserves_in_progress_partial_index(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = SnapshotStore(tmp_path)
+    with monkeypatch.context() as legacy:
+        legacy.setattr(snapshot_module, "SEARCH_INDEX_VERSION", PARTIAL_INDEX_VERSION)
+        store.install([named_archive(("1", "Mira Laurdon Surov"))], NOW)
+    adapter = ICIJAdapter(store)
+    context = RecordingContext()
+    request = collect_request("Мира Лёйрдон Сюрёв")
+    previous = await adapter.collect(request, cast(AdapterContext, context))
+    assert previous.artifacts[0].local_ref == PARTIAL_RAW_REF
+    assert previous.outcome == "not_found"
+
+    store.reindex_active()
+    assert await adapter.collect(request, cast(AdapterContext, context)) == previous
+    fresh = await adapter.collect(request, cast(AdapterContext, RecordingContext()))
+    assert [record.external_id for record in fresh.records] == ["1"]
+    assert fresh.claims[0].qualifiers["icij_name_search"]["methods"] == [
+        "transliteration",
+        "phonetic_variant",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_reindex_preserves_an_in_progress_legacy_lookup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = SnapshotStore(tmp_path)
+    archive = named_archive(("1", "Alexandr Velinov"), ("2", "Velinov Alexandr"))
+    with monkeypatch.context() as legacy:
+        legacy.setattr(snapshot_module, "SEARCH_INDEX_VERSION", LEGACY_INDEX_VERSION)
+        old = store.install([archive], NOW)
+    context = RecordingContext()
+    request = collect_request("Alexandr Velinov")
+    adapter = ICIJAdapter(store)
+    legacy_result = await adapter.collect(request, cast(AdapterContext, context))
+    assert [record.external_id for record in legacy_result.records] == ["1"]
+    assert legacy_result.claims[0].qualifiers == {}
+    assert legacy_result.artifacts[0].local_ref == RAW_REF
+
+    new = store.reindex_active()
+    assert new.checksum == old.checksum and new.retrieved_at == old.retrieved_at
+    assert new.index_version == SEARCH_INDEX_VERSION
+    assert await adapter.collect(request, cast(AdapterContext, context)) == legacy_result
+    fresh = await adapter.collect(request, cast(AdapterContext, RecordingContext()))
+    assert [record.external_id for record in fresh.records] == ["1", "2"]
+    assert fresh.artifacts[0].local_ref == SEARCH_RAW_REF
+
+
+def test_reindex_does_not_replace_a_newly_activated_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = SnapshotStore(tmp_path)
+    original = store.install([named_archive(("1", "Alexandr Velinov"))], NOW)
+    build = snapshot_module._build_index
+    refreshed = False
+
+    def build_and_refresh(directory: Path) -> None:
+        nonlocal refreshed
+        build(directory)
+        if not refreshed:
+            refreshed = True
+            store.install([named_archive(("2", "Mira Roven"))], NOW + timedelta(seconds=1))
+
+    monkeypatch.setattr(snapshot_module, "_build_index", build_and_refresh)
+    assert store.reindex_active().checksum == original.checksum
+    active = store.get()
+    assert active.checksum != original.checksum
+    assert active.retrieved_at == NOW + timedelta(seconds=1)
+
+
+@pytest.mark.asyncio
+async def test_partial_lookup_preserves_in_progress_patronymic_index(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = SnapshotStore(tmp_path)
+    with monkeypatch.context() as legacy:
+        legacy.setattr(snapshot_module, "SEARCH_INDEX_VERSION", PATRONYMIC_INDEX_VERSION)
+        store.install([named_archive(("1", "Roven Mira"), ("2", "Mira Rose Roven"))], NOW)
+    adapter = ICIJAdapter(store)
+    context = RecordingContext()
+    request = collect_request("Mira Roven")
+    previous = await adapter.collect(request, cast(AdapterContext, context))
+    assert previous.artifacts[0].local_ref == PATRONYMIC_RAW_REF
+    assert [record.external_id for record in previous.records] == ["1"]
+    assert previous.claims[0].qualifiers["icij_name_search"]["version"] == "icij-name-search/1.0.0"
+
+    store.reindex_active()
+    assert await adapter.collect(request, cast(AdapterContext, context)) == previous
+    fresh = await adapter.collect(request, cast(AdapterContext, RecordingContext()))
+    assert [record.external_id for record in fresh.records] == ["1", "2"]
+    assert fresh.claims[1].qualifiers["icij_name_search"]["methods"] == ["omitted_component"]
 
 
 @pytest.mark.asyncio
@@ -179,6 +413,26 @@ def test_failed_refresh_preserves_active_snapshot(
     with pytest.raises(SnapshotFormatError, match="officers CSV"):
         store.install([content], NOW)
     assert store.get() == original
+
+
+def test_ensure_downloads_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    archive = named_archive(("1", "Mira Roven"))
+    downloads: list[int] = []
+
+    def download(max_bytes: int) -> Iterator[bytes]:
+        downloads.append(max_bytes)
+        yield archive
+
+    monkeypatch.setenv("ICIJ_SNAPSHOT_DIRECTORY", str(tmp_path))
+    monkeypatch.setattr(sys, "argv", ["graphx-icij-refresh", "--ensure"])
+    monkeypatch.setattr(icij_refresh, "_download", download)
+
+    assert icij_refresh.main() == 0
+    ready = SnapshotStore(tmp_path).get()
+    assert ready.index_version == SEARCH_INDEX_VERSION
+    assert icij_refresh.main() == 0
+    assert len(downloads) == 1
+    assert SnapshotStore(tmp_path).get() == ready
 
 
 def test_refresh_repairs_existing_copy_of_same_hash(tmp_path: Path) -> None:

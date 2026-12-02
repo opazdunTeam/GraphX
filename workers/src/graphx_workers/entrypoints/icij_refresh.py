@@ -24,6 +24,7 @@ from graphx_workers.sources.icij.http import NoRedirects, parse_retry_after
 from graphx_workers.sources.icij.snapshot import (
     ARCHIVE_URL,
     CHUNK_BYTES,
+    SEARCH_INDEX_VERSION,
     SnapshotFormatError,
     SnapshotStore,
 )
@@ -136,12 +137,30 @@ def _timeout() -> TransientAdapterError:
 
 
 def main() -> int:
-    argparse.ArgumentParser(description=__doc__).parse_args()
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--reindex", action="store_true", help="rebuild from the cached official ZIP")
+    mode.add_argument("--ensure", action="store_true", help="prepare the snapshot if needed")
+    args = parser.parse_args()
     settings = WorkerSettings()
     store = SnapshotStore(settings.icij_snapshot_directory, settings.artifact_max_bytes)
     try:
-        with closing(_download(store.max_bytes)) as chunks:
-            snapshot = store.install(chunks)
+        action = "snapshot active"
+        if args.ensure:
+            try:
+                snapshot = store.get()
+            except FileNotFoundError:
+                with closing(_download(store.max_bytes)) as chunks:
+                    snapshot = store.install(chunks)
+            else:
+                if snapshot.index_version != SEARCH_INDEX_VERSION:
+                    snapshot = store.reindex_active()
+        elif args.reindex:
+            snapshot = store.reindex_active()
+            action = "index rebuilt"
+        else:
+            with closing(_download(store.max_bytes)) as chunks:
+                snapshot = store.install(chunks)
     except AdapterError as error:
         print(f"{error.code}: {error.safe_detail}", file=sys.stderr)
         if error.retry_after_seconds is not None:
@@ -153,5 +172,5 @@ def main() -> int:
     except OSError, sqlite3.Error:
         print("SOURCE_UNAVAILABLE: could not prepare the local ICIJ snapshot", file=sys.stderr)
         return 1
-    print(f"ICIJ snapshot active: {snapshot.checksum} ({snapshot.byte_size} bytes)")
+    print(f"ICIJ {action}: {snapshot.checksum} ({snapshot.byte_size} bytes)")
     return 0
