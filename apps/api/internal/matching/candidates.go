@@ -13,6 +13,7 @@ const (
 	AlgorithmVersion1               = "entity-resolution/1"
 	AlgorithmVersion2               = "entity-resolution/2"
 	AlgorithmVersion3               = "entity-resolution/3"
+	AlgorithmVersion4               = "entity-resolution/4"
 	version1NameSimilarityThreshold = 0.3
 	version1MaxCandidates           = 50
 	MaximumWeakNameVariantScore     = 0.79
@@ -38,15 +39,24 @@ func Version2CandidateConfig() CandidateConfig {
 	return config
 }
 
-func CurrentCandidateConfig() CandidateConfig {
+func Version3CandidateConfig() CandidateConfig {
 	config := Version2CandidateConfig()
 	config.algorithmVersion = AlgorithmVersion3
 	return config
 }
 
+func CurrentCandidateConfig() CandidateConfig {
+	config := Version3CandidateConfig()
+	config.algorithmVersion = AlgorithmVersion4
+	return config
+}
+
+func (c CandidateConfig) UsesCurrentNameVariants() bool {
+	return c.algorithmVersion == AlgorithmVersion3 || c.algorithmVersion == AlgorithmVersion4
+}
+
 func (c CandidateConfig) Validate() error {
-	if c.algorithmVersion != AlgorithmVersion1 && c.algorithmVersion != AlgorithmVersion2 &&
-		c.algorithmVersion != AlgorithmVersion3 {
+	if c.algorithmVersion != AlgorithmVersion1 && c.algorithmVersion != AlgorithmVersion2 && !c.UsesCurrentNameVariants() {
 		return fmt.Errorf("unsupported matching algorithm version %q", c.algorithmVersion)
 	}
 	if c.nameSimilarityThreshold != version1NameSimilarityThreshold {
@@ -92,12 +102,17 @@ type Identifier struct {
 
 var identifierNamespaceEscaper = strings.NewReplacer("%", "%25", ":", "%3A")
 
+const exactIdentifierCodePrefix = "exact_identifier:"
+
 type Query struct {
-	EntityType   string
-	Jurisdiction string
-	Names        []string
-	Identifiers  []Identifier
-	Dates        map[string]string
+	EntityType             string
+	Jurisdiction           string
+	Names                  []string
+	Identifiers            []Identifier
+	Dates                  map[string]string
+	ConflictingDateOfBirth bool
+	HasUnusableIdentifier  bool
+	ConflictingNames       bool
 }
 
 type NameEvidence struct {
@@ -108,16 +123,21 @@ type NameEvidence struct {
 }
 
 type CandidateEvidence struct {
-	EntityID    string
-	EntityType  string
-	Names       []NameEvidence
-	Identifiers []Identifier
-	Dates       map[string][]string
+	EntityID              string
+	EntityType            string
+	Names                 []NameEvidence
+	Identifiers           []Identifier
+	Dates                 map[string][]string
+	ExactFullName         bool
+	ConflictingBirthDate  bool
+	ConflictingEntityType bool
 }
 
 type ScoreComponent struct {
 	Name           string  `json:"name"`
 	Score          float64 `json:"score"`
+	Strength       string  `json:"strength,omitempty"`
+	Version        string  `json:"version,omitempty"`
 	VariantType    string  `json:"variant_type,omitempty"`
 	VariantVersion string  `json:"variant_version,omitempty"`
 }
@@ -137,7 +157,9 @@ func NormalizeCandidateQuery(query Query) (Query, error) {
 		return Query{}, err
 	}
 	query.Dates = dates
-	query.Identifiers = normalizeIdentifiers(query.Identifiers)
+	identifiers, unusable := normalizeIdentifiers(query.Identifiers)
+	query.Identifiers = identifiers
+	query.HasUnusableIdentifier = query.HasUnusableIdentifier || unusable
 	query.Jurisdiction = strings.TrimSpace(query.Jurisdiction)
 	names := make([]string, 0, len(query.Names))
 	for _, name := range query.Names {
@@ -171,6 +193,19 @@ func GenerateCandidates(
 	}
 
 	legacy := config.AlgorithmVersion() == AlgorithmVersion1
+	var queryConflicts []string
+	if config.algorithmVersion == AlgorithmVersion4 {
+		queryConflicts = config.identifierConflicts(query.Identifiers, "conflicting_query_identifier:")
+		if query.ConflictingDateOfBirth {
+			queryConflicts = append(queryConflicts, "conflicting_query_date_of_birth")
+		}
+		if query.HasUnusableIdentifier {
+			queryConflicts = append(queryConflicts, "unusable_query_identifier")
+		}
+		if query.ConflictingNames {
+			queryConflicts = append(queryConflicts, "conflicting_query_name_representations")
+		}
+	}
 	candidates := make([]Candidate, 0, len(evidence))
 	for _, item := range evidence {
 		if strings.TrimSpace(item.EntityID) == "" {
@@ -183,7 +218,7 @@ func GenerateCandidates(
 		matchedIdentifiers := make(map[string]struct{})
 		candidateIdentifiers := item.Identifiers
 		if legacy {
-			candidateIdentifiers = normalizeIdentifiers(candidateIdentifiers)
+			candidateIdentifiers, _ = normalizeIdentifiers(candidateIdentifiers)
 		}
 		for _, queryIdentifier := range query.Identifiers {
 			for _, candidateIdentifier := range candidateIdentifiers {
@@ -241,6 +276,13 @@ func GenerateCandidates(
 		candidateDates := normalizeCandidateDates(item.Dates, legacy)
 		matchingDates := make([]string, 0, len(query.Dates))
 		conflicts := make([]string, 0)
+		if config.algorithmVersion == AlgorithmVersion4 {
+			conflicts = append(conflicts, queryConflicts...)
+			conflicts = append(conflicts, config.identifierConflicts(candidateIdentifiers, "conflicting_candidate_identifier:")...)
+			if hasUnusableCandidateIdentifier(candidateIdentifiers) {
+				conflicts = append(conflicts, "unusable_candidate_identifier")
+			}
+		}
 		for field, queryDate := range query.Dates {
 			values := candidateDates[field]
 			matched, conflict := false, false
@@ -257,6 +299,12 @@ func GenerateCandidates(
 			if conflict {
 				conflicts = append(conflicts, "conflicting_"+field)
 			}
+		}
+		if config.algorithmVersion == AlgorithmVersion4 && item.ConflictingBirthDate {
+			conflicts = append(conflicts, "conflicting_date_of_birth")
+		}
+		if config.algorithmVersion == AlgorithmVersion4 && item.ConflictingEntityType {
+			conflicts = append(conflicts, "conflicting_entity_type")
 		}
 
 		for _, queryIdentifier := range query.Identifiers {
@@ -290,7 +338,7 @@ func GenerateCandidates(
 
 		features := make([]ScoreComponent, 0, len(matchedIdentifierKeys)+4)
 		for _, key := range matchedIdentifierKeys {
-			features = append(features, ScoreComponent{Name: "exact_identifier:" + key, Score: 1})
+			features = append(features, ScoreComponent{Name: exactIdentifierCodePrefix + key, Score: 1})
 		}
 		if exactName {
 			features = append(features, ScoreComponent{Name: "exact_name", Score: 1})
@@ -315,6 +363,19 @@ func GenerateCandidates(
 			score = 1
 		} else if len(matchingDates) > 0 && score < 0.8 {
 			score = 0.8
+		}
+		if config.algorithmVersion == AlgorithmVersion4 {
+			for index := range features {
+				features[index].Strength = "weak"
+				features[index].Version = ScoringVersion
+			}
+			if query.EntityType == "person" && item.ExactFullName && !item.ConflictingEntityType &&
+				hasMatchingBirthDate(query, candidateDates) &&
+				withinJurisdiction(query.Jurisdiction, candidateIdentifiers) {
+				features = append(features, ScoreComponent{
+					Name: ExactFullNameAndBirthDate, Score: 0.8, Strength: "strong", Version: ScoringVersion,
+				})
+			}
 		}
 		candidates = append(candidates, Candidate{
 			EntityID:         item.EntityID,
@@ -403,7 +464,7 @@ func candidateRank(candidate Candidate) candidateOrdering {
 	rank := candidateOrdering{identifierCount: 0}
 	for _, feature := range candidate.Features {
 		switch {
-		case strings.HasPrefix(feature.Name, "exact_identifier:"):
+		case strings.HasPrefix(feature.Name, exactIdentifierCodePrefix):
 			rank.identifierCount++
 		case feature.Name == "exact_name":
 			rank.exactName = true
@@ -415,21 +476,38 @@ func candidateRank(candidate Candidate) candidateOrdering {
 	return rank
 }
 
-func normalizeIdentifiers(identifiers []Identifier) []Identifier {
+func normalizeIdentifiers(identifiers []Identifier) ([]Identifier, bool) {
 	normalized := make([]Identifier, 0, len(identifiers))
+	unusable := false
 	for _, identifier := range identifiers {
-		identifier.Type = strings.TrimSpace(identifier.Type)
-		identifier.Value = strings.TrimSpace(identifier.Value)
-		identifier.Jurisdiction = strings.TrimSpace(identifier.Jurisdiction)
-		identifier.Issuer = strings.TrimSpace(identifier.Issuer)
-		if identifier.Type != "" && identifier.Value != "" {
-			normalized = append(normalized, identifier)
+		identifier = trimIdentifier(identifier)
+		if identifier.Type == "" || identifier.Value == "" {
+			unusable = true
+			continue
 		}
+		normalized = append(normalized, identifier)
 	}
 	sort.Slice(normalized, func(i, j int) bool {
 		return identifierKey(normalized[i]) < identifierKey(normalized[j])
 	})
-	return normalized
+	return normalized, unusable
+}
+
+func trimIdentifier(identifier Identifier) Identifier {
+	identifier.Type = strings.TrimSpace(identifier.Type)
+	identifier.Value = strings.TrimSpace(identifier.Value)
+	identifier.Jurisdiction = strings.TrimSpace(identifier.Jurisdiction)
+	identifier.Issuer = strings.TrimSpace(identifier.Issuer)
+	return identifier
+}
+
+func hasUnusableCandidateIdentifier(identifiers []Identifier) bool {
+	for _, identifier := range identifiers {
+		if identifier.Type == "" || identifier.Value == "" || identifier != trimIdentifier(identifier) {
+			return true
+		}
+	}
+	return false
 }
 
 func normalizeQueryDates(dates map[string]string) (map[string]string, error) {
@@ -490,6 +568,20 @@ func (c CandidateConfig) identifierNamespaceKey(identifier Identifier) string {
 		identifier.Issuer = identifierNamespaceEscaper.Replace(identifier.Issuer)
 	}
 	return identifierKey(identifier)
+}
+
+func (c CandidateConfig) identifierConflicts(identifiers []Identifier, codePrefix string) []string {
+	values := make(map[string]string, len(identifiers))
+	var conflicts []string
+	for _, identifier := range identifiers {
+		key := c.identifierNamespaceKey(identifier)
+		if previous, known := values[key]; known && previous != identifier.Value {
+			conflicts = append(conflicts, codePrefix+key)
+		} else {
+			values[key] = identifier.Value
+		}
+	}
+	return conflicts
 }
 
 func compactStrings(values []string) []string {

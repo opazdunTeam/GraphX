@@ -11,7 +11,7 @@ import (
 	"golang.org/x/text/unicode/norm"
 )
 
-func normalizeText(value string) string {
+func NormalizeSubjectName(value string) string {
 	components := strings.Fields(subjectNameNFC(value))
 	fold := cases.Fold()
 	for i, component := range components {

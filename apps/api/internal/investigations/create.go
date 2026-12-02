@@ -172,7 +172,7 @@ func NormalizeSubject(subject Subject) (Subject, error) {
 
 	normalized := Subject{Type: subjectType, Identifiers: make(map[string]string)}
 	if subject.Name != nil {
-		name := normalizeText(*subject.Name)
+		name := NormalizeSubjectName(*subject.Name)
 		if name == "" {
 			return Subject{}, errors.New("subject name must not be empty")
 		}

@@ -22,6 +22,25 @@ func TestCandidateConfigValidation(t *testing.T) {
 	}
 }
 
+func TestCandidateDoesNotUseBirthDateFromIncompatibleRecordForStrongFeature(t *testing.T) {
+	const dob = "1980-03-05"
+	query := Query{EntityType: "person", Dates: map[string]string{"date_of_birth": dob}}
+	evidence := CandidateEvidence{
+		EntityID: "person", EntityType: "person", ExactFullName: true,
+		Dates: map[string][]string{"date_of_birth": {dob}}, ConflictingEntityType: true,
+	}
+	candidates, err := GenerateCandidates(query, []CandidateEvidence{evidence}, CurrentCandidateConfig())
+	if err != nil || len(candidates) != 1 {
+		t.Fatalf("GenerateCandidates() = %#v, %v", candidates, err)
+	}
+	candidate := candidates[0]
+	if !reflect.DeepEqual(candidate.Conflicts, []string{"conflicting_entity_type"}) ||
+		len(candidate.Features) != 1 || candidate.Features[0].Name != "exact_date_of_birth" ||
+		candidate.Features[0].Strength != "weak" {
+		t.Fatalf("incompatible source record evidence = %#v", candidate)
+	}
+}
+
 func TestGenerateCandidatesRanksExactIdentifiersBeforeNamesDeterministically(t *testing.T) {
 	query := Query{
 		EntityType: "person",

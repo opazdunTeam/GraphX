@@ -34,7 +34,7 @@ func GenerateNameVariants(name, entityType string) []NameVariant {
 }
 
 func (c CandidateConfig) NameVariantVersion() string {
-	if c.algorithmVersion == AlgorithmVersion3 {
+	if c.UsesCurrentNameVariants() {
 		return NameVariantVersion
 	}
 	return nameVariantVersion1

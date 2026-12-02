@@ -54,8 +54,8 @@ func TestGenerateMatchReviewPersistsOrderedCandidateEvidence(t *testing.T) {
 	`, result.ID).Scan(&sourceRecordID, &reviewID, &algorithmVersion); err != nil {
 		t.Fatalf("read generated match review: %v", err)
 	}
-	if algorithmVersion != matching.AlgorithmVersion3 {
-		t.Fatalf("review algorithm version = %q, want %q", algorithmVersion, matching.AlgorithmVersion3)
+	if algorithmVersion != matching.AlgorithmVersion4 {
+		t.Fatalf("review algorithm version = %q, want %q", algorithmVersion, matching.AlgorithmVersion4)
 	}
 
 	rows, err := pool.Query(ctx, `
@@ -115,8 +115,8 @@ func TestGenerateMatchReviewPersistsOrderedCandidateEvidence(t *testing.T) {
 	if candidates[0].recommendation != "review" || candidates[1].recommendation != "review" {
 		t.Fatalf("candidate generation made an identity decision: %#v", candidates)
 	}
-	if candidates[0].algorithmVersion != matching.AlgorithmVersion3 ||
-		candidates[1].algorithmVersion != matching.AlgorithmVersion3 {
+	if candidates[0].algorithmVersion != matching.AlgorithmVersion4 ||
+		candidates[1].algorithmVersion != matching.AlgorithmVersion4 {
 		t.Fatalf("candidate algorithm versions = %#v", candidates)
 	}
 	var decisions int
@@ -198,6 +198,270 @@ func TestIngestionCandidateGenerationUsesWeakVersionedNameVariants(t *testing.T)
 	}
 	if !variantFeatureFound {
 		t.Fatalf("persisted candidate features = %#v, missing weak variant evidence", features)
+	}
+}
+
+func TestIngestionPersistsAutoLinkRecommendationWithoutResolvingReview(t *testing.T) {
+	ctx := t.Context()
+	pool, err := Open(ctx, testPostgresConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close)
+	store := NewStore(pool)
+
+	const name, date = "Carol Graphx", "1966-04-02"
+	entityID := seedGoldenMatchCandidate(t, ctx, pool, store, goldenCandidateRecord{
+		ID: "auto-link", Type: "person", Name: name, DateOfBirth: date,
+	}, "auto-link-integration")
+
+	for _, tt := range []struct {
+		name                    string
+		identifier              any
+		qualifiers              map[string]any
+		predicate               string
+		rawName                 any
+		normalizedName          any
+		rawBirthDate            string
+		extraRawBirthDate       string
+		noStrongName            bool
+		wantVariant             bool
+		legacyIgnoresIdentifier bool
+		recommendation          string
+		conflicts               string
+	}{
+		{name: "strong evidence", recommendation: matching.RecommendationAutoLink, conflicts: "[]"},
+		{name: "normalized name without raw value", normalizedName: "carol graphx",
+			recommendation: matching.RecommendationAutoLink, conflicts: "[]"},
+		{name: "consistent full name variant", rawName: "Graphx   Carol", normalizedName: "graphx  carol",
+			wantVariant: true, recommendation: matching.RecommendationAutoLink, conflicts: "[]"},
+		{name: "equivalent original name spacing", rawName: "Carol   Graphx", normalizedName: "carol  graphx",
+			recommendation: matching.RecommendationAutoLink, conflicts: "[]"},
+		{name: "conflicting raw name variant", rawName: "Graphx Carol", normalizedName: "other subject",
+			noStrongName: true, wantVariant: true, recommendation: "review", conflicts: `["conflicting_query_name_representations"]`},
+		{name: "conflicting normalized name", rawName: "Other Subject", normalizedName: "carol graphx",
+			noStrongName: true, recommendation: "review", conflicts: `["conflicting_query_name_representations"]`},
+		{name: "raw name without normalized value", rawName: "Graphx Carol",
+			noStrongName: true, wantVariant: true, recommendation: "review", conflicts: "[]"},
+		{name: "nontext raw name", rawName: []string{"Other Subject"}, normalizedName: "carol graphx",
+			noStrongName: true, recommendation: "review", conflicts: `["conflicting_query_name_representations"]`},
+		{name: "nontext normalized name", rawName: "Graphx Carol", normalizedName: []string{"Other Subject"},
+			noStrongName: true, wantVariant: true, recommendation: "review", conflicts: `["conflicting_query_name_representations"]`},
+		{name: "conflicting raw birth date in one claim", rawBirthDate: "1966-04-03",
+			recommendation: "review", conflicts: `["conflicting_query_date_of_birth"]`},
+		{name: "additional raw-only birth date", extraRawBirthDate: "1966-04-03",
+			recommendation: "review", conflicts: `["conflicting_query_date_of_birth"]`},
+		{name: "numeric identifier", identifier: 123, recommendation: "review", conflicts: `["unusable_query_identifier"]`},
+		{name: "empty identifier", identifier: " ", recommendation: "review", conflicts: `["unusable_query_identifier"]`},
+		{name: "unusable identifier marker", identifier: "123", qualifiers: map[string]any{"identifier_type": 7},
+			recommendation: "review", conflicts: `["unusable_query_identifier"]`},
+		{name: "unusable identifier namespace", identifier: "123", qualifiers: map[string]any{"identifier_type": "registry", "issuer": 7},
+			recommendation: "review", conflicts: `["unusable_query_identifier"]`},
+		{name: "contradictory namespace markers", identifier: "123", predicate: "identifier:other",
+			recommendation: "review", conflicts: `["unusable_query_identifier"]`},
+		{name: "identifier marker outside float64 range", identifier: "123", qualifiers: map[string]any{"identifier_type": json.Number("1e400")},
+			recommendation: "review", conflicts: `["unusable_query_identifier"]`},
+		{name: "unrelated qualifier outside float64 range", identifier: "123",
+			qualifiers:              map[string]any{"identifier_type": "registry", "extra": json.Number("1e400")},
+			legacyIgnoresIdentifier: true,
+			recommendation:          matching.RecommendationAutoLink, conflicts: "[]"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			investigationID, jobID := uuid.NewString(), uuid.NewString()
+			seedRunningInvestigation(t, ctx, pool, investigationID, "Automatic match recommendation")
+			seedSourceResultJob(t, ctx, pool, jobID, investigationID, jobID)
+			result := testSourceResultWithNameAndIdentifier(jobID, investigationID, name, "", "")
+			if tt.rawName != nil || tt.normalizedName != nil {
+				result.Claims[0].RawValue = tt.rawName
+				result.Claims[0].NormalizedValue = tt.normalizedName
+			}
+			rawDate := tt.rawBirthDate
+			if rawDate == "" {
+				rawDate = date
+			}
+			localRef := result.ProcessingRuns[0].Records[0].LocalRef
+			result.Claims = append(result.Claims, testMatchingDateClaim(localRef, "date_of_birth", rawDate, date))
+			if tt.extraRawBirthDate != "" {
+				result.Claims = append(result.Claims, testMatchingDateClaim(localRef, "date_of_birth", tt.extraRawBirthDate, nil))
+			}
+			if tt.identifier != nil {
+				qualifiers := tt.qualifiers
+				if qualifiers == nil {
+					qualifiers = map[string]any{"identifier_type": "registry"}
+				}
+				predicate := tt.predicate
+				if predicate == "" {
+					predicate = "identifier"
+				}
+				result.Claims = append(result.Claims, ingestion.Claim{
+					ClaimKind:          "attribute",
+					SubjectLocalRef:    result.ProcessingRuns[0].Records[0].LocalRef,
+					Predicate:          predicate,
+					RawValue:           tt.identifier,
+					NormalizedValue:    tt.identifier,
+					Qualifiers:         qualifiers,
+					ValidFromPrecision: "unknown",
+					ValidToPrecision:   "unknown",
+					TemporalBasis:      "unknown",
+					EvidenceLocator:    map[string]any{"json_pointer": "/identifier"},
+				})
+			}
+			if _, err := store.ApplySourceResult(ctx, ingestion.DefaultResultConsumerName, result); err != nil {
+				t.Fatalf("ingest matching source record: %v", err)
+			}
+			var sourceRecordID, status, recommendation, features, conflicts string
+			var decisions, links int
+			err = pool.QueryRow(ctx, `
+		select record.id, review.status, candidate.recommendation, candidate.features::text, candidate.conflicts::text,
+			(select count(*) from match_decisions where match_review_id = review.id),
+			(select count(*) from entity_records where source_record_id = record.id)
+		from source_records record
+		join processing_runs run on run.id = record.processing_run_id
+		join match_reviews review on review.source_record_id = record.id
+		join match_candidates candidate on candidate.match_review_id = review.id
+		where run.source_job_result_id = $1 and candidate.entity_id = $2
+	`, result.ID, entityID).Scan(&sourceRecordID, &status, &recommendation, &features, &conflicts, &decisions, &links)
+			if err != nil {
+				t.Fatal(err)
+			}
+			hasStrongName := strings.Contains(features, matching.ExactFullNameAndBirthDate)
+			if status != "open" || recommendation != tt.recommendation || decisions != 0 || links != 0 ||
+				conflicts != tt.conflicts || hasStrongName == tt.noStrongName ||
+				(tt.wantVariant && !strings.Contains(features, "weak_name_variant_similarity")) {
+				t.Fatalf("unexpected review status=%s recommendation=%s features=%s conflicts=%s decisions=%d links=%d",
+					status, recommendation, features, conflicts, decisions, links)
+			}
+			if tt.legacyIgnoresIdentifier {
+				legacy, _, _, err := loadMatchingQuery(ctx, pool, sourceRecordID, matching.Version3CandidateConfig())
+				if err != nil || len(legacy.Identifiers) != 0 {
+					t.Fatalf("legacy identifier parsing: got %d identifiers, error %v", len(legacy.Identifiers), err)
+				}
+				current, _, _, err := loadMatchingQuery(ctx, pool, sourceRecordID, matching.CurrentCandidateConfig())
+				if err != nil || len(current.Identifiers) != 1 || current.Identifiers[0].Type != "registry" {
+					t.Fatalf("current identifier parsing: got %v, error %v", current.Identifiers, err)
+				}
+			}
+		})
+	}
+	for _, tt := range []struct {
+		name       string
+		identifier matching.Identifier
+	}{
+		{name: "direct lookup with empty ID value", identifier: matching.Identifier{Type: "registry", Value: " "}},
+		{name: "direct lookup with empty ID type", identifier: matching.Identifier{Type: " ", Value: "123"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			candidates, err := store.SearchCandidates(ctx, matching.Query{
+				EntityType: "person", Names: []string{strings.ToLower(name)},
+				Dates: map[string]string{"date_of_birth": date}, Identifiers: []matching.Identifier{tt.identifier},
+			}, matching.CurrentCandidateConfig())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(candidates) != 1 || candidates[0].EntityID != entityID ||
+				candidates[0].Recommendation != "review" ||
+				!reflect.DeepEqual(candidates[0].Conflicts, []string{"unusable_query_identifier"}) {
+				t.Fatalf("unexpected lookup result: %#v", candidates)
+			}
+		})
+	}
+}
+
+func TestAutomaticRecommendationChecksCandidateEvidence(t *testing.T) {
+	ctx := t.Context()
+	pool, err := Open(ctx, testPostgresConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close)
+	store := NewStore(pool)
+	initials := matching.NameVariantInitials
+
+	for _, tt := range []struct {
+		id                       string
+		entityName               string
+		queryName                string
+		projectionRawName        string
+		projectionNormalizedName string
+		projectionVariant        *string
+		rawBirthDate             string
+		extraRawBirthDate        string
+		wantBirthConflict        bool
+		sourceType               string
+		omitBirthDate            bool
+	}{
+		{id: "candidate-initial", entityName: "ẞ Graphx", queryName: "ss graphx"},
+		{id: "query-initial", entityName: "Ss Candors", queryName: "ẞ Candors"},
+		{id: "conflicting-projection", entityName: "Rollins Shines", queryName: "rollins shines", projectionRawName: "Other Subject"},
+		{id: "projection-disagrees-with-originating-claim", entityName: "Opal Reed", queryName: "fiona moore",
+			projectionRawName: "Fiona Moore", projectionNormalizedName: "fiona moore"},
+		{id: "variant-projection", entityName: "Madden Page", queryName: "madden page", projectionVariant: &initials},
+		{id: "conflicting-candidate-raw-birth-date", entityName: "Tracy Berrin", queryName: "tracy berrin",
+			rawBirthDate: "1978-04-05", wantBirthConflict: true},
+		{id: "additional-candidate-raw-birth-date", entityName: "Marlow Gray", queryName: "marlow gray",
+			extraRawBirthDate: "1978-04-05", wantBirthConflict: true},
+		{id: "candidate-evidence-from-incompatible-type", entityName: "Marley Solis", queryName: "marley solis",
+			sourceType: "organization"},
+		{id: "candidate-incompatible-type-without-birth-date", entityName: "Meredith Bryan", queryName: "meredith bryan",
+			sourceType: "organization", omitBirthDate: true},
+	} {
+		t.Run(tt.id, func(t *testing.T) {
+			const date = "1978-04-04"
+			jurisdiction := "automatic-name-projection:" + tt.id
+			sourceType := tt.sourceType
+			if sourceType == "" {
+				sourceType = "person"
+			}
+			candidateDate := date
+			if tt.omitBirthDate {
+				candidateDate = ""
+			}
+			entityID := seedGoldenMatchCandidate(t, ctx, pool, store, goldenCandidateRecord{
+				ID: tt.id, Type: sourceType, Name: tt.entityName, DateOfBirth: candidateDate, projectionEntityType: "person",
+				projectionRawName: tt.projectionRawName, projectionNormalizedName: tt.projectionNormalizedName,
+				projectionVariant: tt.projectionVariant,
+				rawBirthDate:      tt.rawBirthDate, extraRawBirthDate: tt.extraRawBirthDate,
+			}, jurisdiction)
+			candidates, err := store.SearchCandidates(ctx, matching.Query{
+				EntityType: "person", Names: []string{tt.queryName}, Jurisdiction: jurisdiction,
+				Dates: map[string]string{"date_of_birth": date},
+			}, matching.CurrentCandidateConfig())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(candidates) != 1 || candidates[0].EntityID != entityID || candidates[0].Recommendation != "review" {
+				t.Fatalf("unexpected lookup result: %#v", candidates)
+			}
+			if tt.wantBirthConflict {
+				if !reflect.DeepEqual(candidates[0].Conflicts, []string{"conflicting_date_of_birth"}) {
+					t.Fatalf("unexpected birth date conflicts: %v", candidates[0].Conflicts)
+				}
+				return
+			}
+			if tt.sourceType == "organization" && !reflect.DeepEqual(candidates[0].Conflicts, []string{"conflicting_entity_type"}) {
+				t.Fatalf("unexpected type conflicts: %v", candidates[0].Conflicts)
+			}
+			for _, feature := range candidates[0].Features {
+				if feature.Name == matching.ExactFullNameAndBirthDate {
+					t.Fatalf("partial or inconsistent projection produced a strong feature: %#v", feature)
+				}
+			}
+		})
+	}
+}
+
+func testMatchingDateClaim(localRef, predicate, raw string, normalized any) ingestion.Claim {
+	return ingestion.Claim{
+		ClaimKind:          "attribute",
+		SubjectLocalRef:    localRef,
+		Predicate:          predicate,
+		RawValue:           raw,
+		NormalizedValue:    normalized,
+		Qualifiers:         map[string]any{},
+		ValidFromPrecision: "unknown",
+		ValidToPrecision:   "unknown",
+		TemporalBasis:      "unknown",
+		EvidenceLocator:    map[string]any{"json_pointer": "/" + predicate},
 	}
 }
 
@@ -409,6 +673,8 @@ func TestCandidateRecallGoldenDataset(t *testing.T) {
 			positiveCount := 0
 			recallHits := map[int]int{1: 0, 2: 0, config.MaxCandidates(): 0}
 			recallMisses := map[int][]string{1: {}, 2: {}, config.MaxCandidates(): {}}
+			decisions := map[string]int{}
+			var violations []string
 			for _, scenario := range dataset.Scenarios {
 				query, err := goldenQuery(scenario.Query)
 				if err != nil {
@@ -419,11 +685,11 @@ func TestCandidateRecallGoldenDataset(t *testing.T) {
 				for index := range query.Identifiers {
 					query.Identifiers[index].Jurisdiction = jurisdiction
 				}
-				expectedIDs := make(map[string]string, len(scenario.Candidates))
+				expected := make(map[string]goldenCandidatePair, len(scenario.Candidates))
 				scenarioPositiveCount := 0
 				for _, pair := range scenario.Candidates {
 					entityID := seedGoldenMatchCandidate(t, ctx, pool, store, pair.Record, jurisdiction)
-					expectedIDs[entityID] = pair.Record.ID
+					expected[entityID] = pair
 					if pair.Label == "positive" {
 						positiveCount++
 						scenarioPositiveCount++
@@ -451,14 +717,38 @@ func TestCandidateRecallGoldenDataset(t *testing.T) {
 					}
 				}
 				seen := make(map[string]struct{}, len(candidates))
+				selected := matching.SelectAutomaticCandidate(candidates, config)
+				recommendations := 0
 				for _, candidate := range candidates {
 					if _, exists := seen[candidate.EntityID]; exists {
 						t.Fatalf("%s returned duplicate candidate %s", scenario.ID, candidate.EntityID)
 					}
 					seen[candidate.EntityID] = struct{}{}
-					if _, exists := expectedIDs[candidate.EntityID]; !exists {
+					if _, exists := expected[candidate.EntityID]; !exists {
 						t.Fatalf("%s returned entity outside its candidate pool: %s", scenario.ID, candidate.EntityID)
 					}
+					if candidate.Recommendation == matching.RecommendationAutoLink {
+						recommendations++
+						if candidate.EntityID != selected {
+							t.Fatalf("%s recommendation differs from automatic selection", scenario.ID)
+						}
+					}
+				}
+				if selected != "" {
+					pair, exists := expected[selected]
+					if _, shortlisted := seen[selected]; !shortlisted || !exists || recommendations != 1 {
+						t.Fatalf("%s automatic selection must refer to exactly one recommended candidate in the search result", scenario.ID)
+					}
+					decisions[pair.Label]++
+					if pair.ForbidAutoLink || pair.Label != "positive" {
+						violations = append(violations, scenario.ID+"/"+pair.Record.ID)
+					}
+				} else if recommendations != 0 {
+					t.Fatalf("%s recommended an automatic link with no automatic selection", scenario.ID)
+				}
+				if split == "dev" && (scenario.ID == "dev-01" || scenario.ID == "dev-03") &&
+					(selected == "" || expected[selected].Record.ID != positiveID) {
+					t.Errorf("%s lost the calibrated selection by full name variant and birth date", scenario.ID)
 				}
 				if positiveID != "" {
 					for _, limit := range []int{1, 2, config.MaxCandidates()} {
@@ -468,7 +758,7 @@ func TestCandidateRecallGoldenDataset(t *testing.T) {
 						}
 						found := false
 						for _, candidate := range candidates[:end] {
-							if expectedIDs[candidate.EntityID] == positiveID {
+							if expected[candidate.EntityID].Record.ID == positiveID {
 								recallHits[limit]++
 								found = true
 								break
@@ -489,6 +779,17 @@ func TestCandidateRecallGoldenDataset(t *testing.T) {
 			}
 			if positiveCount == 0 {
 				t.Fatal("golden split has no positive queries to measure")
+			}
+			total := decisions["positive"] + decisions["negative"] + decisions["ambiguous"]
+			precision := "N/A"
+			if total > 0 {
+				precision = fmt.Sprintf("%d/%d", decisions["positive"], total)
+			}
+			t.Logf("dataset=%s split=%s matcher=%s scoring=%s rule=%s rule_precision=%s rule_coverage=%d/%d positive=%d negative=%d ambiguous=%d forbidden=%v",
+				dataset.DatasetVersion, dataset.Split, config.AlgorithmVersion(), matching.ScoringVersion, matching.AutoLinkRuleVersion,
+				precision, total, len(dataset.Scenarios), decisions["positive"], decisions["negative"], decisions["ambiguous"], violations)
+			if len(violations) > 0 {
+				t.Fatalf("regression gate rejected forbidden automatic selections: %v", violations)
 			}
 		})
 	}
@@ -621,18 +922,15 @@ func seedGoldenMatchCandidate(
 		})
 	}
 	for predicate, value := range goldenDates(record) {
-		result.Claims = append(result.Claims, ingestion.Claim{
-			ClaimKind:          "attribute",
-			SubjectLocalRef:    result.ProcessingRuns[0].Records[0].LocalRef,
-			Predicate:          predicate,
-			RawValue:           value,
-			NormalizedValue:    value,
-			Qualifiers:         map[string]any{},
-			ValidFromPrecision: "unknown",
-			ValidToPrecision:   "unknown",
-			TemporalBasis:      "unknown",
-			EvidenceLocator:    map[string]any{"json_pointer": "/" + predicate},
-		})
+		rawDate := value
+		if predicate == "date_of_birth" && record.rawBirthDate != "" {
+			rawDate = record.rawBirthDate
+		}
+		result.Claims = append(result.Claims, testMatchingDateClaim(result.ProcessingRuns[0].Records[0].LocalRef, predicate, rawDate, value))
+	}
+	if record.extraRawBirthDate != "" {
+		result.Claims = append(result.Claims, testMatchingDateClaim(
+			result.ProcessingRuns[0].Records[0].LocalRef, "date_of_birth", record.extraRawBirthDate, nil))
 	}
 	if _, err := store.ApplySourceResult(ctx, ingestion.DefaultResultConsumerName, result); err != nil {
 		t.Fatalf("ingest golden candidate %q: %v", record.ID, err)
@@ -651,9 +949,13 @@ func seedGoldenMatchCandidate(
 		t.Fatalf("read golden candidate source record %q: %v", record.ID, err)
 	}
 	entityID, candidateID, decisionID := goldenEntityID(jurisdiction, record.ID), uuid.NewString(), uuid.NewString()
+	entityType := record.Type
+	if record.projectionEntityType != "" {
+		entityType = record.projectionEntityType
+	}
 	if _, err := pool.Exec(ctx, `
 		insert into entities (id, entity_type, display_name) values ($1, $2, $3)
-	`, entityID, record.Type, record.Name); err != nil {
+	`, entityID, entityType, record.Name); err != nil {
 		t.Fatalf("insert golden candidate entity %q: %v", record.ID, err)
 	}
 	if _, err := pool.Exec(ctx, `
@@ -679,11 +981,20 @@ func seedGoldenMatchCandidate(
 	`, uuid.NewString(), entityID, sourceRecordID, decisionID); err != nil {
 		t.Fatalf("link golden candidate entity %q: %v", record.ID, err)
 	}
+	rawProjectionName := record.Name
+	normalizedProjectionName := *normalized.Name
+	if record.projectionRawName != "" {
+		rawProjectionName = record.projectionRawName
+	}
+	if record.projectionNormalizedName != "" {
+		normalizedProjectionName = record.projectionNormalizedName
+	}
 	if _, err := pool.Exec(ctx, `
 		insert into entity_names (
-			id, entity_id, claim_id, raw_name, normalized_name, normalization_version
-		) values ($1, $2, $3, $4, $5, $6)
-	`, uuid.NewString(), entityID, nameClaimID, record.Name, *normalized.Name, normalized.NormalizationVersion); err != nil {
+			id, entity_id, claim_id, raw_name, normalized_name, normalization_version, variant_type
+		) values ($1, $2, $3, $4, $5, $6, $7)
+	`, uuid.NewString(), entityID, nameClaimID, rawProjectionName, normalizedProjectionName,
+		normalized.NormalizationVersion, record.projectionVariant); err != nil {
 		t.Fatalf("insert golden candidate name %q: %v", record.ID, err)
 	}
 	rows, err := pool.Query(ctx, `
@@ -741,17 +1052,24 @@ type goldenCandidateCase struct {
 }
 
 type goldenCandidatePair struct {
-	Record goldenCandidateRecord `json:"record"`
-	Label  string                `json:"label"`
+	Record         goldenCandidateRecord `json:"record"`
+	Label          string                `json:"label"`
+	ForbidAutoLink bool                  `json:"forbid_auto_link"`
 }
 
 type goldenCandidateRecord struct {
-	ID               string              `json:"id"`
-	Type             string              `json:"type"`
-	Name             string              `json:"name"`
-	Identifiers      []goldenCandidateID `json:"identifiers"`
-	DateOfBirth      string              `json:"date_of_birth"`
-	RegistrationDate string              `json:"registration_date"`
+	ID                       string              `json:"id"`
+	Type                     string              `json:"type"`
+	Name                     string              `json:"name"`
+	Identifiers              []goldenCandidateID `json:"identifiers"`
+	DateOfBirth              string              `json:"date_of_birth"`
+	RegistrationDate         string              `json:"registration_date"`
+	projectionRawName        string
+	projectionNormalizedName string
+	projectionVariant        *string
+	projectionEntityType     string
+	rawBirthDate             string
+	extraRawBirthDate        string
 }
 
 type goldenCandidateID struct {
