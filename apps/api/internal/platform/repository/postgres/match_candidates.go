@@ -348,6 +348,61 @@ func compactCandidateNames(names []string) []string {
 	return compacted
 }
 
+func candidateNameSearchTerms(names []string, entityType string) []nameSearchTerm {
+	normalizedNames := make([]string, 0, len(names))
+	for _, name := range names {
+		name = strings.TrimSpace(name)
+		if name == "" || len(name) > 512 {
+			continue
+		}
+		normalizedNames = append(normalizedNames, name)
+	}
+	sort.Strings(normalizedNames)
+	normalizedNames = compactCandidateNames(normalizedNames)
+
+	terms := make([]nameSearchTerm, 0, len(normalizedNames)+matching.MaxNameVariantsPerQuery)
+	for _, name := range normalizedNames {
+		terms = append(terms, nameSearchTerm{value: name})
+	}
+	variantSets := make([][]matching.NameVariant, 0, matching.MaxNameVariantsPerQuery)
+	for index, name := range normalizedNames {
+		if index == matching.MaxNameVariantsPerQuery {
+			break
+		}
+		variantSets = append(variantSets, matching.GenerateNameVariants(name, entityType))
+	}
+	seenVariants := make(map[nameSearchTerm]struct{}, matching.MaxNameVariantsPerQuery)
+	variantCount := 0
+	for variantIndex := 0; variantCount < matching.MaxNameVariantsPerQuery; variantIndex++ {
+		foundAtIndex := false
+		for _, variants := range variantSets {
+			if variantIndex >= len(variants) {
+				continue
+			}
+			foundAtIndex = true
+			variant := variants[variantIndex]
+			term := nameSearchTerm{
+				value:          variant.Value,
+				variantType:    variant.Type,
+				variantVersion: variant.Version,
+			}
+			if _, exists := seenVariants[term]; exists {
+				continue
+			}
+			seenVariants[term] = struct{}{}
+			terms = append(terms, term)
+			variantCount++
+			if variantCount == matching.MaxNameVariantsPerQuery {
+				break
+			}
+		}
+		if !foundAtIndex {
+			break
+		}
+	}
+	return terms
+}
+
 func searchCandidates(
 	ctx context.Context,
 	db DBTX,
@@ -462,10 +517,10 @@ func searchCandidates(
 		}
 		rows.Close()
 
-		candidates, err := searchNameCandidatesForNames(
+		candidates, err := searchNameCandidatesForTerms(
 			ctx,
 			db,
-			query.Names,
+			candidateNameSearchTerms(query.Names, query.EntityType),
 			query.EntityType,
 			query.Jurisdiction,
 			config,
@@ -478,6 +533,8 @@ func searchCandidates(
 			evidence.Names = append(evidence.Names, matching.NameEvidence{
 				NormalizedName: candidate.NormalizedName,
 				Similarity:     candidate.Similarity,
+				VariantType:    candidate.VariantType,
+				VariantVersion: candidate.VariantVersion,
 			})
 		}
 	}

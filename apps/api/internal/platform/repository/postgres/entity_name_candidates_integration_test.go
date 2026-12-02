@@ -205,6 +205,8 @@ func TestSearchNameCandidatesUsesActiveTrigramIndexAndFilters(t *testing.T) {
 		ctx,
 		"explain (analyze, buffers, costs off) "+nameCandidatesQuery,
 		[]string{"alexander hamilton"},
+		[]string{""},
+		[]string{""},
 		"person",
 		"US",
 		config.MaxCandidates(),

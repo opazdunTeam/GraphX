@@ -13,6 +13,7 @@ const (
 	AlgorithmVersion1               = "entity-resolution/1"
 	version1NameSimilarityThreshold = 0.3
 	version1MaxCandidates           = 50
+	maximumWeakNameVariantScore     = 0.79
 )
 
 type CandidateConfig struct {
@@ -59,6 +60,8 @@ type NameCandidate struct {
 	NormalizedName   string
 	Similarity       float64
 	AlgorithmVersion string
+	VariantType      string
+	VariantVersion   string
 }
 
 type Identifier struct {
@@ -79,6 +82,8 @@ type Query struct {
 type NameEvidence struct {
 	NormalizedName string
 	Similarity     float64
+	VariantType    string
+	VariantVersion string
 }
 
 type CandidateEvidence struct {
@@ -90,8 +95,10 @@ type CandidateEvidence struct {
 }
 
 type ScoreComponent struct {
-	Name  string  `json:"name"`
-	Score float64 `json:"score"`
+	Name           string  `json:"name"`
+	Score          float64 `json:"score"`
+	VariantType    string  `json:"variant_type,omitempty"`
+	VariantVersion string  `json:"variant_version,omitempty"`
 }
 
 type Candidate struct {
@@ -148,7 +155,9 @@ func GenerateCandidates(
 			}
 		}
 
-		bestSimilarity := 0.0
+		bestOriginalSimilarity := 0.0
+		bestVariantSimilarity := 0.0
+		bestVariantType, bestVariantVersion := "", ""
 		exactName := false
 		for _, name := range item.Names {
 			normalizedName := strings.TrimSpace(name.NormalizedName)
@@ -159,13 +168,34 @@ func GenerateCandidates(
 				name.Similarity < 0 || name.Similarity > 1 {
 				return nil, fmt.Errorf("candidate %s has invalid name similarity", item.EntityID)
 			}
-			if name.Similarity > bestSimilarity {
-				bestSimilarity = name.Similarity
+			if err := validateNameVariant(name.VariantType, name.VariantVersion); err != nil {
+				return nil, fmt.Errorf("candidate %s has invalid name variant: %w", item.EntityID, err)
 			}
-			if _, ok := queryNames[normalizedName]; ok {
-				exactName = true
+			if name.VariantType == "" {
+				if name.Similarity > bestOriginalSimilarity {
+					bestOriginalSimilarity = name.Similarity
+				}
+			} else if name.Similarity > bestVariantSimilarity ||
+				(name.Similarity == bestVariantSimilarity &&
+					(name.VariantType < bestVariantType ||
+						(name.VariantType == bestVariantType && name.VariantVersion < bestVariantVersion))) {
+				bestVariantSimilarity = name.Similarity
+				bestVariantType = name.VariantType
+				bestVariantVersion = name.VariantVersion
+			}
+			if name.VariantType == "" {
+				if _, ok := queryNames[normalizedName]; ok {
+					exactName = true
+				}
 			}
 		}
+		variantScore := 0.0
+		if bestVariantSimilarity > config.NameSimilarityThreshold() {
+			variantScore = math.Min(bestVariantSimilarity, maximumWeakNameVariantScore)
+		} else {
+			bestVariantSimilarity = 0
+		}
+		bestSimilarity := math.Max(bestOriginalSimilarity, variantScore)
 
 		candidateDates := normalizeCandidateDates(item.Dates)
 		matchingDates := make([]string, 0, len(queryDates))
@@ -217,7 +247,7 @@ func GenerateCandidates(
 		sort.Strings(matchedIdentifierKeys)
 		sort.Strings(matchingDates)
 
-		features := make([]ScoreComponent, 0, len(matchedIdentifierKeys)+3)
+		features := make([]ScoreComponent, 0, len(matchedIdentifierKeys)+4)
 		for _, key := range matchedIdentifierKeys {
 			features = append(features, ScoreComponent{Name: "exact_identifier:" + key, Score: 1})
 		}
@@ -227,8 +257,16 @@ func GenerateCandidates(
 		for _, field := range matchingDates {
 			features = append(features, ScoreComponent{Name: "exact_" + field, Score: 0.8})
 		}
-		if bestSimilarity > 0 {
-			features = append(features, ScoreComponent{Name: "trigram_name_similarity", Score: bestSimilarity})
+		if bestOriginalSimilarity > 0 {
+			features = append(features, ScoreComponent{Name: "trigram_name_similarity", Score: bestOriginalSimilarity})
+		}
+		if bestVariantSimilarity > 0 {
+			features = append(features, ScoreComponent{
+				Name:           "weak_name_variant_similarity",
+				Score:          variantScore,
+				VariantType:    bestVariantType,
+				VariantVersion: bestVariantVersion,
+			})
 		}
 
 		score := bestSimilarity
@@ -267,6 +305,28 @@ func GenerateCandidates(
 		candidates = candidates[:config.MaxCandidates()]
 	}
 	return candidates, nil
+}
+
+func validateNameVariant(variantType, variantVersion string) error {
+	if variantType == "" {
+		if variantVersion != "" {
+			return errors.New("variant version is set without a variant type")
+		}
+		return nil
+	}
+	switch variantType {
+	case NameVariantTransliteration,
+		NameVariantInitials,
+		NameVariantTransliteratedInitials,
+		NameVariantComponentOrder,
+		NameVariantTransliteratedComponentOrder:
+	default:
+		return fmt.Errorf("unsupported variant type %q", variantType)
+	}
+	if variantVersion != NameVariantVersion {
+		return fmt.Errorf("unsupported variant version %q", variantVersion)
+	}
+	return nil
 }
 
 type candidateOrdering struct {
