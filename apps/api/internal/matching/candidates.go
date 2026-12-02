@@ -11,9 +11,10 @@ import (
 
 const (
 	AlgorithmVersion1               = "entity-resolution/1"
+	AlgorithmVersion2               = "entity-resolution/2"
 	version1NameSimilarityThreshold = 0.3
 	version1MaxCandidates           = 50
-	maximumWeakNameVariantScore     = 0.79
+	MaximumWeakNameVariantScore     = 0.79
 )
 
 type CandidateConfig struct {
@@ -30,15 +31,21 @@ func Version1CandidateConfig() CandidateConfig {
 	}
 }
 
+func Version2CandidateConfig() CandidateConfig {
+	config := Version1CandidateConfig()
+	config.algorithmVersion = AlgorithmVersion2
+	return config
+}
+
 func (c CandidateConfig) Validate() error {
-	if c.algorithmVersion != AlgorithmVersion1 {
+	if c.algorithmVersion != AlgorithmVersion1 && c.algorithmVersion != AlgorithmVersion2 {
 		return fmt.Errorf("unsupported matching algorithm version %q", c.algorithmVersion)
 	}
 	if c.nameSimilarityThreshold != version1NameSimilarityThreshold {
-		return errors.New("entity-resolution/1 name similarity threshold is immutable")
+		return errors.New("matching name similarity threshold is immutable")
 	}
 	if c.maxCandidates != version1MaxCandidates {
-		return errors.New("entity-resolution/1 maximum candidates is immutable")
+		return errors.New("matching maximum candidates is immutable")
 	}
 	return nil
 }
@@ -74,6 +81,8 @@ type Identifier struct {
 	Jurisdiction string `json:"jurisdiction"`
 	Issuer       string `json:"issuer"`
 }
+
+var identifierNamespaceEscaper = strings.NewReplacer("%", "%25", ":", "%3A")
 
 type Query struct {
 	EntityType   string
@@ -114,6 +123,24 @@ type Candidate struct {
 	AlgorithmVersion string
 }
 
+func NormalizeCandidateQuery(query Query) (Query, error) {
+	dates, err := normalizeQueryDates(query.Dates)
+	if err != nil {
+		return Query{}, err
+	}
+	query.Dates = dates
+	query.Identifiers = normalizeIdentifiers(query.Identifiers)
+	query.Jurisdiction = strings.TrimSpace(query.Jurisdiction)
+	names := make([]string, 0, len(query.Names))
+	for _, name := range query.Names {
+		if name = strings.TrimSpace(name); name != "" {
+			names = append(names, name)
+		}
+	}
+	query.Names = names
+	return query, nil
+}
+
 func GenerateCandidates(
 	query Query,
 	evidence []CandidateEvidence,
@@ -126,19 +153,16 @@ func GenerateCandidates(
 		return nil, errors.New("matching query entity type must be person or organization")
 	}
 
-	queryIdentifiers := normalizeIdentifiers(query.Identifiers)
-	queryDates, err := normalizeQueryDates(query.Dates)
+	query, err := NormalizeCandidateQuery(query)
 	if err != nil {
 		return nil, err
 	}
 	queryNames := make(map[string]struct{}, len(query.Names))
 	for _, name := range query.Names {
-		name = strings.TrimSpace(name)
-		if name != "" {
-			queryNames[name] = struct{}{}
-		}
+		queryNames[name] = struct{}{}
 	}
 
+	legacy := config.AlgorithmVersion() == AlgorithmVersion1
 	candidates := make([]Candidate, 0, len(evidence))
 	for _, item := range evidence {
 		if strings.TrimSpace(item.EntityID) == "" {
@@ -149,12 +173,15 @@ func GenerateCandidates(
 		}
 
 		matchedIdentifiers := make(map[string]struct{})
-		candidateIdentifiers := normalizeIdentifiers(item.Identifiers)
-		for _, queryIdentifier := range queryIdentifiers {
+		candidateIdentifiers := item.Identifiers
+		if legacy {
+			candidateIdentifiers = normalizeIdentifiers(candidateIdentifiers)
+		}
+		for _, queryIdentifier := range query.Identifiers {
 			for _, candidateIdentifier := range candidateIdentifiers {
 				if sameIdentifierNamespace(queryIdentifier, candidateIdentifier) &&
 					queryIdentifier.Value == candidateIdentifier.Value {
-					matchedIdentifiers[identifierKey(queryIdentifier)] = struct{}{}
+					matchedIdentifiers[config.identifierNamespaceKey(queryIdentifier)] = struct{}{}
 				}
 			}
 		}
@@ -164,8 +191,11 @@ func GenerateCandidates(
 		bestVariantType, bestVariantVersion := "", ""
 		exactName := false
 		for _, name := range item.Names {
-			normalizedName := strings.TrimSpace(name.NormalizedName)
-			if normalizedName == "" {
+			normalizedName := name.NormalizedName
+			if legacy {
+				normalizedName = strings.TrimSpace(normalizedName)
+			}
+			if strings.TrimSpace(normalizedName) == "" {
 				continue
 			}
 			if math.IsNaN(name.Similarity) || math.IsInf(name.Similarity, 0) ||
@@ -181,8 +211,7 @@ func GenerateCandidates(
 				}
 			} else if name.Similarity > bestVariantSimilarity ||
 				(name.Similarity == bestVariantSimilarity &&
-					(name.VariantType < bestVariantType ||
-						(name.VariantType == bestVariantType && name.VariantVersion < bestVariantVersion))) {
+					config.prefersNameVariant(name.VariantType, name.VariantVersion, bestVariantType, bestVariantVersion)) {
 				bestVariantSimilarity = name.Similarity
 				bestVariantType = name.VariantType
 				bestVariantVersion = name.VariantVersion
@@ -195,16 +224,16 @@ func GenerateCandidates(
 		}
 		variantScore := 0.0
 		if config.exceedsNameSimilarityThreshold(bestVariantSimilarity) {
-			variantScore = math.Min(bestVariantSimilarity, maximumWeakNameVariantScore)
+			variantScore = math.Min(bestVariantSimilarity, MaximumWeakNameVariantScore)
 		} else {
 			bestVariantSimilarity = 0
 		}
 		bestSimilarity := math.Max(bestOriginalSimilarity, variantScore)
 
-		candidateDates := normalizeCandidateDates(item.Dates)
-		matchingDates := make([]string, 0, len(queryDates))
+		candidateDates := normalizeCandidateDates(item.Dates, legacy)
+		matchingDates := make([]string, 0, len(query.Dates))
 		conflicts := make([]string, 0)
-		for field, queryDate := range queryDates {
+		for field, queryDate := range query.Dates {
 			values := candidateDates[field]
 			matched, conflict := false, false
 			for _, candidateDate := range values {
@@ -222,7 +251,7 @@ func GenerateCandidates(
 			}
 		}
 
-		for _, queryIdentifier := range queryIdentifiers {
+		for _, queryIdentifier := range query.Identifiers {
 			conflict := false
 			for _, candidateIdentifier := range candidateIdentifiers {
 				if !sameIdentifierNamespace(queryIdentifier, candidateIdentifier) {
@@ -233,7 +262,7 @@ func GenerateCandidates(
 				}
 			}
 			if conflict {
-				conflicts = append(conflicts, "conflicting_identifier:"+identifierKey(queryIdentifier))
+				conflicts = append(conflicts, "conflicting_identifier:"+config.identifierNamespaceKey(queryIdentifier))
 			}
 		}
 		sort.Strings(conflicts)
@@ -318,19 +347,42 @@ func validateNameVariant(variantType, variantVersion string) error {
 		}
 		return nil
 	}
-	switch variantType {
-	case NameVariantTransliteration,
-		NameVariantInitials,
-		NameVariantTransliteratedInitials,
-		NameVariantComponentOrder,
-		NameVariantTransliteratedComponentOrder:
-	default:
+	if nameVariantPriority(variantType) == unknownNameVariantPriority {
 		return fmt.Errorf("unsupported variant type %q", variantType)
 	}
 	if variantVersion != NameVariantVersion {
 		return fmt.Errorf("unsupported variant version %q", variantVersion)
 	}
 	return nil
+}
+
+const unknownNameVariantPriority = 5
+
+func nameVariantPriority(variantType string) int {
+	switch variantType {
+	case NameVariantTransliteration:
+		return 0
+	case NameVariantInitials:
+		return 1
+	case NameVariantTransliteratedInitials:
+		return 2
+	case NameVariantComponentOrder:
+		return 3
+	case NameVariantTransliteratedComponentOrder:
+		return 4
+	default:
+		return unknownNameVariantPriority
+	}
+}
+
+func (c CandidateConfig) prefersNameVariant(leftType, leftVersion, rightType, rightVersion string) bool {
+	if leftType == rightType {
+		return leftVersion < rightVersion
+	}
+	if c.AlgorithmVersion() == AlgorithmVersion2 {
+		return nameVariantPriority(leftType) < nameVariantPriority(rightType)
+	}
+	return leftType < rightType
 }
 
 type candidateOrdering struct {
@@ -384,19 +436,24 @@ func normalizeQueryDates(dates map[string]string) (map[string]string, error) {
 		if err != nil || parsed.Format("2006-01-02") != value {
 			return nil, fmt.Errorf("matching query %s must be a full ISO date", field)
 		}
+		if previous, ok := normalized[field]; ok && previous != value {
+			return nil, fmt.Errorf("matching query has conflicting values for %s", field)
+		}
 		normalized[field] = value
 	}
 	return normalized, nil
 }
 
-func normalizeCandidateDates(dates map[string][]string) map[string][]string {
+func normalizeCandidateDates(dates map[string][]string, trimValues bool) map[string][]string {
 	normalized := make(map[string][]string, len(dates))
 	for field, values := range dates {
 		if field != "date_of_birth" && field != "registration_date" {
 			continue
 		}
 		for _, value := range values {
-			value = strings.TrimSpace(value)
+			if trimValues {
+				value = strings.TrimSpace(value)
+			}
 			parsed, err := time.Parse("2006-01-02", value)
 			if err == nil && parsed.Format("2006-01-02") == value {
 				normalized[field] = append(normalized[field], value)
@@ -416,6 +473,15 @@ func sameIdentifierNamespace(left, right Identifier) bool {
 
 func identifierKey(identifier Identifier) string {
 	return strings.Join([]string{identifier.Type, identifier.Jurisdiction, identifier.Issuer}, ":")
+}
+
+func (c CandidateConfig) identifierNamespaceKey(identifier Identifier) string {
+	if c.AlgorithmVersion() == AlgorithmVersion2 {
+		identifier.Type = identifierNamespaceEscaper.Replace(identifier.Type)
+		identifier.Jurisdiction = identifierNamespaceEscaper.Replace(identifier.Jurisdiction)
+		identifier.Issuer = identifierNamespaceEscaper.Replace(identifier.Issuer)
+	}
+	return identifierKey(identifier)
 }
 
 func compactStrings(values []string) []string {

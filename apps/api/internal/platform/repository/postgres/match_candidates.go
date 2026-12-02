@@ -76,6 +76,7 @@ const exactDateCandidatesQuery = `
 	join claims claim
 		on claim.subject_source_record_id = link.source_record_id
 		and claim.predicate = query.predicate
+		and claim.predicate in ('date_of_birth', 'registration_date')
 		and claim.kind = 'attribute'
 		and jsonb_typeof(claim.normalized_value) = 'string'
 		and claim.normalized_value #>> '{}' = query.value
@@ -102,7 +103,7 @@ const candidateExactNameEvidenceQuery = `
 	join entities entity on entity.id = name.entity_id
 	where name.active
 		and entity.status = 'active'
-		and name.entity_id::text = any($1::text[])
+		and name.entity_id = any($1::text[]::uuid[])
 		and name.normalized_name = any($2::text[])
 	order by name.entity_id, name.normalized_name
 `
@@ -111,7 +112,7 @@ const candidateIdentifiersQuery = `
 	select entity_id::text, identifier_type, normalized_value,
 		coalesce(jurisdiction, ''), coalesce(issuer, '')
 	from entity_identifiers
-	where active and entity_id::text = any($1::text[])
+	where active and entity_id = any($1::text[]::uuid[])
 	order by entity_id::text, identifier_type, jurisdiction nulls first,
 		issuer nulls first, normalized_value
 `
@@ -123,7 +124,7 @@ const candidateDatesQuery = `
 	join entities entity on entity.id = link.entity_id
 	where link.active
 		and entity.status = 'active'
-		and link.entity_id::text = any($1::text[])
+		and link.entity_id = any($1::text[]::uuid[])
 		and claim.kind = 'attribute'
 		and claim.predicate in ('date_of_birth', 'registration_date')
 		and jsonb_typeof(claim.normalized_value) = 'string'
@@ -138,7 +139,7 @@ func (s *Store) SearchCandidates(
 	if s.pool == nil {
 		return nil, errors.New("candidate search requires a pool-backed store")
 	}
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
 	if err != nil {
 		return nil, fmt.Errorf("begin candidate search: %w", err)
 	}
@@ -166,7 +167,7 @@ func (s *Store) GenerateMatchReview(
 		return "", errors.New("source record id must be a UUID")
 	}
 	var reviewID string
-	err := s.WithinTransaction(ctx, func(txStore *Store) error {
+	err := s.withinCandidateSnapshot(ctx, func(txStore *Store) error {
 		var err error
 		reviewID, err = txStore.createMatchReview(ctx, sourceRecordID, config)
 		return err
@@ -415,6 +416,13 @@ func searchCandidates(
 	if query.EntityType != "person" && query.EntityType != "organization" {
 		return nil, errors.New("matching query entity type must be person or organization")
 	}
+	if config.AlgorithmVersion() == matching.AlgorithmVersion2 {
+		normalized, err := matching.NormalizeCandidateQuery(query)
+		if err != nil {
+			return nil, err
+		}
+		query = normalized
+	}
 
 	evidenceByID := make(map[string]*matching.CandidateEvidence)
 	getEvidence := func(entityID string) *matching.CandidateEvidence {
@@ -491,6 +499,7 @@ func searchCandidates(
 		rows.Close()
 	}
 
+	var nameTerms []nameSearchTerm
 	if len(query.Names) > 0 {
 		rows, err := db.Query(
 			ctx,
@@ -517,10 +526,11 @@ func searchCandidates(
 		}
 		rows.Close()
 
+		nameTerms = candidateNameSearchTerms(query.Names, query.EntityType)
 		candidates, err := searchNameCandidatesForTerms(
 			ctx,
 			db,
-			candidateNameSearchTerms(query.Names, query.EntityType),
+			nameTerms,
 			query.EntityType,
 			query.Jurisdiction,
 			config,
@@ -530,12 +540,9 @@ func searchCandidates(
 		}
 		for _, candidate := range candidates {
 			evidence := getEvidence(candidate.EntityID)
-			evidence.Names = append(evidence.Names, matching.NameEvidence{
-				NormalizedName: candidate.NormalizedName,
-				Similarity:     candidate.Similarity,
-				VariantType:    candidate.VariantType,
-				VariantVersion: candidate.VariantVersion,
-			})
+			if config.AlgorithmVersion() == matching.AlgorithmVersion1 {
+				addNameEvidence(evidence, candidate)
+			}
 		}
 	}
 
@@ -545,7 +552,20 @@ func searchCandidates(
 	}
 	sort.Strings(entityIDs)
 	if len(entityIDs) > 0 {
+		if config.AlgorithmVersion() == matching.AlgorithmVersion2 && len(nameTerms) > 0 {
+			names, err := queryNameCandidates(ctx, db, nameTerms, query.EntityType, query.Jurisdiction, config, entityIDs)
+			if err != nil {
+				return nil, fmt.Errorf("read trigram evidence for shortlisted candidates: %w", err)
+			}
+			for _, name := range names {
+				addNameEvidence(getEvidence(name.EntityID), name)
+			}
+		}
 		if len(query.Names) > 0 {
+			exactNameSimilarity := 0.0
+			if config.AlgorithmVersion() == matching.AlgorithmVersion1 {
+				exactNameSimilarity = 1
+			}
 			rows, err := db.Query(ctx, candidateExactNameEvidenceQuery, entityIDs, query.Names)
 			if err != nil {
 				return nil, fmt.Errorf("read exact-name evidence for candidates: %w", err)
@@ -556,9 +576,10 @@ func searchCandidates(
 					rows.Close()
 					return nil, fmt.Errorf("scan exact-name candidate evidence: %w", err)
 				}
-				getEvidence(entityID).Names = append(getEvidence(entityID).Names, matching.NameEvidence{
+				evidence := getEvidence(entityID)
+				evidence.Names = append(evidence.Names, matching.NameEvidence{
 					NormalizedName: normalizedName,
-					Similarity:     1,
+					Similarity:     exactNameSimilarity,
 				})
 			}
 			if err := rows.Err(); err != nil {
@@ -625,4 +646,13 @@ func searchCandidates(
 		return nil, fmt.Errorf("generate match candidates: %w", err)
 	}
 	return candidates, nil
+}
+
+func addNameEvidence(evidence *matching.CandidateEvidence, name matching.NameCandidate) {
+	evidence.Names = append(evidence.Names, matching.NameEvidence{
+		NormalizedName: name.NormalizedName,
+		Similarity:     name.Similarity,
+		VariantType:    name.VariantType,
+		VariantVersion: name.VariantVersion,
+	})
 }

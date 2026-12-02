@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"reflect"
+	"sort"
 	"strings"
 	"testing"
 
@@ -53,8 +54,8 @@ func TestGenerateMatchReviewPersistsOrderedCandidateEvidence(t *testing.T) {
 	`, result.ID).Scan(&sourceRecordID, &reviewID, &algorithmVersion); err != nil {
 		t.Fatalf("read generated match review: %v", err)
 	}
-	if algorithmVersion != matching.AlgorithmVersion1 {
-		t.Fatalf("review algorithm version = %q, want %q", algorithmVersion, matching.AlgorithmVersion1)
+	if algorithmVersion != matching.AlgorithmVersion2 {
+		t.Fatalf("review algorithm version = %q, want %q", algorithmVersion, matching.AlgorithmVersion2)
 	}
 
 	rows, err := pool.Query(ctx, `
@@ -108,11 +109,14 @@ func TestGenerateMatchReviewPersistsOrderedCandidateEvidence(t *testing.T) {
 	if candidates[1].entityID != nameOnlyEntityID || candidates[1].rank != 2 {
 		t.Fatalf("second candidate = %#v, want name-only candidate ranked second", candidates[1])
 	}
+	if !reflect.DeepEqual(candidates[1].conflicts, []string{"conflicting_identifier:registry::"}) {
+		t.Fatalf("persisted conflicts = %v, want registry identifier conflict", candidates[1].conflicts)
+	}
 	if candidates[0].recommendation != "review" || candidates[1].recommendation != "review" {
 		t.Fatalf("candidate generation made an identity decision: %#v", candidates)
 	}
-	if candidates[0].algorithmVersion != matching.AlgorithmVersion1 ||
-		candidates[1].algorithmVersion != matching.AlgorithmVersion1 {
+	if candidates[0].algorithmVersion != matching.AlgorithmVersion2 ||
+		candidates[1].algorithmVersion != matching.AlgorithmVersion2 {
 		t.Fatalf("candidate algorithm versions = %#v", candidates)
 	}
 	var decisions int
@@ -126,6 +130,18 @@ func TestGenerateMatchReviewPersistsOrderedCandidateEvidence(t *testing.T) {
 	}
 	if sourceRecordID == "" {
 		t.Fatal("generated review has no source record")
+	}
+	query := matching.Query{
+		EntityType:  "person",
+		Identifiers: []matching.Identifier{{Type: " registry ", Value: " ID-42 "}},
+	}
+	historical, err := store.SearchCandidates(ctx, query, matching.Version1CandidateConfig())
+	if err != nil || len(historical) != 0 {
+		t.Fatalf("legacy search with untrimmed identifier: %v, %v", historical, err)
+	}
+	direct, err := store.SearchCandidates(ctx, query, matching.Version2CandidateConfig())
+	if err != nil || len(direct) != 1 || direct[0].EntityID != exactIdentifierEntityID {
+		t.Fatalf("search with untrimmed identifier: %v, %v", direct, err)
 	}
 }
 
@@ -182,6 +198,28 @@ func TestIngestionCandidateGenerationUsesWeakVersionedNameVariants(t *testing.T)
 	}
 	if !variantFeatureFound {
 		t.Fatalf("persisted candidate features = %#v, missing weak variant evidence", features)
+	}
+}
+
+func TestCandidateSearchRecordsOnlyComputedTrigramEvidence(t *testing.T) {
+	ctx := t.Context()
+	pool, err := Open(ctx, testPostgresConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close)
+	store := NewStore(pool)
+	name := strings.Repeat("x", 513)
+	entityID := seedMatchableEntity(t, ctx, pool, store, "Long exact name", name, "registry", "ID-long-name")
+	got, err := store.SearchCandidates(ctx, matching.Query{
+		EntityType: "person", Names: []string{name},
+	}, matching.Version2CandidateConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0].EntityID != entityID || got[0].Score != 1 ||
+		!reflect.DeepEqual(got[0].Features, []matching.ScoreComponent{{Name: "exact_name", Score: 1}}) {
+		t.Fatalf("long exact name features: %#v", got)
 	}
 }
 
@@ -315,7 +353,7 @@ func TestCandidateRecallGoldenDataset(t *testing.T) {
 				t.Fatalf("dataset identity = %s/%s, want v1/%s", dataset.DatasetVersion, dataset.Split, split)
 			}
 
-			config := matching.Version1CandidateConfig()
+			config := matching.Version2CandidateConfig()
 			positiveCount := 0
 			recallHits := map[int]int{1: 0, 2: 0, config.MaxCandidates(): 0}
 			recallMisses := map[int][]string{1: {}, 2: {}, config.MaxCandidates(): {}}
@@ -404,6 +442,79 @@ func TestCandidateRecallGoldenDataset(t *testing.T) {
 	}
 }
 
+func TestCandidateSearchUsesEffectiveVariantScoreAndCompleteShortlistEvidence(t *testing.T) {
+	ctx := t.Context()
+	pool, err := Open(ctx, testPostgresConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close)
+	store := NewStore(pool)
+	jurisdiction := "variant-shortlist"
+	const queryName = "александр гамильтон уильямс"
+	var latinName string
+	for _, variant := range matching.GenerateNameVariants(queryName, "person") {
+		if variant.Type == matching.NameVariantTransliteration {
+			latinName = variant.Value
+			break
+		}
+	}
+	if latinName == "" {
+		t.Fatal("fixture query has no transliteration")
+	}
+	config := matching.Version2CandidateConfig()
+	ids := make([]string, config.MaxCandidates()+2)
+	for index := range ids {
+		ids[index] = fmt.Sprintf("variant-%02d", index)
+	}
+	sort.Slice(ids, func(i, j int) bool {
+		return goldenEntityID(jurisdiction, ids[i]) < goldenEntityID(jurisdiction, ids[j])
+	})
+	for index, id := range ids {
+		record := goldenCandidateRecord{ID: id, Type: "person", Name: latinName}
+		if index == 0 || index == len(ids)-1 {
+			record.Name += " jr"
+		}
+		if index == len(ids)-1 {
+			record.Identifiers = []goldenCandidateID{{Namespace: "registry", Value: "ID-strong"}}
+		}
+		seedGoldenMatchCandidate(t, ctx, pool, store, record, jurisdiction)
+	}
+	query := matching.Query{
+		EntityType: "person", Jurisdiction: jurisdiction, Names: []string{queryName},
+		Identifiers: []matching.Identifier{{Type: "registry", Value: "ID-strong", Jurisdiction: jurisdiction}},
+	}
+	strongID := goldenEntityID(jurisdiction, ids[len(ids)-1])
+	tieWinnerID := goldenEntityID(jurisdiction, ids[0])
+
+	legacy, err := store.SearchCandidates(ctx, query, matching.Version1CandidateConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(legacy) != config.MaxCandidates() || legacy[0].EntityID != strongID ||
+		len(legacy[0].Features) != 1 || legacy[1].EntityID == tieWinnerID {
+		t.Fatalf("fixture did not exercise the legacy cutoff: %v", legacy[:min(2, len(legacy))])
+	}
+	current, err := store.SearchCandidates(ctx, query, config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(current) != config.MaxCandidates() || current[0].EntityID != strongID ||
+		current[1].EntityID != tieWinnerID || current[1].Score != matching.MaximumWeakNameVariantScore {
+		t.Fatalf("current top-N: %v", current[:min(2, len(current))])
+	}
+	features := current[0].Features
+	if len(features) != 2 || features[1].Name != "weak_name_variant_similarity" ||
+		features[1].VariantVersion != matching.NameVariantVersion ||
+		features[1].Score != matching.MaximumWeakNameVariantScore {
+		t.Fatalf("identifier candidate lost name evidence: %v", features)
+	}
+}
+
+func goldenEntityID(jurisdiction, recordID string) string {
+	return uuid.NewSHA1(uuid.NameSpaceOID, []byte(jurisdiction+"/"+recordID)).String()
+}
+
 func seedGoldenMatchCandidate(
 	t *testing.T,
 	ctx context.Context,
@@ -487,7 +598,7 @@ func seedGoldenMatchCandidate(
 	`, result.ID).Scan(&sourceRecordID, &reviewID, &nameClaimID); err != nil {
 		t.Fatalf("read golden candidate source record %q: %v", record.ID, err)
 	}
-	entityID, candidateID, decisionID := uuid.NewString(), uuid.NewString(), uuid.NewString()
+	entityID, candidateID, decisionID := goldenEntityID(jurisdiction, record.ID), uuid.NewString(), uuid.NewString()
 	if _, err := pool.Exec(ctx, `
 		insert into entities (id, entity_type, display_name) values ($1, $2, $3)
 	`, entityID, record.Type, record.Name); err != nil {

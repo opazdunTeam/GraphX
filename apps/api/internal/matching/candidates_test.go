@@ -111,6 +111,67 @@ func TestGenerateCandidatesUsesFullDatesAndTypeFilter(t *testing.T) {
 	}
 }
 
+func TestNormalizeCandidateQueryRejectsConflictingDateAliases(t *testing.T) {
+	query := Query{Dates: map[string]string{
+		"date_of_birth":   "2000-01-01",
+		" date_of_birth ": "2000-01-02",
+	}}
+	if _, err := NormalizeCandidateQuery(query); err == nil {
+		t.Fatal("NormalizeCandidateQuery() accepted two dates for a canonical field")
+	}
+	query.Dates[" date_of_birth "] = " 2000-01-01 "
+	got, err := NormalizeCandidateQuery(query)
+	if err != nil || !reflect.DeepEqual(got.Dates, map[string]string{"date_of_birth": "2000-01-01"}) {
+		t.Fatalf("date normalization: %v, %v", got.Dates, err)
+	}
+}
+
+func TestGenerateCandidatesDistinguishesIdentifierNamespaceDelimiters(t *testing.T) {
+	first := Identifier{Type: "a:b", Jurisdiction: "c", Value: "same"}
+	second := Identifier{Type: "a", Jurisdiction: "b:c", Value: "same"}
+	firstConflict, secondConflict := first, second
+	firstConflict.Value, secondConflict.Value = "different", "different"
+	query := Query{EntityType: "person", Identifiers: []Identifier{first, second}}
+	evidence := []CandidateEvidence{
+		{EntityID: "a", EntityType: "person", Identifiers: []Identifier{first}},
+		{EntityID: "b", EntityType: "person", Identifiers: []Identifier{first, second, firstConflict, secondConflict}},
+	}
+	got, err := GenerateCandidates(query, evidence, Version2CandidateConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 || got[0].EntityID != "b" || !reflect.DeepEqual(got[0].Features, []ScoreComponent{
+		{Name: "exact_identifier:a%3Ab:c:", Score: 1},
+		{Name: "exact_identifier:a:b%3Ac:", Score: 1},
+	}) || !reflect.DeepEqual(got[0].Conflicts, []string{
+		"conflicting_identifier:a%3Ab:c:", "conflicting_identifier:a:b%3Ac:",
+	}) {
+		t.Fatalf("identifier namespaces were conflated: %#v", got)
+	}
+}
+
+func TestGenerateCandidatesUsesStoredValuesForExactEvidence(t *testing.T) {
+	query := Query{
+		EntityType: "person", Names: []string{"example person"},
+		Identifiers: []Identifier{{Type: "registry", Value: "ID-42"}},
+		Dates:       map[string]string{"date_of_birth": "2000-01-01"},
+	}
+	evidence := []CandidateEvidence{{
+		EntityID: "entity", EntityType: "person",
+		Names:       []NameEvidence{{NormalizedName: "example person"}},
+		Identifiers: []Identifier{{Type: "registry", Value: " ID-42 "}},
+		Dates:       map[string][]string{"date_of_birth": {" 2000-01-01 "}},
+	}}
+	got, err := GenerateCandidates(query, evidence, Version2CandidateConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || !reflect.DeepEqual(got[0].Features, []ScoreComponent{{Name: "exact_name", Score: 1}}) ||
+		!reflect.DeepEqual(got[0].Conflicts, []string{"conflicting_identifier:registry::"}) {
+		t.Fatalf("stored evidence disagrees with exact search: %#v", got)
+	}
+}
+
 func TestGenerateCandidatesUsesStrictNameSimilarityThreshold(t *testing.T) {
 	query := Query{EntityType: "person", Names: []string{"query name"}}
 	threshold := float32(Version1CandidateConfig().NameSimilarityThreshold())
@@ -162,7 +223,7 @@ func TestGenerateCandidatesKeepsNameVariantsWeakAndVersioned(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GenerateCandidates() error = %v", err)
 	}
-	if len(got) != 1 || got[0].Recommendation != "review" || got[0].Score != maximumWeakNameVariantScore {
+	if len(got) != 1 || got[0].Recommendation != "review" || got[0].Score != MaximumWeakNameVariantScore {
 		t.Fatalf("variant-only candidate = %#v, want a weak review candidate", got)
 	}
 
@@ -175,7 +236,7 @@ func TestGenerateCandidatesKeepsNameVariantsWeakAndVersioned(t *testing.T) {
 			variantFeatureFound = true
 			if feature.VariantType != NameVariantTransliteration ||
 				feature.VariantVersion != NameVariantVersion ||
-				feature.Score != maximumWeakNameVariantScore {
+				feature.Score != MaximumWeakNameVariantScore {
 				t.Fatalf("variant feature = %#v", feature)
 			}
 		}

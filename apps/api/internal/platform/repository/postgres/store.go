@@ -33,6 +33,14 @@ func (s *Store) WithinTransaction(
 	ctx context.Context,
 	fn func(*Store) error,
 ) error {
+	return s.withinTransaction(ctx, pgx.TxOptions{}, fn)
+}
+
+func (s *Store) withinTransaction(
+	ctx context.Context,
+	options pgx.TxOptions,
+	fn func(*Store) error,
+) error {
 	if s.pool == nil {
 		return errors.New("nested transactions are not supported")
 	}
@@ -40,7 +48,7 @@ func (s *Store) WithinTransaction(
 		return errors.New("transaction callback is required")
 	}
 
-	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{})
+	tx, err := s.pool.BeginTx(ctx, options)
 	if err != nil {
 		return fmt.Errorf("begin transaction: %w", err)
 	}
@@ -54,4 +62,16 @@ func (s *Store) WithinTransaction(
 	}
 
 	return nil
+}
+
+func (s *Store) withinCandidateSnapshot(ctx context.Context, fn func(*Store) error) error {
+	var err error
+	for range 3 {
+		err = s.withinTransaction(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead}, fn)
+		var dbErr *pgconn.PgError
+		if !errors.As(err, &dbErr) || dbErr.Code != "40001" {
+			return err
+		}
+	}
+	return err
 }

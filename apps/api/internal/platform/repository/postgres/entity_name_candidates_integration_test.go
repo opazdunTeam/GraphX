@@ -225,6 +225,7 @@ func TestSearchNameCandidatesUsesActiveTrigramIndexAndFilters(t *testing.T) {
 		"US",
 		config.MaxCandidates(),
 		config.NameSimilarityThreshold(),
+		1.0,
 	)
 	if err != nil {
 		t.Fatalf("EXPLAIN candidate query: %v", err)
