@@ -144,7 +144,7 @@ func TestStoreApplySourceResultMaterializesAtomicallyAndDeduplicates(t *testing.
 		linkCount != 1 || runCount != 1 || recordCount != 1 || claimCount != 1 ||
 		reviewCount != 1 || candidateCount != 0 ||
 		status != "succeeded" || adapterVersion != "fixture-adapter/1" ||
-		algorithmVersion != matching.AlgorithmVersion2 {
+		algorithmVersion != matching.AlgorithmVersion3 {
 		t.Fatalf(
 			"materialized result state = inbox %d receipts %d artifacts %d links %d runs %d records %d claims %d reviews %d candidates %d status %s adapter %s matcher %s",
 			inboxCount, resultCount, artifactCount, linkCount, runCount, recordCount, claimCount,

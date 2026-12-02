@@ -188,7 +188,7 @@ func TestGenerateCandidatesUsesStrictNameSimilarityThreshold(t *testing.T) {
 				NormalizedName: "variant equal",
 				Similarity:     float64(threshold),
 				VariantType:    NameVariantTransliteration,
-				VariantVersion: NameVariantVersion,
+				VariantVersion: Version1CandidateConfig().NameVariantVersion(),
 			}},
 		},
 		{
@@ -218,7 +218,7 @@ func TestGenerateCandidatesKeepsNameVariantsWeakAndVersioned(t *testing.T) {
 				VariantVersion: NameVariantVersion,
 			}},
 		}},
-		Version1CandidateConfig(),
+		CurrentCandidateConfig(),
 	)
 	if err != nil {
 		t.Fatalf("GenerateCandidates() error = %v", err)

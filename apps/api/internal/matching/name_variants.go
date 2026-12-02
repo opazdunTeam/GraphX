@@ -1,6 +1,7 @@
 package matching
 
 import (
+	"slices"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -10,7 +11,8 @@ import (
 )
 
 const (
-	NameVariantVersion      = "graphx-name-variant/1.0.0"
+	nameVariantVersion1     = "graphx-name-variant/1.0.0"
+	NameVariantVersion      = "graphx-name-variant/1.1.0"
 	MaxNameVariantsPerName  = 32
 	MaxNameVariantsPerQuery = 32
 
@@ -28,11 +30,89 @@ type NameVariant struct {
 }
 
 func GenerateNameVariants(name, entityType string) []NameVariant {
+	return CurrentCandidateConfig().GenerateNameVariants(name, entityType)
+}
+
+func (c CandidateConfig) NameVariantVersion() string {
+	if c.algorithmVersion == AlgorithmVersion3 {
+		return NameVariantVersion
+	}
+	return nameVariantVersion1
+}
+
+func (c CandidateConfig) GenerateNameVariants(name, entityType string) []NameVariant {
+	version := c.NameVariantVersion()
+	return generateNameVariants(prepareNameVariantInput(name, version), entityType, version)
+}
+
+func (c CandidateConfig) GenerateNameVariantSets(names []string, entityType string) [][]NameVariant {
+	version := c.NameVariantVersion()
+	inputs := make([]nameVariantInput, 0, min(len(names), MaxNameVariantsPerQuery))
+	seen := make(map[nameVariantInput]struct{}, MaxNameVariantsPerQuery)
+	for _, name := range names {
+		input := prepareNameVariantInput(name, version)
+		if input.name == "" {
+			continue
+		}
+		if version == NameVariantVersion {
+			if _, duplicate := seen[input]; duplicate {
+				continue
+			}
+			seen[input] = struct{}{}
+		}
+		inputs = append(inputs, input)
+		if version == nameVariantVersion1 && len(inputs) == MaxNameVariantsPerQuery {
+			break
+		}
+	}
+	if version == NameVariantVersion {
+		slices.SortFunc(inputs, func(a, b nameVariantInput) int {
+			if order := strings.Compare(a.name, b.name); order != 0 {
+				return order
+			}
+			if a.transliterate == b.transliterate {
+				return 0
+			}
+			if a.transliterate {
+				return -1
+			}
+			return 1
+		})
+	}
+	inputs = inputs[:min(len(inputs), MaxNameVariantsPerQuery)]
+	sets := make([][]NameVariant, 0, len(inputs))
+	for _, input := range inputs {
+		sets = append(sets, generateNameVariants(input, entityType, version))
+	}
+	return sets
+}
+
+type nameVariantInput struct {
+	name          string
+	transliterate bool
+}
+
+func prepareNameVariantInput(name, version string) nameVariantInput {
+	if version == NameVariantVersion {
+		name = norm.NFC.String(strings.Join(strings.Fields(name), " "))
+	}
 	if len(name) > 512 {
-		return nil
+		return nameVariantInput{}
 	}
 	transliterationSupported := supportsNameVariantTransliteration(name)
+	if version == NameVariantVersion {
+		hasCyrillic, hasLatin := nameScripts(name)
+		transliterationSupported = transliterationSupported && hasCyrillic != hasLatin
+	}
 	name = normalizeVariantName(name)
+	if version == NameVariantVersion && len(name) > 512 {
+		return nameVariantInput{}
+	}
+	return nameVariantInput{name: name, transliterate: transliterationSupported}
+}
+
+func generateNameVariants(input nameVariantInput, entityType, version string) []NameVariant {
+	name := input.name
 	if name == "" {
 		return nil
 	}
@@ -44,7 +124,7 @@ func GenerateNameVariants(name, entityType string) []NameVariant {
 			return
 		}
 		value = normalizeVariantName(value)
-		if value == "" || value == name {
+		if value == "" || (version == NameVariantVersion && len(value) > 512) {
 			return
 		}
 		if _, exists := seen[value]; exists {
@@ -54,14 +134,14 @@ func GenerateNameVariants(name, entityType string) []NameVariant {
 		variants = append(variants, NameVariant{
 			Value:   value,
 			Type:    variantType,
-			Version: NameVariantVersion,
+			Version: version,
 		})
 	}
 	addTransliteration := func(value, variantType string) {
-		if !transliterationSupported {
+		if !input.transliterate {
 			return
 		}
-		for _, transliterated := range transliterateNameVariants(value) {
+		for _, transliterated := range transliterateNameVariants(value, version) {
 			add(transliterated, variantType)
 		}
 	}
@@ -71,14 +151,26 @@ func GenerateNameVariants(name, entityType string) []NameVariant {
 		return variants
 	}
 
-	initialVariants := nameInitialVariants(name)
+	initialVariants := nameInitialVariants(name, version)
 	for _, value := range initialVariants {
 		add(value, NameVariantInitials)
-		addTransliteration(value, NameVariantTransliteratedInitials)
+		if version == nameVariantVersion1 {
+			addTransliteration(value, NameVariantTransliteratedInitials)
+		}
 	}
-	if reordered, ok := reorderNameComponents(name); ok {
+	for _, reordered := range reorderedNameComponents(name, version) {
 		add(reordered, NameVariantComponentOrder)
 		addTransliteration(reordered, NameVariantTransliteratedComponentOrder)
+	}
+	if version == NameVariantVersion && input.transliterate {
+		for _, value := range initialVariants {
+			addTransliteration(value, NameVariantTransliteratedInitials)
+		}
+		for _, transliterated := range transliterateNameVariants(name, version) {
+			for _, value := range nameInitialVariants(transliterated, version) {
+				add(value, NameVariantTransliteratedInitials)
+			}
+		}
 	}
 	return variants
 }
@@ -113,13 +205,18 @@ func normalizeVariantName(value string) string {
 	return strings.Join(fields, " ")
 }
 
-func nameInitialVariants(name string) []string {
+func nameInitialVariants(name, version string) []string {
 	components := strings.Fields(name)
 	if len(components) < 2 || len(components) > 6 {
 		return nil
 	}
 
 	positions := [][]int{{0}, {len(components) - 1}}
+	if version == NameVariantVersion {
+		for index := 1; index < len(components)-1; index++ {
+			positions = append(positions, []int{index})
+		}
+	}
 	if len(components) >= 3 {
 		allButLast := make([]int, len(components)-1)
 		allButFirst := make([]int, len(components)-1)
@@ -173,18 +270,25 @@ func nameInitial(component string) (string, bool) {
 	return string(first) + ".", true
 }
 
-func reorderNameComponents(name string) (string, bool) {
+func reorderedNameComponents(name, version string) []string {
 	components := strings.Fields(name)
 	if len(components) < 2 || len(components) > 4 {
-		return "", false
+		return nil
 	}
-	components[0], components[len(components)-1] =
-		components[len(components)-1], components[0]
-	return strings.Join(components, " "), true
+	last := len(components) - 1
+	swapped := append([]string(nil), components...)
+	swapped[0], swapped[last] = swapped[last], swapped[0]
+	orders := []string{strings.Join(swapped, " ")}
+	if version == NameVariantVersion && len(components) > 2 {
+		orders = append(orders,
+			components[last]+" "+strings.Join(components[:last], " "),
+			strings.Join(components[1:], " ")+" "+components[0],
+		)
+	}
+	return orders
 }
 
-func transliterateNameVariants(value string) []string {
-	hasCyrillic, hasLatin := false, false
+func nameScripts(value string) (hasCyrillic, hasLatin bool) {
 	for _, character := range value {
 		switch {
 		case unicode.In(character, unicode.Cyrillic):
@@ -193,6 +297,11 @@ func transliterateNameVariants(value string) []string {
 			hasLatin = true
 		}
 	}
+	return hasCyrillic, hasLatin
+}
+
+func transliterateNameVariants(value, version string) []string {
+	hasCyrillic, hasLatin := nameScripts(value)
 	if hasCyrillic == hasLatin {
 		return nil
 	}
@@ -211,16 +320,24 @@ func transliterateNameVariants(value string) []string {
 		return variants
 	}
 	variants := make([]string, 0, 4)
-	for _, profile := range []struct {
+	profiles := []struct {
 		j, u string
 	}{
 		{j: "дж", u: "у"},
 		{j: "дж", u: "ю"},
 		{j: "ж", u: "у"},
 		{j: "ж", u: "ю"},
-	} {
-		if transliterated, ok := latinToCyrillic(value, profile.j, profile.u); ok {
+	}
+	for _, profile := range profiles {
+		if transliterated, ok := latinToCyrillic(value, profile.j, profile.u, false); ok {
 			variants = append(variants, transliterated)
+		}
+	}
+	if version == NameVariantVersion && strings.ContainsAny(value, "'\"") {
+		for _, profile := range profiles {
+			if transliterated, ok := latinToCyrillic(value, profile.j, profile.u, true); ok {
+				variants = append(variants, transliterated)
+			}
 		}
 	}
 	return variants
@@ -245,12 +362,24 @@ func cyrillicToLatin(value string, profile map[rune]string) (string, bool) {
 	return result.String(), true
 }
 
-func latinToCyrillic(value, jTransliteration, uTransliteration string) (string, bool) {
+func latinToCyrillic(value, jTransliteration, uTransliteration string, transliterateSigns bool) (string, bool) {
 	value = strings.ToLower(value)
 	var result strings.Builder
 	for index := 0; index < len(value); {
 		character := value[index]
 		if character < 'a' || character > 'z' {
+			if transliterateSigns && index > 0 && value[index-1] >= 'a' && value[index-1] <= 'z' {
+				if character == '\'' {
+					result.WriteRune('ь')
+					index++
+					continue
+				}
+				if character == '"' && index+1 < len(value) && value[index+1] >= 'a' && value[index+1] <= 'z' {
+					result.WriteRune('ъ')
+					index++
+					continue
+				}
+			}
 			r, size := utf8.DecodeRuneInString(value[index:])
 			if unicode.IsLetter(r) {
 				return "", false

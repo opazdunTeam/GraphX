@@ -244,7 +244,7 @@ func queryNameCandidates(
 			return nil, err
 		}
 		variantScoreLimit := 1.0
-		if config.AlgorithmVersion() == matching.AlgorithmVersion2 {
+		if config.AlgorithmVersion() != matching.AlgorithmVersion1 {
 			variantScoreLimit = matching.MaximumWeakNameVariantScore
 		}
 		args = append(args, variantScoreLimit)

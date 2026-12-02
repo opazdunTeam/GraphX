@@ -12,6 +12,7 @@ import (
 const (
 	AlgorithmVersion1               = "entity-resolution/1"
 	AlgorithmVersion2               = "entity-resolution/2"
+	AlgorithmVersion3               = "entity-resolution/3"
 	version1NameSimilarityThreshold = 0.3
 	version1MaxCandidates           = 50
 	MaximumWeakNameVariantScore     = 0.79
@@ -37,8 +38,15 @@ func Version2CandidateConfig() CandidateConfig {
 	return config
 }
 
+func CurrentCandidateConfig() CandidateConfig {
+	config := Version2CandidateConfig()
+	config.algorithmVersion = AlgorithmVersion3
+	return config
+}
+
 func (c CandidateConfig) Validate() error {
-	if c.algorithmVersion != AlgorithmVersion1 && c.algorithmVersion != AlgorithmVersion2 {
+	if c.algorithmVersion != AlgorithmVersion1 && c.algorithmVersion != AlgorithmVersion2 &&
+		c.algorithmVersion != AlgorithmVersion3 {
 		return fmt.Errorf("unsupported matching algorithm version %q", c.algorithmVersion)
 	}
 	if c.nameSimilarityThreshold != version1NameSimilarityThreshold {
@@ -202,7 +210,7 @@ func GenerateCandidates(
 				name.Similarity < 0 || name.Similarity > 1 {
 				return nil, fmt.Errorf("candidate %s has invalid name similarity", item.EntityID)
 			}
-			if err := validateNameVariant(name.VariantType, name.VariantVersion); err != nil {
+			if err := config.validateNameVariant(name.VariantType, name.VariantVersion); err != nil {
 				return nil, fmt.Errorf("candidate %s has invalid name variant: %w", item.EntityID, err)
 			}
 			if name.VariantType == "" {
@@ -340,7 +348,7 @@ func GenerateCandidates(
 	return candidates, nil
 }
 
-func validateNameVariant(variantType, variantVersion string) error {
+func (c CandidateConfig) validateNameVariant(variantType, variantVersion string) error {
 	if variantType == "" {
 		if variantVersion != "" {
 			return errors.New("variant version is set without a variant type")
@@ -350,7 +358,7 @@ func validateNameVariant(variantType, variantVersion string) error {
 	if nameVariantPriority(variantType) == unknownNameVariantPriority {
 		return fmt.Errorf("unsupported variant type %q", variantType)
 	}
-	if variantVersion != NameVariantVersion {
+	if variantVersion != c.NameVariantVersion() {
 		return fmt.Errorf("unsupported variant version %q", variantVersion)
 	}
 	return nil
@@ -379,7 +387,7 @@ func (c CandidateConfig) prefersNameVariant(leftType, leftVersion, rightType, ri
 	if leftType == rightType {
 		return leftVersion < rightVersion
 	}
-	if c.AlgorithmVersion() == AlgorithmVersion2 {
+	if c.AlgorithmVersion() != AlgorithmVersion1 {
 		return nameVariantPriority(leftType) < nameVariantPriority(rightType)
 	}
 	return leftType < rightType
@@ -476,7 +484,7 @@ func identifierKey(identifier Identifier) string {
 }
 
 func (c CandidateConfig) identifierNamespaceKey(identifier Identifier) string {
-	if c.AlgorithmVersion() == AlgorithmVersion2 {
+	if c.AlgorithmVersion() != AlgorithmVersion1 {
 		identifier.Type = identifierNamespaceEscaper.Replace(identifier.Type)
 		identifier.Jurisdiction = identifierNamespaceEscaper.Replace(identifier.Jurisdiction)
 		identifier.Issuer = identifierNamespaceEscaper.Replace(identifier.Issuer)

@@ -54,8 +54,8 @@ func TestGenerateMatchReviewPersistsOrderedCandidateEvidence(t *testing.T) {
 	`, result.ID).Scan(&sourceRecordID, &reviewID, &algorithmVersion); err != nil {
 		t.Fatalf("read generated match review: %v", err)
 	}
-	if algorithmVersion != matching.AlgorithmVersion2 {
-		t.Fatalf("review algorithm version = %q, want %q", algorithmVersion, matching.AlgorithmVersion2)
+	if algorithmVersion != matching.AlgorithmVersion3 {
+		t.Fatalf("review algorithm version = %q, want %q", algorithmVersion, matching.AlgorithmVersion3)
 	}
 
 	rows, err := pool.Query(ctx, `
@@ -115,8 +115,8 @@ func TestGenerateMatchReviewPersistsOrderedCandidateEvidence(t *testing.T) {
 	if candidates[0].recommendation != "review" || candidates[1].recommendation != "review" {
 		t.Fatalf("candidate generation made an identity decision: %#v", candidates)
 	}
-	if candidates[0].algorithmVersion != matching.AlgorithmVersion2 ||
-		candidates[1].algorithmVersion != matching.AlgorithmVersion2 {
+	if candidates[0].algorithmVersion != matching.AlgorithmVersion3 ||
+		candidates[1].algorithmVersion != matching.AlgorithmVersion3 {
 		t.Fatalf("candidate algorithm versions = %#v", candidates)
 	}
 	var decisions int
@@ -198,6 +198,58 @@ func TestIngestionCandidateGenerationUsesWeakVersionedNameVariants(t *testing.T)
 	}
 	if !variantFeatureFound {
 		t.Fatalf("persisted candidate features = %#v, missing weak variant evidence", features)
+	}
+}
+
+func TestIngestionUsesOriginalNameForTransliteration(t *testing.T) {
+	ctx := t.Context()
+	pool, err := Open(ctx, testPostgresConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close)
+	store := NewStore(pool)
+	entityID := seedMatchableEntity(t, ctx, pool, store,
+		"unsupported Latin name candidate", "Страссе Холдинг", "registry", "SH-42")
+
+	for _, tt := range []struct {
+		rawName, normalizedName any
+		want                    int
+	}{
+		{rawName: "Straße Holding", normalizedName: "strasse holding", want: 0},
+		{rawName: "Strasse Holding", normalizedName: "strasse holding", want: 1},
+		{rawName: "Strasse" + strings.Repeat(" ", 513) + "Holding", normalizedName: "strasse holding", want: 1},
+		{rawName: "Strasse Holding", want: 1},
+		{normalizedName: "strasse holding", want: 1},
+	} {
+		investigationID, jobID := uuid.NewString(), uuid.NewString()
+		seedRunningInvestigation(t, ctx, pool, investigationID, "Search normalized name")
+		seedSourceResultJob(t, ctx, pool, jobID, investigationID, jobID)
+		result := testSourceResultWithNameAndIdentifier(jobID, investigationID, "Strasse Holding", "", "")
+		result.Claims[0].RawValue = tt.rawName
+		result.Claims[0].NormalizedValue = tt.normalizedName
+		if _, err := store.ApplySourceResult(ctx, ingestion.DefaultResultConsumerName, result); err != nil {
+			t.Fatal(err)
+		}
+		var count, weakCount int
+		if err := pool.QueryRow(ctx, `
+			select count(candidate.id), count(candidate.id) filter (
+				where candidate.score = 0.79 and candidate.recommendation = 'review'
+					and candidate.features @> '[{"name":"weak_name_variant_similarity"}]'::jsonb
+			)
+			from processing_runs run
+			join source_records record on record.processing_run_id = run.id
+			join match_reviews review on review.source_record_id = record.id
+			left join match_candidates candidate on candidate.match_review_id = review.id
+				and candidate.entity_id = $2
+			where run.source_job_result_id = $1
+		`, result.ID, entityID).Scan(&count, &weakCount); err != nil {
+			t.Fatal(err)
+		}
+		if count != tt.want || weakCount != tt.want {
+			t.Errorf("candidate counts for raw %q normalized %q = %d total, %d weak; want %d",
+				tt.rawName, tt.normalizedName, count, weakCount, tt.want)
+		}
 	}
 }
 
@@ -353,7 +405,7 @@ func TestCandidateRecallGoldenDataset(t *testing.T) {
 				t.Fatalf("dataset identity = %s/%s, want v1/%s", dataset.DatasetVersion, dataset.Split, split)
 			}
 
-			config := matching.Version2CandidateConfig()
+			config := matching.CurrentCandidateConfig()
 			positiveCount := 0
 			recallHits := map[int]int{1: 0, 2: 0, config.MaxCandidates(): 0}
 			recallMisses := map[int][]string{1: {}, 2: {}, config.MaxCandidates(): {}}
@@ -431,7 +483,7 @@ func TestCandidateRecallGoldenDataset(t *testing.T) {
 			for _, limit := range []int{1, 2, config.MaxCandidates()} {
 				t.Logf("dataset=%s split=%s normalization=%s matcher=%s name_variants=%s variant_limit=%d name_threshold=%.1f top_n=%d recall@%d=%d/%d misses=%v",
 					dataset.DatasetVersion, dataset.Split, investigations.SubjectNameNormalizationVersion, config.AlgorithmVersion(),
-					matching.NameVariantVersion, matching.MaxNameVariantsPerQuery,
+					config.NameVariantVersion(), matching.MaxNameVariantsPerQuery,
 					config.NameSimilarityThreshold(), config.MaxCandidates(), limit,
 					recallHits[limit], positiveCount, recallMisses[limit])
 			}
@@ -462,7 +514,7 @@ func TestCandidateSearchUsesEffectiveVariantScoreAndCompleteShortlistEvidence(t 
 	if latinName == "" {
 		t.Fatal("fixture query has no transliteration")
 	}
-	config := matching.Version2CandidateConfig()
+	config := matching.CurrentCandidateConfig()
 	ids := make([]string, config.MaxCandidates()+2)
 	for index := range ids {
 		ids[index] = fmt.Sprintf("variant-%02d", index)
