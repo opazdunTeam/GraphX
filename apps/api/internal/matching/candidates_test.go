@@ -132,6 +132,67 @@ func TestGenerateCandidatesUsesStrictNameSimilarityThreshold(t *testing.T) {
 	}
 }
 
+func TestGenerateCandidatesKeepsNameVariantsWeakAndVersioned(t *testing.T) {
+	got, err := GenerateCandidates(
+		Query{EntityType: "person", Names: []string{"ада лавлейс"}},
+		[]CandidateEvidence{{
+			EntityID:   "variant-only",
+			EntityType: "person",
+			Names: []NameEvidence{{
+				NormalizedName: "ada lovelace",
+				Similarity:     1,
+				VariantType:    NameVariantTransliteration,
+				VariantVersion: NameVariantVersion,
+			}},
+		}},
+		Version1CandidateConfig(),
+	)
+	if err != nil {
+		t.Fatalf("GenerateCandidates() error = %v", err)
+	}
+	if len(got) != 1 || got[0].Recommendation != "review" || got[0].Score != maximumWeakNameVariantScore {
+		t.Fatalf("variant-only candidate = %#v, want a weak review candidate", got)
+	}
+
+	variantFeatureFound := false
+	for _, feature := range got[0].Features {
+		if feature.Name == "exact_name" {
+			t.Fatal("variant-only match was treated as an exact name")
+		}
+		if feature.Name == "weak_name_variant_similarity" {
+			variantFeatureFound = true
+			if feature.VariantType != NameVariantTransliteration ||
+				feature.VariantVersion != NameVariantVersion ||
+				feature.Score != maximumWeakNameVariantScore {
+				t.Fatalf("variant feature = %#v", feature)
+			}
+		}
+	}
+	if !variantFeatureFound {
+		t.Fatalf("candidate features = %#v, missing weak variant evidence", got[0].Features)
+	}
+}
+
+func TestGenerateCandidatesRejectsUnknownNameVariantVersion(t *testing.T) {
+	_, err := GenerateCandidates(
+		Query{EntityType: "person", Names: []string{"иванов"}},
+		[]CandidateEvidence{{
+			EntityID:   "unknown-variant",
+			EntityType: "person",
+			Names: []NameEvidence{{
+				NormalizedName: "ivanov",
+				Similarity:     1,
+				VariantType:    NameVariantTransliteration,
+				VariantVersion: "graphx-name-variant/0.0.0",
+			}},
+		}},
+		Version1CandidateConfig(),
+	)
+	if err == nil {
+		t.Fatal("GenerateCandidates() accepted an unknown name variant version")
+	}
+}
+
 func TestGenerateCandidatesEnforcesTopN(t *testing.T) {
 	query := Query{EntityType: "person", Names: []string{"same"}}
 	evidence := make([]CandidateEvidence, 0, 60)

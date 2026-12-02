@@ -13,11 +13,13 @@ import (
 
 const nameCandidatesQuery = `
 	with query_names as materialized (
-		select distinct query_name
-		from unnest($1::text[]) as input(query_name)
+		select distinct query_name, variant_type, variant_version
+		from unnest($1::text[], $2::text[], $3::text[])
+			as input(query_name, variant_type, variant_version)
 		where btrim(query_name) <> '' and length(query_name) <= 512
 	), matching_names as materialized (
-		select query_names.query_name, name.entity_id, name.normalized_name,
+		select query_names.query_name, query_names.variant_type, query_names.variant_version,
+			name.entity_id, name.normalized_name,
 			similarity(name.normalized_name, query_names.query_name) as similarity_score
 		from query_names
 		cross join lateral (
@@ -25,52 +27,73 @@ const nameCandidatesQuery = `
 			from entity_names name
 			where name.active
 				and name.normalized_name % query_names.query_name
-				and similarity(name.normalized_name, query_names.query_name) > $5::real
+				and similarity(name.normalized_name, query_names.query_name) > $7::real
 		) name
 	), ranked_names as (
-		select matching_names.query_name, matching_names.entity_id,
+		select matching_names.query_name, matching_names.variant_type,
+			matching_names.variant_version, matching_names.entity_id,
 			matching_names.normalized_name, matching_names.similarity_score,
 			row_number() over (
-				partition by matching_names.query_name, matching_names.entity_id
+				partition by matching_names.query_name, matching_names.variant_type,
+					matching_names.variant_version, matching_names.entity_id
 				order by matching_names.similarity_score desc, matching_names.normalized_name
 			) as name_rank
 		from matching_names
 		join entities entity on entity.id = matching_names.entity_id
 		where entity.status = 'active'
-			and entity.entity_type = $2
+			and entity.entity_type = $4
 			and (
-				$3 = ''
+				$5 = ''
 				or exists (
 					select 1
 					from entity_identifiers identifier
 					where identifier.entity_id = entity.id
 						and identifier.active
-						and identifier.jurisdiction = $3
+						and identifier.jurisdiction = $5
 				)
 			)
 	), top_name_matches as (
-		select ranked_names.query_name, ranked_names.entity_id,
+		select ranked_names.query_name, ranked_names.variant_type,
+			ranked_names.variant_version, ranked_names.entity_id,
 			ranked_names.normalized_name, ranked_names.similarity_score,
 			row_number() over (
-				partition by ranked_names.query_name
+				partition by ranked_names.query_name, ranked_names.variant_type,
+					ranked_names.variant_version
 				order by ranked_names.similarity_score desc, ranked_names.entity_id
 			) as candidate_rank
 		from ranked_names
 		where ranked_names.name_rank = 1
 	), name_matches as (
-		select query_name, entity_id, normalized_name, similarity_score
-		from top_name_matches
-		where candidate_rank <= $4
-	), best_entity_names as (
-		select distinct on (entity_id)
+		select query_name, variant_type, variant_version,
 			entity_id, normalized_name, similarity_score
+		from top_name_matches
+		where candidate_rank <= $6
+	), best_entity_names as (
+		select distinct on (entity_id, (variant_type <> ''))
+			entity_id, normalized_name, similarity_score, variant_type, variant_version
 		from name_matches
-		order by entity_id, similarity_score desc, normalized_name
+		order by entity_id, (variant_type <> ''), similarity_score desc,
+			case variant_type
+				when 'transliteration' then 0
+				when 'initials' then 1
+				when 'transliterated_initials' then 2
+				when 'component_order' then 3
+				when 'transliterated_component_order' then 4
+				else 5
+			end, variant_version, normalized_name
+	), ranked_entity_names as (
+		select entity_id, normalized_name, similarity_score, variant_type, variant_version,
+			row_number() over (
+				partition by (variant_type = '')
+				order by similarity_score desc, entity_id, variant_type, normalized_name
+			) as candidate_rank
+		from best_entity_names
 	)
-	select entity_id, normalized_name, similarity_score
-	from best_entity_names
-	order by similarity_score desc, entity_id
-	limit $4
+	select entity_id, normalized_name, similarity_score, variant_type, variant_version
+	from ranked_entity_names
+	where candidate_rank <= $6
+	order by similarity_score desc, entity_id, (variant_type = '') desc, variant_type
+	limit $6 * 2
 `
 
 func (s *Store) SearchNameCandidates(
@@ -122,25 +145,62 @@ func searchNameCandidatesForNames(
 	entityType, jurisdiction string,
 	config matching.CandidateConfig,
 ) ([]matching.NameCandidate, error) {
+	terms := make([]nameSearchTerm, 0, len(names))
+	for _, name := range names {
+		terms = append(terms, nameSearchTerm{value: name})
+	}
+	return searchNameCandidatesForTerms(ctx, db, terms, entityType, jurisdiction, config)
+}
+
+type nameSearchTerm struct {
+	value          string
+	variantType    string
+	variantVersion string
+}
+
+func searchNameCandidatesForTerms(
+	ctx context.Context,
+	db DBTX,
+	terms []nameSearchTerm,
+	entityType, jurisdiction string,
+	config matching.CandidateConfig,
+) ([]matching.NameCandidate, error) {
 	if entityType != "person" && entityType != "organization" {
 		return nil, errors.New("entity type must be person or organization")
 	}
 	if err := config.Validate(); err != nil {
 		return nil, fmt.Errorf("invalid matching candidate configuration: %w", err)
 	}
-	normalizedNames := make([]string, 0, len(names))
-	for _, name := range names {
-		name = strings.TrimSpace(name)
-		if name == "" || len(name) > 512 {
+	normalizedTerms := make([]nameSearchTerm, 0, len(terms))
+	for _, term := range terms {
+		term.value = strings.TrimSpace(term.value)
+		if term.value == "" || len(term.value) > 512 {
 			continue
 		}
-		normalizedNames = append(normalizedNames, name)
+		normalizedTerms = append(normalizedTerms, term)
 	}
-	if len(normalizedNames) == 0 {
+	if len(normalizedTerms) == 0 {
 		return []matching.NameCandidate{}, nil
 	}
-	sort.Strings(normalizedNames)
-	normalizedNames = compactCandidateNames(normalizedNames)
+	sort.Slice(normalizedTerms, func(i, j int) bool {
+		left, right := normalizedTerms[i], normalizedTerms[j]
+		if left.value != right.value {
+			return left.value < right.value
+		}
+		if left.variantType != right.variantType {
+			return left.variantType < right.variantType
+		}
+		return left.variantVersion < right.variantVersion
+	})
+	normalizedTerms = compactNameSearchTerms(normalizedTerms)
+	queryNames := make([]string, len(normalizedTerms))
+	variantTypes := make([]string, len(normalizedTerms))
+	variantVersions := make([]string, len(normalizedTerms))
+	for index, term := range normalizedTerms {
+		queryNames[index] = term.value
+		variantTypes[index] = term.variantType
+		variantVersions[index] = term.variantVersion
+	}
 
 	threshold := strconv.FormatFloat(config.NameSimilarityThreshold(), 'f', -1, 64)
 	if err := setNameSimilarityThreshold(ctx, db, threshold); err != nil {
@@ -149,7 +209,9 @@ func searchNameCandidatesForNames(
 	rows, err := db.Query(
 		ctx,
 		nameCandidatesQuery,
-		normalizedNames,
+		queryNames,
+		variantTypes,
+		variantVersions,
 		entityType,
 		strings.TrimSpace(jurisdiction),
 		config.MaxCandidates(),
@@ -167,6 +229,8 @@ func searchNameCandidatesForNames(
 			&candidate.EntityID,
 			&candidate.NormalizedName,
 			&candidate.Similarity,
+			&candidate.VariantType,
+			&candidate.VariantVersion,
 		); err != nil {
 			return nil, fmt.Errorf("scan entity name candidate: %w", err)
 		}
@@ -177,6 +241,20 @@ func searchNameCandidatesForNames(
 		return nil, fmt.Errorf("iterate entity name candidates: %w", err)
 	}
 	return candidates, nil
+}
+
+func compactNameSearchTerms(terms []nameSearchTerm) []nameSearchTerm {
+	if len(terms) < 2 {
+		return terms
+	}
+	compacted := terms[:1]
+	for _, term := range terms[1:] {
+		last := compacted[len(compacted)-1]
+		if term != last {
+			compacted = append(compacted, term)
+		}
+	}
+	return compacted
 }
 
 func setNameSimilarityThreshold(ctx context.Context, db DBTX, threshold string) error {

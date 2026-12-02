@@ -129,6 +129,62 @@ func TestGenerateMatchReviewPersistsOrderedCandidateEvidence(t *testing.T) {
 	}
 }
 
+func TestIngestionCandidateGenerationUsesWeakVersionedNameVariants(t *testing.T) {
+	ctx := t.Context()
+	pool, err := Open(ctx, testPostgresConfig())
+	if err != nil {
+		t.Fatalf("Open() error = %v", err)
+	}
+	t.Cleanup(pool.Close)
+	store := NewStore(pool)
+
+	entityID := seedMatchableEntity(t, ctx, pool, store,
+		"latin transliteration candidate", "Ivanov Ivan", "registry", "IV-42")
+	investigationID, jobID := uuid.NewString(), uuid.NewString()
+	seedRunningInvestigation(t, ctx, pool, investigationID, "Search name variants")
+	seedSourceResultJob(t, ctx, pool, jobID, investigationID, jobID)
+	result := testSourceResultWithNameAndIdentifier(jobID, investigationID, "Иванов Иван", "", "")
+	if _, err := store.ApplySourceResult(ctx, ingestion.DefaultResultConsumerName, result); err != nil {
+		t.Fatalf("ApplySourceResult() error = %v", err)
+	}
+
+	var score float64
+	var featuresJSON, recommendation string
+	if err := pool.QueryRow(ctx, `
+		select candidate.score, candidate.features::text, candidate.recommendation
+		from processing_runs run
+		join source_records record on record.processing_run_id = run.id
+		join match_reviews review on review.source_record_id = record.id
+		join match_candidates candidate on candidate.match_review_id = review.id
+		where run.source_job_result_id = $1 and candidate.entity_id = $2
+	`, result.ID, entityID).Scan(&score, &featuresJSON, &recommendation); err != nil {
+		t.Fatalf("read transliteration candidate: %v", err)
+	}
+	var features []matching.ScoreComponent
+	if err := json.Unmarshal([]byte(featuresJSON), &features); err != nil {
+		t.Fatalf("decode variant candidate features: %v", err)
+	}
+	if score > 0.79 || recommendation != "review" {
+		t.Fatalf("variant candidate score/recommendation = %v/%q, want weak review", score, recommendation)
+	}
+	var variantFeatureFound bool
+	for _, feature := range features {
+		if feature.Name == "exact_name" {
+			t.Fatal("transliterated name was recorded as an exact-name match")
+		}
+		if feature.Name == "weak_name_variant_similarity" {
+			variantFeatureFound = true
+			if feature.VariantType != matching.NameVariantTransliteration ||
+				feature.VariantVersion != matching.NameVariantVersion {
+				t.Fatalf("persisted variant feature = %#v", feature)
+			}
+		}
+	}
+	if !variantFeatureFound {
+		t.Fatalf("persisted candidate features = %#v, missing weak variant evidence", features)
+	}
+}
+
 func seedMatchableEntity(
 	t *testing.T,
 	ctx context.Context,
@@ -335,8 +391,9 @@ func TestCandidateRecallGoldenDataset(t *testing.T) {
 				}
 			}
 			for _, limit := range []int{1, 2, config.MaxCandidates()} {
-				t.Logf("dataset=%s split=%s normalization=graphx-subject-name/1.0.0 matcher=%s name_threshold=%.1f top_n=%d recall@%d=%d/%d misses=%v",
+				t.Logf("dataset=%s split=%s normalization=graphx-subject-name/1.0.0 matcher=%s name_variants=%s variant_limit=%d name_threshold=%.1f top_n=%d recall@%d=%d/%d misses=%v",
 					dataset.DatasetVersion, dataset.Split, config.AlgorithmVersion(),
+					matching.NameVariantVersion, matching.MaxNameVariantsPerQuery,
 					config.NameSimilarityThreshold(), config.MaxCandidates(), limit,
 					recallHits[limit], positiveCount, recallMisses[limit])
 			}
