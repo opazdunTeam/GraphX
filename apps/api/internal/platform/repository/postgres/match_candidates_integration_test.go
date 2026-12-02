@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
 	"reflect"
 	"sort"
 	"strings"
@@ -16,6 +17,7 @@ import (
 	"github.com/opazdunTeam/GraphX/apps/api/internal/ingestion"
 	"github.com/opazdunTeam/GraphX/apps/api/internal/investigations"
 	"github.com/opazdunTeam/GraphX/apps/api/internal/matching"
+	"github.com/opazdunTeam/GraphX/apps/api/internal/platform/rabbitmq"
 )
 
 func TestGenerateMatchReviewPersistsOrderedCandidateEvidence(t *testing.T) {
@@ -201,14 +203,22 @@ func TestIngestionCandidateGenerationUsesWeakVersionedNameVariants(t *testing.T)
 	}
 }
 
-func TestIngestionPersistsAutoLinkRecommendationWithoutResolvingReview(t *testing.T) {
+func TestIngestionAppliesEligibleAutomaticReviewDecision(t *testing.T) {
 	ctx := t.Context()
 	pool, err := Open(ctx, testPostgresConfig())
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(pool.Close)
-	store := NewStore(pool)
+	registry, err := rabbitmq.NewSchemaRegistry(filepath.Join("..", "..", "..", "..", "..", "..", "contracts", "schemas"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	factory, err := rabbitmq.NewSourceCollectOutboxFactory(registry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := NewStore(pool).WithEnrichmentFactory(factory)
 
 	const name, date = "Carol Graphx", "1966-04-02"
 	entityID := seedGoldenMatchCandidate(t, ctx, pool, store, goldenCandidateRecord{
@@ -268,7 +278,7 @@ func TestIngestionPersistsAutoLinkRecommendationWithoutResolvingReview(t *testin
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			investigationID, jobID := uuid.NewString(), uuid.NewString()
-			seedRunningInvestigation(t, ctx, pool, investigationID, "Automatic match recommendation")
+			seedDecisionTestInvestigation(t, ctx, pool, investigationID, "Automatic match recommendation")
 			seedSourceResultJob(t, ctx, pool, jobID, investigationID, jobID)
 			result := testSourceResultWithNameAndIdentifier(jobID, investigationID, name, "", "")
 			if tt.rawName != nil || tt.normalizedName != nil {
@@ -325,7 +335,12 @@ func TestIngestionPersistsAutoLinkRecommendationWithoutResolvingReview(t *testin
 				t.Fatal(err)
 			}
 			hasStrongName := strings.Contains(features, matching.ExactFullNameAndBirthDate)
-			if status != "open" || recommendation != tt.recommendation || decisions != 0 || links != 0 ||
+			wantStatus, wantDecisions, wantLinks := "open", 0, 0
+			if tt.recommendation == matching.RecommendationAutoLink {
+				wantStatus, wantDecisions, wantLinks = "decided", 1, 1
+			}
+			if status != wantStatus || recommendation != tt.recommendation ||
+				decisions != wantDecisions || links != wantLinks ||
 				conflicts != tt.conflicts || hasStrongName == tt.noStrongName ||
 				(tt.wantVariant && !strings.Contains(features, "weak_name_variant_similarity")) {
 				t.Fatalf("unexpected review status=%s recommendation=%s features=%s conflicts=%s decisions=%d links=%d",

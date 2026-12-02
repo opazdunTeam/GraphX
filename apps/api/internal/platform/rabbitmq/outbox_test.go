@@ -65,6 +65,53 @@ func TestSourceCollectOutboxFactoryProducesValidatedCommand(t *testing.T) {
 	}
 }
 
+func TestSourceCollectOutboxFactoryPreparesEnrichmentCommand(t *testing.T) {
+	registry, _ := sourceCollectRequestedFixture(t)
+	factory, err := NewSourceCollectOutboxFactory(registry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 11, 26, 6, 0, 0, 0, time.UTC)
+	name := "Ada Lovelace"
+	command := investigations.EnrichmentCommand{
+		InvestigationID: "10000000-0000-4000-8000-000000000091",
+		JobID:           "20000000-0000-4000-8000-000000000091",
+		OutboxID:        "30000000-0000-4000-8000-000000000091",
+		RootCommandID:   "40000000-0000-4000-8000-000000000091",
+		CausationID:     "50000000-0000-4000-8000-000000000091",
+		SourceCode:      "fixture",
+		Subject: investigations.Subject{
+			Type:        "person",
+			Name:        &name,
+			Identifiers: map[string]string{"registry": "123"},
+		},
+		Limits: investigations.Limits{EntityLimit: 50},
+		Now:    now,
+	}
+	message, err := factory.PrepareEnrichment(command)
+	if err != nil {
+		t.Fatalf("PrepareEnrichment() error = %v", err)
+	}
+	validated, err := registry.ValidateMessage([]byte(message.JSONPayload()))
+	if err != nil {
+		t.Fatalf("enrichment payload is not contract-valid: %v", err)
+	}
+	envelope, err := Decode[SourceCollectRequestedPayload](validated, SourceCollectRequestedType)
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := envelope.Payload
+	if payload.Purpose != "enrichment" || payload.Operation != SourceSearchSubjectOperation ||
+		payload.Source != "fixture" || payload.Query.Name == nil || *payload.Query.Name != name ||
+		payload.Query.Identifiers["registry"] != "123" ||
+		envelope.RootCommandID != command.RootCommandID ||
+		envelope.CausationID == nil || *envelope.CausationID != command.CausationID ||
+		envelope.CorrelationID != command.InvestigationID ||
+		payload.Limits.MaxRecords != 50 || message.AggregateID() != command.JobID {
+		t.Fatalf("unexpected enrichment command: %#v", envelope)
+	}
+}
+
 func TestSourceCollectOutboxFactoryPrepareRetryPreservesRootAndChangesAttemptIdentity(t *testing.T) {
 	registry, envelope := sourceCollectRequestedFixture(t)
 	factory, err := NewSourceCollectOutboxFactory(registry)

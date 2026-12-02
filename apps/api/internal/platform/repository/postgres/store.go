@@ -8,6 +8,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/opazdunTeam/GraphX/apps/api/internal/investigations"
 )
 
 type DBTX interface {
@@ -17,16 +18,26 @@ type DBTX interface {
 }
 
 type Store struct {
-	db   DBTX
-	pool *pgxpool.Pool
+	db                DBTX
+	pool              *pgxpool.Pool
+	enrichmentFactory investigations.EnrichmentFactory
 }
 
 func NewStore(pool *pgxpool.Pool) *Store {
 	return &Store{db: pool, pool: pool}
 }
 
-func newTransactionalStore(tx pgx.Tx) *Store {
-	return &Store{db: tx}
+func (s *Store) WithEnrichmentFactory(factory investigations.EnrichmentFactory) *Store {
+	s.enrichmentFactory = factory
+	return s
+}
+
+func newTransactionalStore(tx pgx.Tx, factories ...investigations.EnrichmentFactory) *Store {
+	var factory investigations.EnrichmentFactory
+	if len(factories) > 0 {
+		factory = factories[0]
+	}
+	return &Store{db: tx, enrichmentFactory: factory}
 }
 
 func (s *Store) WithinTransaction(
@@ -54,7 +65,7 @@ func (s *Store) withinTransaction(
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	if err := fn(newTransactionalStore(tx)); err != nil {
+	if err := fn(newTransactionalStore(tx, s.enrichmentFactory)); err != nil {
 		return err
 	}
 	if err := tx.Commit(ctx); err != nil {

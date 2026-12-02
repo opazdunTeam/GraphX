@@ -198,7 +198,7 @@ func (s *Store) GenerateMatchReview(
 	var reviewID string
 	err := s.withinCandidateSnapshot(ctx, func(txStore *Store) error {
 		var err error
-		reviewID, err = txStore.createMatchReview(ctx, sourceRecordID, config)
+		reviewID, err = txStore.createMatchReview(ctx, sourceRecordID, config, false)
 		return err
 	})
 	if err != nil {
@@ -211,6 +211,7 @@ func (s *Store) createMatchReview(
 	ctx context.Context,
 	sourceRecordID string,
 	config matching.CandidateConfig,
+	applyAutomaticDecision bool,
 ) (string, error) {
 	query, names, supported, err := loadMatchingQuery(ctx, s.db, sourceRecordID, config)
 	if err != nil {
@@ -231,6 +232,7 @@ func (s *Store) createMatchReview(
 	`, reviewID, sourceRecordID, config.AlgorithmVersion()); err != nil {
 		return "", fmt.Errorf("insert match review: %w", err)
 	}
+	candidateIDs := make(map[string]string, len(candidates))
 	for rank, candidate := range candidates {
 		features, err := json.Marshal(candidate.Features)
 		if err != nil {
@@ -240,15 +242,30 @@ func (s *Store) createMatchReview(
 		if err != nil {
 			return "", fmt.Errorf("encode match candidate conflicts: %w", err)
 		}
+		candidateID := uuid.NewString()
 		if _, err := s.db.Exec(ctx, `
 			insert into match_candidates (
 				id, match_review_id, candidate_set_version, entity_id,
 				candidate_rank, score, features, conflicts, recommendation, algorithm_version
 			) values ($1, $2, 1, $3, $4, $5, $6::jsonb, $7::jsonb, $8, $9)
-		`, uuid.NewString(), reviewID, candidate.EntityID, rank+1, candidate.Score,
+		`, candidateID, reviewID, candidate.EntityID, rank+1, candidate.Score,
 			string(features), string(conflicts), candidate.Recommendation,
 			candidate.AlgorithmVersion); err != nil {
 			return "", fmt.Errorf("insert match candidate: %w", err)
+		}
+		candidateIDs[candidate.EntityID] = candidateID
+	}
+	if applyAutomaticDecision {
+		selectedEntityID := matching.SelectAutomaticCandidate(candidates, config)
+		if selectedEntityID != "" {
+			if err := s.applyAutomaticReviewDecision(
+				ctx,
+				reviewID,
+				candidateIDs[selectedEntityID],
+				selectedEntityID,
+			); err != nil {
+				return "", err
+			}
 		}
 	}
 	return reviewID, nil

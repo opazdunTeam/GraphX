@@ -478,6 +478,7 @@ func (s *Store) insertSourceResultProcessing(
 			ctx,
 			recordIDs[localRef],
 			matching.CurrentCandidateConfig(),
+			true,
 		); err != nil {
 			return fmt.Errorf("generate source record match review: %w", err)
 		}
