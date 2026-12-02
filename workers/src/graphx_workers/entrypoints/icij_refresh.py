@@ -1,19 +1,16 @@
 """Fetch and atomically activate an ICIJ bulk snapshot outside the worker job path."""
 
 import argparse
-import math
 import sqlite3
 import sys
 from collections.abc import Generator
 from contextlib import closing
-from datetime import UTC, datetime
-from email.utils import parsedate_to_datetime
 from http.client import HTTPException
 from queue import Empty, Full, Queue
 from threading import Event, Thread
 from time import monotonic
 from urllib.error import HTTPError, URLError
-from urllib.request import HTTPRedirectHandler, Request, build_opener
+from urllib.request import Request, build_opener
 
 from graphx_workers.config import WorkerSettings
 from graphx_workers.sdk import (
@@ -23,6 +20,7 @@ from graphx_workers.sdk import (
     RateLimitedError,
     TransientAdapterError,
 )
+from graphx_workers.sources.icij.http import NoRedirects, parse_retry_after
 from graphx_workers.sources.icij.snapshot import (
     ARCHIVE_URL,
     CHUNK_BYTES,
@@ -32,11 +30,6 @@ from graphx_workers.sources.icij.snapshot import (
 
 _IO_TIMEOUT = 15
 _DOWNLOAD_TIMEOUT = 180
-
-
-class _NoRedirects(HTTPRedirectHandler):
-    def redirect_request(self, *args: object, **kwargs: object) -> None:
-        return None
 
 
 def _download(max_bytes: int) -> Generator[bytes]:
@@ -88,7 +81,7 @@ def _download(max_bytes: int) -> Generator[bytes]:
 def _read_download(max_bytes: int) -> Generator[bytes]:
     request = Request(ARCHIVE_URL, headers={"Accept": "application/zip"})
     try:
-        with build_opener(_NoRedirects()).open(request, timeout=_IO_TIMEOUT) as response:
+        with build_opener(NoRedirects()).open(request, timeout=_IO_TIMEOUT) as response:
             if response.status != 200 or response.headers.get_content_type() != "application/zip":
                 raise SnapshotFormatError("ICIJ download did not return a ZIP")
             declared = response.headers.get("Content-Length")
@@ -115,7 +108,7 @@ def _read_download(max_bytes: int) -> Generator[bytes]:
                 raise RateLimitedError(
                     ErrorCode.SOURCE_RATE_LIMITED,
                     "ICIJ download was rate limited",
-                    retry_after_seconds=_retry_after(error.headers.get("Retry-After")),
+                    retry_after_seconds=parse_retry_after(error.headers.get("Retry-After")),
                 ) from None
             if error.code in (408, 504):
                 raise _timeout() from None
@@ -140,21 +133,6 @@ def _read_download(max_bytes: int) -> Generator[bytes]:
 
 def _timeout() -> TransientAdapterError:
     return TransientAdapterError(ErrorCode.SOURCE_TIMEOUT, "ICIJ download timed out")
-
-
-def _retry_after(value: str | None) -> int | None:
-    if value is None:
-        return None
-    value = value.strip()
-    try:
-        if value.isascii() and value.isdecimal():
-            return max(1, int(value))
-        date = parsedate_to_datetime(value)
-        if date.tzinfo is not None:
-            return max(1, math.ceil((date - datetime.now(UTC)).total_seconds()))
-    except TypeError, ValueError, OverflowError:
-        pass
-    return None
 
 
 def main() -> int:

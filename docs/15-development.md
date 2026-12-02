@@ -193,6 +193,16 @@ ICIJ и синтетическим ZIP. Проверка проходит от �
 проверяет `not_found`, восстановление после недоступности снимка через новую попытку и доставку
 результата с неверным digest в event DLQ. Ручное обновление официального снимка запускается отдельно.
 
+## Live smoke источников
+
+При подключении источника добавьте синтетические fixture/parser/mapper tests в обычный `pytest`. Для ICIJ отдельная проверка внешней доступности запускается через workflow **Live source smoke** или из каталога `workers`:
+
+```text
+uv run --locked --no-dev python -m graphx_workers.entrypoints.icij_smoke
+```
+
+Команда печатает JSON с диагностикой и возвращает код 1 при сбое. Планировщик GitHub запускает workflow с ветки по умолчанию. [Эксплуатация проверки](14-quality-security-operations.md#состояние-внешних-источников).
+
 ## Обязательный CI
 
 Обычный pull request запускает `.github/workflows/ci.yml`. Jobs `Go`, `Python`, `Web` и `PostgreSQL` независимы и выполняются параллельно; workflow не использует path-фильтры, credentials внешних источников, live source smoke или deployment.
