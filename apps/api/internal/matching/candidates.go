@@ -51,6 +51,10 @@ func (c CandidateConfig) NameSimilarityThreshold() float64 {
 	return c.nameSimilarityThreshold
 }
 
+func (c CandidateConfig) exceedsNameSimilarityThreshold(score float64) bool {
+	return float32(score) > float32(c.nameSimilarityThreshold)
+}
+
 func (c CandidateConfig) MaxCandidates() int {
 	return c.maxCandidates
 }
@@ -190,7 +194,7 @@ func GenerateCandidates(
 			}
 		}
 		variantScore := 0.0
-		if bestVariantSimilarity > config.NameSimilarityThreshold() {
+		if config.exceedsNameSimilarityThreshold(bestVariantSimilarity) {
 			variantScore = math.Min(bestVariantSimilarity, maximumWeakNameVariantScore)
 		} else {
 			bestVariantSimilarity = 0
@@ -236,7 +240,7 @@ func GenerateCandidates(
 		conflicts = compactStrings(conflicts)
 
 		if len(matchedIdentifiers) == 0 && !exactName &&
-			bestSimilarity <= config.NameSimilarityThreshold() && len(matchingDates) == 0 {
+			!config.exceedsNameSimilarityThreshold(bestSimilarity) && len(matchingDates) == 0 {
 			continue
 		}
 

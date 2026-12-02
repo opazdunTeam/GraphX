@@ -16,7 +16,7 @@ const nameCandidatesQuery = `
 		select distinct query_name, variant_type, variant_version
 		from unnest($1::text[], $2::text[], $3::text[])
 			as input(query_name, variant_type, variant_version)
-		where btrim(query_name) <> '' and length(query_name) <= 512
+		where btrim(query_name) <> '' and octet_length(query_name) <= 512
 	), matching_names as materialized (
 		select query_names.query_name, query_names.variant_type, query_names.variant_version,
 			name.entity_id, name.normalized_name,

@@ -27,7 +27,51 @@
 
 На MVP достаточно PostgreSQL и `pg_trgm`. Для актуальных имён используется частичный GIN-индекс `entity_names.normalized_name`, содержащий только строки с `active = true`; выбор индекса проверяется интеграционным `EXPLAIN ANALYZE` на контролируемом наборе без отключения обычного выбора плана. Полные даты ищутся по частичному индексу `claims(predicate, normalized_value #>> '{}')`, который содержит только строковые claims `date_of_birth` и `registration_date`. Поиск применяет фильтры типа entity и, если задана, юрисдикции по активным идентификаторам; из каждой entity используется наиболее похожий вариант имени. Точное совпадение нормализованного идентификатора добавляется в набор раньше точных и trigram совпадений имени. Для person/organization также добавляется кандидат с совпавшей полной датой рождения/регистрации, если запись уже связана с entity. Каждый блок поиска ограничен top-N, затем кандидаты объединяются, повторно ранжируются и ограничиваются общим top-N.
 
-Порог имени и максимальный размер списка кандидатов входят в версионируемую конфигурацию генератора. Для начальной конфигурации `entity-resolution/1` порог равен `0.3`, а top-N равен 50 кандидатам. В PostgreSQL оператор `%` включает строки, у которых similarity строго выше порога. Изменение параметров или порядка сортировки требует новой версии конфигурации.
+Порог имени и максимальный размер списка кандидатов входят в версионируемую конфигурацию генератора. Для начальной конфигурации `entity-resolution/1` порог равен `0.3`, а top-N равен 50 кандидатам. Оператор `%` выбирает строки через индекс, а отдельное условие `similarity(...) > threshold::real` исключает равенство порогу. В Go при сравнении с порогом используется та же точность `float32`. Trigram-блок обрабатывает непустые поисковые варианты длиной до 512 байт UTF-8. Изменение параметров или порядка сортировки требует новой версии конфигурации.
+
+Для выбора индекса одинаковый запрос с порогом `0.3`, фильтрами `person` и `US` и лимитом 50 проверили через `EXPLAIN (ANALYZE, BUFFERS)` на PostgreSQL 18.7. На синтетических 50 051 строке имён с 50 активными совпадениями и одним неактивным оба частичных индекса дали `Bitmap Index Scan` и вернули 50 кандидатов. В узле сканирования индекса GIN обратился к 39 локальным буферам, GiST с сигнатурой по умолчанию — к 823. GIN выбран для порогового поиска с приоритетом лучшего имени каждой сущности.
+
+<details>
+<summary>Воспроизведение сравнения GIN и GiST</summary>
+
+В отдельном сеансе PostgreSQL с установленным `pg_trgm` создайте временные таблицы и загрузите синтетические данные.
+
+```sql
+BEGIN;
+CREATE TEMP TABLE entities (id uuid PRIMARY KEY, status text, entity_type text);
+CREATE TEMP TABLE entity_names (entity_id uuid, normalized_name text, active boolean);
+CREATE TEMP TABLE entity_identifiers (entity_id uuid, active boolean, jurisdiction text);
+CREATE INDEX ON entity_identifiers (entity_id);
+INSERT INTO entities
+SELECT md5(i::text)::uuid, 'active', 'person' FROM generate_series(1, 50051) i;
+INSERT INTO entity_names
+SELECT md5(i::text)::uuid,
+       CASE WHEN i = 1 THEN 'alexander hamilton'
+            WHEN i <= 51 THEN 'alexander hamilton ' || i
+            ELSE 'unrelated individual ' || i END,
+       i <> 2
+FROM generate_series(1, 50051) i;
+INSERT INTO entity_identifiers SELECT id, true, 'US' FROM entities;
+ANALYZE entities;
+ANALYZE entity_names;
+ANALYZE entity_identifiers;
+SET LOCAL pg_trgm.similarity_threshold = '0.3';
+```
+
+Скопируйте SQL из `nameCandidatesQuery` после `PREPARE candidate_plan (text[], text[], text[], text, text, integer, real) AS` и завершите команду точкой с запятой. Затем сравните два плана в том же сеансе. Показания буферов и время зависят от окружения. [Рабочий запрос](../apps/api/internal/platform/repository/postgres/entity_name_candidates.go)
+
+```sql
+CREATE INDEX candidate_gin ON entity_names USING GIN (normalized_name gin_trgm_ops) WHERE active;
+EXPLAIN (ANALYZE, BUFFERS, COSTS OFF)
+EXECUTE candidate_plan(ARRAY['alexander hamilton'], ARRAY[''], ARRAY[''], 'person', 'US', 50, 0.3);
+DROP INDEX candidate_gin;
+CREATE INDEX candidate_gist ON entity_names USING GiST (normalized_name gist_trgm_ops) WHERE active;
+EXPLAIN (ANALYZE, BUFFERS, COSTS OFF)
+EXECUTE candidate_plan(ARRAY['alexander hamilton'], ARRAY[''], ARRAY[''], 'person', 'US', 50, 0.3);
+ROLLBACK;
+```
+
+</details>
 
 Порядок v1 воспроизводим: число совпавших namespace точных идентификаторов по убыванию, точное имя, точная полная дата, score по убыванию, затем UUID entity по возрастанию. Score равен наибольшему компоненту: точный identifier `1`, точное имя `1`, точная полная дата `0.8` или trigram similarity. Это только порядок рассмотрения, не вероятность тождества. Набор хранится с `candidate_rank`, версией алгоритма, компонентами score и конфликтами. Для точных идентификаторов сравниваются тип, нормализованное значение, jurisdiction и issuer; для полных дат несовпадение с известным значением записывается как конфликт. Конфликты не удаляют кандидата и не превращаются в решение. Каждый сгенерированный кандидат получает только рекомендацию `review`.
 

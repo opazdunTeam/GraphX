@@ -2,6 +2,7 @@ package matching
 
 import (
 	"fmt"
+	"math"
 	"reflect"
 	"testing"
 )
@@ -112,16 +113,27 @@ func TestGenerateCandidatesUsesFullDatesAndTypeFilter(t *testing.T) {
 
 func TestGenerateCandidatesUsesStrictNameSimilarityThreshold(t *testing.T) {
 	query := Query{EntityType: "person", Names: []string{"query name"}}
+	threshold := float32(Version1CandidateConfig().NameSimilarityThreshold())
 	got, err := GenerateCandidates(query, []CandidateEvidence{
 		{
 			EntityID:   "at-threshold",
 			EntityType: "person",
-			Names:      []NameEvidence{{NormalizedName: "equal", Similarity: 0.3}},
+			Names:      []NameEvidence{{NormalizedName: "equal", Similarity: float64(threshold)}},
+		},
+		{
+			EntityID:   "variant-at-threshold",
+			EntityType: "person",
+			Names: []NameEvidence{{
+				NormalizedName: "variant equal",
+				Similarity:     float64(threshold),
+				VariantType:    NameVariantTransliteration,
+				VariantVersion: NameVariantVersion,
+			}},
 		},
 		{
 			EntityID:   "above-threshold",
 			EntityType: "person",
-			Names:      []NameEvidence{{NormalizedName: "similar", Similarity: 0.300001}},
+			Names:      []NameEvidence{{NormalizedName: "similar", Similarity: float64(math.Nextafter32(threshold, 1))}},
 		},
 	}, Version1CandidateConfig())
 	if err != nil {
