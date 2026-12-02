@@ -79,7 +79,8 @@ func run() error {
 		evidenceStore,
 		artifactReader,
 		investigationCreator,
-	).WithArtifactTimeouts(cfg.ObjectStore.ReadTimeout, cfg.HTTP.WriteTimeout)
+	).WithArtifactTimeouts(cfg.ObjectStore.ReadTimeout, cfg.HTTP.WriteTimeout).
+		WithReviewDecisions(postgres.NewStore(pool).WithEnrichmentFactory(outboxFactory))
 	server := router.NewServer(cfg, logger, handler)
 
 	errCh := make(chan error, 1)

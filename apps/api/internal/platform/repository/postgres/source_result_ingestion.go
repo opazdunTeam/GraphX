@@ -50,8 +50,13 @@ func (s *Store) applySourceResult(
 	ctx, cancel := context.WithTimeout(ctx, sourceResultTransactionTimeout)
 	defer cancel()
 
+	runTransaction := s.withinCandidateSnapshot
+	if existingOnly {
+		runTransaction = s.WithinTransaction
+	}
 	var outcome ingestion.ResultApplyOutcome
-	err := s.WithinTransaction(ctx, func(txStore *Store) error {
+	err := runTransaction(ctx, func(txStore *Store) error {
+		outcome = ingestion.ResultApplyOutcome{}
 		var jobStatus orchestration.Status
 		var currentAttempt, maxAttempts int
 		var investigationID, investigationStatus, sourceID string
@@ -134,21 +139,33 @@ func (s *Store) applySourceResult(
 		if !applied {
 			ignoredReasonValue = ignoredReason
 		}
-		if _, err := txStore.db.Exec(ctx, `
+		// An invisible competing receipt under REPEATABLE READ raises 40001,
+		// so a retry can classify it against the committed digest.
+		tag, err := txStore.db.Exec(ctx, `
 			insert into source_job_results (
 				id, source_job_id, message_id, attempt_no, result_digest,
 				applied, ignored_reason
 			) values ($1, $2, $3, $4, $5, $6, $7)
+			on conflict do nothing
 		`, result.ID, result.JobID, result.MessageID, result.AttemptNo, result.Digest,
-			applied, ignoredReasonValue); err != nil {
-			var pgError *pgconn.PgError
-			if errors.As(err, &pgError) && pgError.ConstraintName == "source_job_results_message_id_key" {
+			applied, ignoredReasonValue)
+		if err != nil {
+			return fmt.Errorf("insert source job result receipt: %w", err)
+		}
+		if tag.RowsAffected() == 0 {
+			var messageExists bool
+			if err := txStore.db.QueryRow(ctx, `
+				select exists (select 1 from source_job_results where message_id = $1)
+			`, result.MessageID).Scan(&messageExists); err != nil {
+				return fmt.Errorf("check conflicting source result receipt: %w", err)
+			}
+			if messageExists {
 				return ingestion.NewPermanentResultErrorWithCode(
 					"source_result_message_id_conflict",
 					errors.New("result message conflicts with an existing producer identity"),
 				)
 			}
-			return fmt.Errorf("insert source job result receipt: %w", err)
+			return errors.New("source job result receipt id conflicts with an existing receipt")
 		}
 		if err := txStore.registerSourceResultDelivery(ctx, consumerName, result.MessageID, result.ID, false); err != nil {
 			return err
@@ -460,9 +477,10 @@ func (s *Store) insertSourceResultProcessing(
 		if _, err := s.createMatchReview(
 			ctx,
 			recordIDs[localRef],
-			matching.Version1CandidateConfig(),
+			matching.CurrentCandidateConfig(),
+			true,
 		); err != nil {
-			return fmt.Errorf("generate match review for source record %q: %w", localRef, err)
+			return fmt.Errorf("generate source record match review: %w", err)
 		}
 	}
 	return nil

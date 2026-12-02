@@ -11,13 +11,15 @@ import (
 	"github.com/opazdunTeam/GraphX/apps/api/internal/matching"
 )
 
-const nameCandidatesQuery = `
+const nameSearchTermsSQL = `
 	with query_names as materialized (
 		select distinct query_name, variant_type, variant_version
 		from unnest($1::text[], $2::text[], $3::text[])
 			as input(query_name, variant_type, variant_version)
-		where btrim(query_name) <> '' and length(query_name) <= 512
-	), matching_names as materialized (
+		where btrim(query_name) <> '' and octet_length(query_name) <= 512
+	)`
+
+const nameCandidatesQuery = nameSearchTermsSQL + `, matching_names as materialized (
 		select query_names.query_name, query_names.variant_type, query_names.variant_version,
 			name.entity_id, name.normalized_name,
 			similarity(name.normalized_name, query_names.query_name) as similarity_score
@@ -59,7 +61,9 @@ const nameCandidatesQuery = `
 			row_number() over (
 				partition by ranked_names.query_name, ranked_names.variant_type,
 					ranked_names.variant_version
-				order by ranked_names.similarity_score desc, ranked_names.entity_id
+				order by case when ranked_names.variant_type = '' then ranked_names.similarity_score
+					else least(ranked_names.similarity_score::double precision, $8) end desc,
+					ranked_names.entity_id
 			) as candidate_rank
 		from ranked_names
 		where ranked_names.name_rank = 1
@@ -85,7 +89,9 @@ const nameCandidatesQuery = `
 		select entity_id, normalized_name, similarity_score, variant_type, variant_version,
 			row_number() over (
 				partition by (variant_type = '')
-				order by similarity_score desc, entity_id, variant_type, normalized_name
+				order by case when variant_type = '' then similarity_score
+					else least(similarity_score::double precision, $8) end desc,
+					entity_id, variant_type, normalized_name
 			) as candidate_rank
 		from best_entity_names
 	)
@@ -94,6 +100,19 @@ const nameCandidatesQuery = `
 	where candidate_rank <= $6
 	order by similarity_score desc, entity_id, (variant_type = '') desc, variant_type
 	limit $6 * 2
+`
+
+const shortlistedNameEvidenceQuery = nameSearchTermsSQL + `
+	select distinct on (name.entity_id, query_names.variant_type)
+		name.entity_id, name.normalized_name, similarity_score.value,
+		query_names.variant_type, query_names.variant_version
+	from entity_names name
+	cross join query_names
+	cross join lateral (select similarity(name.normalized_name, query_names.query_name) as value) similarity_score
+	where name.active and name.entity_id = any($5::text[]::uuid[])
+		and similarity_score.value > $4::real
+	order by name.entity_id, query_names.variant_type, similarity_score.value desc,
+		query_names.variant_version collate "C", name.normalized_name
 `
 
 func (s *Store) SearchNameCandidates(
@@ -165,6 +184,17 @@ func searchNameCandidatesForTerms(
 	entityType, jurisdiction string,
 	config matching.CandidateConfig,
 ) ([]matching.NameCandidate, error) {
+	return queryNameCandidates(ctx, db, terms, entityType, jurisdiction, config, nil)
+}
+
+func queryNameCandidates(
+	ctx context.Context,
+	db DBTX,
+	terms []nameSearchTerm,
+	entityType, jurisdiction string,
+	config matching.CandidateConfig,
+	shortlistedIDs []string,
+) ([]matching.NameCandidate, error) {
 	if entityType != "person" && entityType != "organization" {
 		return nil, errors.New("entity type must be person or organization")
 	}
@@ -202,21 +232,24 @@ func searchNameCandidatesForTerms(
 		variantVersions[index] = term.variantVersion
 	}
 
-	threshold := strconv.FormatFloat(config.NameSimilarityThreshold(), 'f', -1, 64)
-	if err := setNameSimilarityThreshold(ctx, db, threshold); err != nil {
-		return nil, err
+	query := nameCandidatesQuery
+	args := []any{queryNames, variantTypes, variantVersions, entityType,
+		strings.TrimSpace(jurisdiction), config.MaxCandidates(), config.NameSimilarityThreshold()}
+	if shortlistedIDs != nil {
+		query = shortlistedNameEvidenceQuery
+		args = []any{queryNames, variantTypes, variantVersions, config.NameSimilarityThreshold(), shortlistedIDs}
+	} else {
+		threshold := strconv.FormatFloat(config.NameSimilarityThreshold(), 'f', -1, 64)
+		if err := setNameSimilarityThreshold(ctx, db, threshold); err != nil {
+			return nil, err
+		}
+		variantScoreLimit := 1.0
+		if config.AlgorithmVersion() != matching.AlgorithmVersion1 {
+			variantScoreLimit = matching.MaximumWeakNameVariantScore
+		}
+		args = append(args, variantScoreLimit)
 	}
-	rows, err := db.Query(
-		ctx,
-		nameCandidatesQuery,
-		queryNames,
-		variantTypes,
-		variantVersions,
-		entityType,
-		strings.TrimSpace(jurisdiction),
-		config.MaxCandidates(),
-		config.NameSimilarityThreshold(),
-	)
+	rows, err := db.Query(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("query entity name candidates: %w", err)
 	}

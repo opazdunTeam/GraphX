@@ -53,6 +53,10 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("load result message schemas: %w", err)
 	}
+	outboxFactory, err := rabbitmq.NewSourceCollectOutboxFactory(registry)
+	if err != nil {
+		return fmt.Errorf("initialize enrichment outbox factory: %w", err)
+	}
 
 	manifestReader, err := objectstore.NewManifestReader(cfg.ObjectStore)
 	if err != nil {
@@ -60,10 +64,11 @@ func run() error {
 	}
 	defer manifestReader.Close()
 
+	resultStore := postgres.NewStore(pool).WithEnrichmentFactory(outboxFactory)
 	resultConsumer, err := ingestion.NewResultConsumer(
 		registry,
 		manifestReader,
-		postgres.NewStore(pool),
+		resultStore,
 		ingestion.ResultConsumerConfig{
 			MaxMessageBytes:  cfg.Consumer.MaxMessageBytes,
 			MaxManifestBytes: cfg.ObjectStore.MaxManifestBytes,

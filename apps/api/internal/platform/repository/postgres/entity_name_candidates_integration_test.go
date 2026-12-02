@@ -136,6 +136,20 @@ func TestSearchNameCandidatesUsesActiveTrigramIndexAndFilters(t *testing.T) {
 		candidates[0].AlgorithmVersion != matching.AlgorithmVersion1 {
 		t.Fatalf("name candidates = %#v", candidates)
 	}
+	const boundaryName = "alexandert ahovcjqxe"
+	var atThreshold bool
+	if err := pool.QueryRow(ctx, `
+		select similarity('alexander hamilton', $1) = $2::real
+	`, boundaryName, config.NameSimilarityThreshold()).Scan(&atThreshold); err != nil {
+		t.Fatalf("verify trigram threshold fixture: %v", err)
+	}
+	if !atThreshold {
+		t.Fatal("threshold fixture must produce similarity 0.3")
+	}
+	boundaryCandidates, err := NewStore(pool).SearchNameCandidates(ctx, boundaryName, "person", "US", config)
+	if err != nil || len(boundaryCandidates) != 0 {
+		t.Fatalf("SearchNameCandidates() at threshold = %#v, %v; want no candidate", boundaryCandidates, err)
+	}
 	topCandidates, err := NewStore(pool).SearchNameCandidates(
 		ctx, "alexander hamilton", "person", "", config,
 	)
@@ -211,6 +225,7 @@ func TestSearchNameCandidatesUsesActiveTrigramIndexAndFilters(t *testing.T) {
 		"US",
 		config.MaxCandidates(),
 		config.NameSimilarityThreshold(),
+		1.0,
 	)
 	if err != nil {
 		t.Fatalf("EXPLAIN candidate query: %v", err)
@@ -233,6 +248,7 @@ func TestSearchNameCandidatesUsesActiveTrigramIndexAndFilters(t *testing.T) {
 	if !strings.Contains(plan.String(), "idx_entity_names_active_trgm") {
 		t.Fatalf("controlled EXPLAIN did not use active trigram index:\n%s", plan.String())
 	}
+	t.Logf("controlled name candidate EXPLAIN:\n%s", plan.String())
 }
 
 func seedAdditionalNameCandidates(

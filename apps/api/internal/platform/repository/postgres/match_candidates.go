@@ -1,6 +1,7 @@
 package postgres
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/opazdunTeam/GraphX/apps/api/internal/investigations"
 	"github.com/opazdunTeam/GraphX/apps/api/internal/matching"
 )
 
@@ -76,6 +78,7 @@ const exactDateCandidatesQuery = `
 	join claims claim
 		on claim.subject_source_record_id = link.source_record_id
 		and claim.predicate = query.predicate
+		and claim.predicate in ('date_of_birth', 'registration_date')
 		and claim.kind = 'attribute'
 		and jsonb_typeof(claim.normalized_value) = 'string'
 		and claim.normalized_value #>> '{}' = query.value
@@ -102,33 +105,59 @@ const candidateExactNameEvidenceQuery = `
 	join entities entity on entity.id = name.entity_id
 	where name.active
 		and entity.status = 'active'
-		and name.entity_id::text = any($1::text[])
+		and name.entity_id = any($1::text[]::uuid[])
 		and name.normalized_name = any($2::text[])
 	order by name.entity_id, name.normalized_name
+`
+
+const candidateFullNameEvidenceQuery = `
+	select distinct name.entity_id::text, name.raw_name, name.normalized_name,
+		coalesce(claim.raw_value #>> '{}', ''), claim.normalized_value #>> '{}'
+	from entity_names name
+	join claims claim on claim.id = name.claim_id and claim.kind = 'attribute' and claim.predicate = 'name'
+	join source_records record on record.id = claim.subject_source_record_id and record.record_type = 'person'
+	where name.active and name.variant_type is null
+		and name.entity_id = any($1::text[]::uuid[])
+		and name.normalized_name = any($2::text[])
+		and coalesce(jsonb_typeof(claim.raw_value), 'null') in ('string', 'null')
+		and jsonb_typeof(claim.normalized_value) = 'string'
+	limit $3
 `
 
 const candidateIdentifiersQuery = `
 	select entity_id::text, identifier_type, normalized_value,
 		coalesce(jurisdiction, ''), coalesce(issuer, '')
 	from entity_identifiers
-	where active and entity_id::text = any($1::text[])
+	where active and entity_id = any($1::text[]::uuid[])
 	order by entity_id::text, identifier_type, jurisdiction nulls first,
 		issuer nulls first, normalized_value
 `
 
 const candidateDatesQuery = `
-	select link.entity_id::text, claim.predicate, claim.normalized_value #>> '{}'
+	select link.entity_id::text, coalesce(claim.predicate, ''), coalesce(claim.normalized_value #>> '{}', ''),
+		case when $2::boolean and claim.predicate = 'date_of_birth' and jsonb_typeof(claim.raw_value) = 'string'
+			then claim.raw_value #>> '{}' else '' end,
+		record.record_type = entity.entity_type
 	from entity_records link
-	join claims claim on claim.subject_source_record_id = link.source_record_id
 	join entities entity on entity.id = link.entity_id
-	where link.active
-		and entity.status = 'active'
-		and link.entity_id::text = any($1::text[])
+	join source_records record on record.id = link.source_record_id
+	left join claims claim on claim.subject_source_record_id = link.source_record_id
 		and claim.kind = 'attribute'
 		and claim.predicate in ('date_of_birth', 'registration_date')
-		and jsonb_typeof(claim.normalized_value) = 'string'
+		and (jsonb_typeof(claim.normalized_value) = 'string'
+			or ($2::boolean and claim.predicate = 'date_of_birth' and jsonb_typeof(claim.raw_value) = 'string'))
+	where link.active
+		and entity.status = 'active'
+		and link.entity_id = any($1::text[]::uuid[])
+		and (claim.id is not null or ($2::boolean and record.record_type <> entity.entity_type))
 	order by link.entity_id::text, claim.predicate, claim.normalized_value #>> '{}'
 `
+
+type matchingNameInputs struct {
+	variants          []string
+	verifiedOriginals []string
+	verifiedVariants  []string
+}
 
 func (s *Store) SearchCandidates(
 	ctx context.Context,
@@ -138,13 +167,14 @@ func (s *Store) SearchCandidates(
 	if s.pool == nil {
 		return nil, errors.New("candidate search requires a pool-backed store")
 	}
-	tx, err := s.pool.Begin(ctx)
+	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
 	if err != nil {
 		return nil, fmt.Errorf("begin candidate search: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	candidates, err := searchCandidates(ctx, tx, query, config)
+	names := matchingNameInputs{variants: query.Names, verifiedOriginals: query.Names, verifiedVariants: query.Names}
+	candidates, err := searchCandidates(ctx, tx, query, names, config)
 	if err != nil {
 		return nil, err
 	}
@@ -166,9 +196,9 @@ func (s *Store) GenerateMatchReview(
 		return "", errors.New("source record id must be a UUID")
 	}
 	var reviewID string
-	err := s.WithinTransaction(ctx, func(txStore *Store) error {
+	err := s.withinCandidateSnapshot(ctx, func(txStore *Store) error {
 		var err error
-		reviewID, err = txStore.createMatchReview(ctx, sourceRecordID, config)
+		reviewID, err = txStore.createMatchReview(ctx, sourceRecordID, config, false)
 		return err
 	})
 	if err != nil {
@@ -181,15 +211,16 @@ func (s *Store) createMatchReview(
 	ctx context.Context,
 	sourceRecordID string,
 	config matching.CandidateConfig,
+	applyAutomaticDecision bool,
 ) (string, error) {
-	query, supported, err := loadMatchingQuery(ctx, s.db, sourceRecordID)
+	query, names, supported, err := loadMatchingQuery(ctx, s.db, sourceRecordID, config)
 	if err != nil {
 		return "", err
 	}
 	if !supported {
 		return "", nil
 	}
-	candidates, err := searchCandidates(ctx, s.db, query, config)
+	candidates, err := searchCandidates(ctx, s.db, query, names, config)
 	if err != nil {
 		return "", err
 	}
@@ -201,6 +232,7 @@ func (s *Store) createMatchReview(
 	`, reviewID, sourceRecordID, config.AlgorithmVersion()); err != nil {
 		return "", fmt.Errorf("insert match review: %w", err)
 	}
+	candidateIDs := make(map[string]string, len(candidates))
 	for rank, candidate := range candidates {
 		features, err := json.Marshal(candidate.Features)
 		if err != nil {
@@ -210,15 +242,30 @@ func (s *Store) createMatchReview(
 		if err != nil {
 			return "", fmt.Errorf("encode match candidate conflicts: %w", err)
 		}
+		candidateID := uuid.NewString()
 		if _, err := s.db.Exec(ctx, `
 			insert into match_candidates (
 				id, match_review_id, candidate_set_version, entity_id,
 				candidate_rank, score, features, conflicts, recommendation, algorithm_version
 			) values ($1, $2, 1, $3, $4, $5, $6::jsonb, $7::jsonb, $8, $9)
-		`, uuid.NewString(), reviewID, candidate.EntityID, rank+1, candidate.Score,
+		`, candidateID, reviewID, candidate.EntityID, rank+1, candidate.Score,
 			string(features), string(conflicts), candidate.Recommendation,
 			candidate.AlgorithmVersion); err != nil {
 			return "", fmt.Errorf("insert match candidate: %w", err)
+		}
+		candidateIDs[candidate.EntityID] = candidateID
+	}
+	if applyAutomaticDecision {
+		selectedEntityID := matching.SelectAutomaticCandidate(candidates, config)
+		if selectedEntityID != "" {
+			if err := s.applyAutomaticReviewDecision(
+				ctx,
+				reviewID,
+				candidateIDs[selectedEntityID],
+				selectedEntityID,
+			); err != nil {
+				return "", err
+			}
 		}
 	}
 	return reviewID, nil
@@ -228,29 +275,33 @@ func loadMatchingQuery(
 	ctx context.Context,
 	db DBTX,
 	sourceRecordID string,
-) (matching.Query, bool, error) {
+	config matching.CandidateConfig,
+) (matching.Query, matchingNameInputs, bool, error) {
 	var entityType string
 	if err := db.QueryRow(ctx, `
 		select record_type from source_records where id = $1
 	`, sourceRecordID).Scan(&entityType); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			return matching.Query{}, false, fmt.Errorf("source record %s does not exist", sourceRecordID)
+			return matching.Query{}, matchingNameInputs{}, false, fmt.Errorf("source record %s does not exist", sourceRecordID)
 		}
-		return matching.Query{}, false, fmt.Errorf("read source record for matching: %w", err)
+		return matching.Query{}, matchingNameInputs{}, false, fmt.Errorf("read source record for matching: %w", err)
 	}
 	if entityType != "person" && entityType != "organization" {
-		return matching.Query{}, false, nil
+		return matching.Query{}, matchingNameInputs{}, false, nil
 	}
 
 	rows, err := db.Query(ctx, `
-		select predicate, coalesce(normalized_value::text, 'null'), qualifiers::text
+		select predicate, coalesce(normalized_value::text, 'null'), qualifiers::text,
+			case when predicate in ('name', 'date_of_birth') and jsonb_typeof(raw_value) = 'string'
+				then raw_value #>> '{}' else '' end,
+			case when predicate = 'name' then coalesce(jsonb_typeof(raw_value), 'null') else 'null' end
 		from claims
 		where subject_source_record_id = $1
 			and kind = 'attribute'
 		order by predicate, id
 	`, sourceRecordID)
 	if err != nil {
-		return matching.Query{}, false, fmt.Errorf("read source record matching attributes: %w", err)
+		return matching.Query{}, matchingNameInputs{}, false, fmt.Errorf("read source record matching attributes: %w", err)
 	}
 	defer rows.Close()
 
@@ -259,80 +310,159 @@ func loadMatchingQuery(
 		Dates:      make(map[string]string),
 	}
 	dateValues := make(map[string]map[string]struct{})
+	rawBirthDates := make(map[string]struct{})
 	jurisdictions := make(map[string]struct{})
+	var names matchingNameInputs
 	for rows.Next() {
-		var predicate, normalizedValueJSON, qualifiersJSON string
-		if err := rows.Scan(&predicate, &normalizedValueJSON, &qualifiersJSON); err != nil {
-			return matching.Query{}, false, fmt.Errorf("scan source record matching attribute: %w", err)
+		var predicate, normalizedValueJSON, qualifiersJSON, rawText, rawNameType string
+		if err := rows.Scan(&predicate, &normalizedValueJSON, &qualifiersJSON, &rawText, &rawNameType); err != nil {
+			return matching.Query{}, matchingNameInputs{}, false, fmt.Errorf("scan source record matching attribute: %w", err)
 		}
 		var normalizedValue string
-		if err := json.Unmarshal([]byte(normalizedValueJSON), &normalizedValue); err != nil ||
-			strings.TrimSpace(normalizedValue) == "" {
+		normalizedErr := json.Unmarshal([]byte(normalizedValueJSON), &normalizedValue)
+		if normalizedErr != nil {
+			normalizedValue = ""
+		}
+		identifier, markedIdentifier, unusableIdentifier := identifierFromClaim(predicate, normalizedValue, []byte(qualifiersJSON), config)
+		query.HasUnusableIdentifier = query.HasUnusableIdentifier || unusableIdentifier
+		if predicate == "name" {
+			query.HasUnusableIdentifier = query.HasUnusableIdentifier || markedIdentifier
+			if (rawNameType != "string" && rawNameType != "null") || normalizedErr != nil {
+				query.ConflictingNames = true
+			}
+			normalizedValue = strings.TrimSpace(normalizedValue)
+			if normalizedValue != "" {
+				query.Names = append(query.Names, normalizedValue)
+			}
+			rawName := strings.TrimSpace(rawText)
+			switch {
+			case rawName == "":
+				if normalizedValue != "" {
+					names.variants = append(names.variants, normalizedValue)
+					names.addVerifiedName(normalizedValue, normalizedValue)
+				}
+			case normalizedValue == "":
+				names.variants = append(names.variants, rawName)
+			default:
+				names.variants = append(names.variants, rawName)
+				if investigations.NormalizeSubjectName(rawName) != investigations.NormalizeSubjectName(normalizedValue) {
+					query.ConflictingNames = true
+				} else {
+					names.addVerifiedName(rawName, normalizedValue)
+				}
+			}
 			continue
 		}
 		switch predicate {
-		case "name":
-			query.Names = append(query.Names, strings.TrimSpace(normalizedValue))
 		case "date_of_birth", "registration_date":
-			if parsed, err := time.Parse("2006-01-02", normalizedValue); err == nil &&
-				parsed.Format("2006-01-02") == normalizedValue {
+			query.HasUnusableIdentifier = query.HasUnusableIdentifier || markedIdentifier
+			if isFullMatchingDate(normalizedValue) {
 				if dateValues[predicate] == nil {
 					dateValues[predicate] = make(map[string]struct{})
 				}
 				dateValues[predicate][normalizedValue] = struct{}{}
 			}
-		default:
-			identifier, ok := identifierFromClaim(predicate, normalizedValue, []byte(qualifiersJSON))
-			if ok {
-				query.Identifiers = append(query.Identifiers, identifier)
-				if identifier.Jurisdiction != "" {
-					jurisdictions[identifier.Jurisdiction] = struct{}{}
+			if config.AlgorithmVersion() == matching.AlgorithmVersion4 && predicate == "date_of_birth" {
+				if rawDate := strings.TrimSpace(rawText); isFullMatchingDate(rawDate) {
+					rawBirthDates[rawDate] = struct{}{}
 				}
+			}
+		default:
+			if identifier.Type == "" || identifier.Value == "" {
+				continue
+			}
+			query.Identifiers = append(query.Identifiers, identifier)
+			if identifier.Jurisdiction != "" {
+				jurisdictions[identifier.Jurisdiction] = struct{}{}
 			}
 		}
 	}
 	if err := rows.Err(); err != nil {
-		return matching.Query{}, false, fmt.Errorf("iterate source record matching attributes: %w", err)
+		return matching.Query{}, matchingNameInputs{}, false, fmt.Errorf("iterate source record matching attributes: %w", err)
 	}
 	sort.Strings(query.Names)
 	query.Names = compactCandidateNames(query.Names)
 	for field, values := range dateValues {
 		if len(values) != 1 {
+			if field == "date_of_birth" {
+				query.ConflictingDateOfBirth = true
+			}
 			continue
 		}
 		for value := range values {
 			query.Dates[field] = value
 		}
 	}
+	if birthDate := query.Dates["date_of_birth"]; birthDate != "" {
+		for rawDate := range rawBirthDates {
+			if rawDate != birthDate {
+				query.ConflictingDateOfBirth = true
+				break
+			}
+		}
+	} else if len(rawBirthDates) > 1 {
+		query.ConflictingDateOfBirth = true
+	}
 	if len(jurisdictions) == 1 {
 		for jurisdiction := range jurisdictions {
 			query.Jurisdiction = jurisdiction
 		}
 	}
-	return query, true, nil
+	return query, names, true, nil
 }
 
-func identifierFromClaim(predicate, value string, qualifiersJSON []byte) (matching.Identifier, bool) {
+func isFullMatchingDate(value string) bool {
+	if len(value) != len("2006-01-02") {
+		return false
+	}
+	const layout = "2006-01-02"
+	date, err := time.Parse(layout, value)
+	return err == nil && date.Format(layout) == value
+}
+
+func (names *matchingNameInputs) addVerifiedName(raw, normalized string) {
+	if matching.IsFullName(raw) {
+		names.verifiedOriginals = append(names.verifiedOriginals, normalized)
+		names.verifiedVariants = append(names.verifiedVariants, raw)
+	}
+}
+
+func identifierFromClaim(predicate, value string, qualifiersJSON []byte, config matching.CandidateConfig) (matching.Identifier, bool, bool) {
+	predicateType, identifierPredicate := strings.CutPrefix(predicate, "identifier:")
 	var qualifiers map[string]any
-	if err := json.Unmarshal(qualifiersJSON, &qualifiers); err != nil {
-		return matching.Identifier{}, false
+	decoder := json.NewDecoder(bytes.NewReader(qualifiersJSON))
+	if config.AlgorithmVersion() == matching.AlgorithmVersion4 {
+		decoder.UseNumber()
 	}
-	identifierType, _ := qualifiers["identifier_type"].(string)
-	if identifierType == "" && strings.HasPrefix(predicate, "identifier:") {
-		identifierType = strings.TrimPrefix(predicate, "identifier:")
+	if err := decoder.Decode(&qualifiers); err != nil {
+		return matching.Identifier{}, identifierPredicate, identifierPredicate
 	}
-	identifierType = strings.TrimSpace(identifierType)
-	if identifierType == "" {
-		return matching.Identifier{}, false
+	rawType, hasType := qualifiers["identifier_type"]
+	identifierType, typeIsString := rawType.(string)
+	marked := hasType || identifierPredicate
+	if !marked {
+		return matching.Identifier{}, false, false
 	}
-	jurisdiction, _ := qualifiers["jurisdiction"].(string)
-	issuer, _ := qualifiers["issuer"].(string)
-	return matching.Identifier{
-		Type:         identifierType,
+	unusableType := hasType && (!typeIsString || strings.TrimSpace(identifierType) == "")
+	if hasType && identifierPredicate && strings.TrimSpace(predicateType) != strings.TrimSpace(identifierType) {
+		unusableType = true
+	}
+	if identifierType == "" && identifierPredicate {
+		identifierType = predicateType
+	}
+	rawJurisdiction, hasJurisdiction := qualifiers["jurisdiction"]
+	rawIssuer, hasIssuer := qualifiers["issuer"]
+	jurisdiction, jurisdictionIsString := rawJurisdiction.(string)
+	issuer, issuerIsString := rawIssuer.(string)
+	identifier := matching.Identifier{
+		Type:         strings.TrimSpace(identifierType),
 		Value:        strings.TrimSpace(value),
 		Jurisdiction: strings.TrimSpace(jurisdiction),
 		Issuer:       strings.TrimSpace(issuer),
-	}, true
+	}
+	unusable := unusableType || identifier.Type == "" || identifier.Value == "" ||
+		(hasJurisdiction && !jurisdictionIsString) || (hasIssuer && !issuerIsString)
+	return identifier, marked, unusable
 }
 
 func compactCandidateNames(names []string) []string {
@@ -348,7 +478,7 @@ func compactCandidateNames(names []string) []string {
 	return compacted
 }
 
-func candidateNameSearchTerms(names []string, entityType string) []nameSearchTerm {
+func boundedCandidateNames(names []string) []string {
 	normalizedNames := make([]string, 0, len(names))
 	for _, name := range names {
 		name = strings.TrimSpace(name)
@@ -358,19 +488,23 @@ func candidateNameSearchTerms(names []string, entityType string) []nameSearchTer
 		normalizedNames = append(normalizedNames, name)
 	}
 	sort.Strings(normalizedNames)
-	normalizedNames = compactCandidateNames(normalizedNames)
+	return compactCandidateNames(normalizedNames)
+}
 
+func candidateNameSearchTerms(names, variantInputs []string, entityType string, config matching.CandidateConfig) []nameSearchTerm {
+	normalizedNames := boundedCandidateNames(names)
 	terms := make([]nameSearchTerm, 0, len(normalizedNames)+matching.MaxNameVariantsPerQuery)
+	originals := make(map[string]struct{}, len(normalizedNames))
 	for _, name := range normalizedNames {
 		terms = append(terms, nameSearchTerm{value: name})
+		originals[name] = struct{}{}
 	}
-	variantSets := make([][]matching.NameVariant, 0, matching.MaxNameVariantsPerQuery)
-	for index, name := range normalizedNames {
-		if index == matching.MaxNameVariantsPerQuery {
-			break
-		}
-		variantSets = append(variantSets, matching.GenerateNameVariants(name, entityType))
+	variantNames := normalizedNames
+	current := config.UsesCurrentNameVariants()
+	if current {
+		variantNames = variantInputs
 	}
+	variantSets := config.GenerateNameVariantSets(variantNames, entityType)
 	seenVariants := make(map[nameSearchTerm]struct{}, matching.MaxNameVariantsPerQuery)
 	variantCount := 0
 	for variantIndex := 0; variantCount < matching.MaxNameVariantsPerQuery; variantIndex++ {
@@ -381,6 +515,9 @@ func candidateNameSearchTerms(names []string, entityType string) []nameSearchTer
 			}
 			foundAtIndex = true
 			variant := variants[variantIndex]
+			if _, original := originals[variant.Value]; current && original {
+				continue
+			}
 			term := nameSearchTerm{
 				value:          variant.Value,
 				variantType:    variant.Type,
@@ -403,10 +540,75 @@ func candidateNameSearchTerms(names []string, entityType string) []nameSearchTer
 	return terms
 }
 
+func fullNameMatchTerms(names, variantInputs []string, config matching.CandidateConfig) []string {
+	fullNames := func(inputs []string, normalize bool) []string {
+		names := make([]string, 0, len(inputs))
+		for _, name := range inputs {
+			if !matching.IsFullName(name) {
+				continue
+			}
+			if normalize {
+				name = investigations.NormalizeSubjectName(name)
+			}
+			if matching.IsFullName(name) {
+				names = append(names, name)
+			}
+		}
+		return names
+	}
+	terms := candidateNameSearchTerms(fullNames(names, true), fullNames(variantInputs, false), "person", config)
+	matches := make([]string, 0, len(terms))
+	for _, term := range terms {
+		switch term.variantType {
+		case "", matching.NameVariantTransliteration, matching.NameVariantComponentOrder,
+			matching.NameVariantTransliteratedComponentOrder:
+			if matching.IsFullName(term.value) {
+				matches = append(matches, term.value)
+			}
+		}
+	}
+	return matches
+}
+
+func readFullNameEvidence(ctx context.Context, db DBTX, entityIDs, fullNames []string, maxCandidates int) (map[string]bool, error) {
+	limit := maxCandidates*len(fullNames) + 1
+	rows, err := db.Query(ctx, candidateFullNameEvidenceQuery, entityIDs, fullNames, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	exact := make(map[string]bool)
+	count := 0
+	for rows.Next() {
+		count++
+		var entityID, rawName, normalizedName, claimRawName, claimNormalizedName string
+		if err := rows.Scan(&entityID, &rawName, &normalizedName, &claimRawName, &claimNormalizedName); err != nil {
+			return nil, err
+		}
+		if strings.TrimSpace(claimRawName) == "" {
+			claimRawName = claimNormalizedName
+		}
+		if matching.IsFullName(rawName) && matching.IsFullName(claimRawName) &&
+			investigations.NormalizeSubjectName(rawName) == normalizedName &&
+			investigations.NormalizeSubjectName(claimRawName) == normalizedName &&
+			investigations.NormalizeSubjectName(claimNormalizedName) == normalizedName {
+			exact[entityID] = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if count >= limit {
+		return nil, nil
+	}
+	return exact, nil
+}
+
 func searchCandidates(
 	ctx context.Context,
 	db DBTX,
 	query matching.Query,
+	names matchingNameInputs,
 	config matching.CandidateConfig,
 ) ([]matching.Candidate, error) {
 	if err := config.Validate(); err != nil {
@@ -414,6 +616,13 @@ func searchCandidates(
 	}
 	if query.EntityType != "person" && query.EntityType != "organization" {
 		return nil, errors.New("matching query entity type must be person or organization")
+	}
+	if config.AlgorithmVersion() != matching.AlgorithmVersion1 {
+		normalized, err := matching.NormalizeCandidateQuery(query)
+		if err != nil {
+			return nil, err
+		}
+		query = normalized
 	}
 
 	evidenceByID := make(map[string]*matching.CandidateEvidence)
@@ -516,11 +725,14 @@ func searchCandidates(
 			return nil, fmt.Errorf("iterate exact name candidates: %w", err)
 		}
 		rows.Close()
+	}
 
+	nameTerms := candidateNameSearchTerms(query.Names, names.variants, query.EntityType, config)
+	if len(nameTerms) > 0 {
 		candidates, err := searchNameCandidatesForTerms(
 			ctx,
 			db,
-			candidateNameSearchTerms(query.Names, query.EntityType),
+			nameTerms,
 			query.EntityType,
 			query.Jurisdiction,
 			config,
@@ -530,12 +742,9 @@ func searchCandidates(
 		}
 		for _, candidate := range candidates {
 			evidence := getEvidence(candidate.EntityID)
-			evidence.Names = append(evidence.Names, matching.NameEvidence{
-				NormalizedName: candidate.NormalizedName,
-				Similarity:     candidate.Similarity,
-				VariantType:    candidate.VariantType,
-				VariantVersion: candidate.VariantVersion,
-			})
+			if config.AlgorithmVersion() == matching.AlgorithmVersion1 {
+				addNameEvidence(evidence, candidate)
+			}
 		}
 	}
 
@@ -545,7 +754,20 @@ func searchCandidates(
 	}
 	sort.Strings(entityIDs)
 	if len(entityIDs) > 0 {
+		if config.AlgorithmVersion() != matching.AlgorithmVersion1 && len(nameTerms) > 0 {
+			names, err := queryNameCandidates(ctx, db, nameTerms, query.EntityType, query.Jurisdiction, config, entityIDs)
+			if err != nil {
+				return nil, fmt.Errorf("read trigram evidence for shortlisted candidates: %w", err)
+			}
+			for _, name := range names {
+				addNameEvidence(getEvidence(name.EntityID), name)
+			}
+		}
 		if len(query.Names) > 0 {
+			exactNameSimilarity := 0.0
+			if config.AlgorithmVersion() == matching.AlgorithmVersion1 {
+				exactNameSimilarity = 1
+			}
 			rows, err := db.Query(ctx, candidateExactNameEvidenceQuery, entityIDs, query.Names)
 			if err != nil {
 				return nil, fmt.Errorf("read exact-name evidence for candidates: %w", err)
@@ -556,9 +778,10 @@ func searchCandidates(
 					rows.Close()
 					return nil, fmt.Errorf("scan exact-name candidate evidence: %w", err)
 				}
-				getEvidence(entityID).Names = append(getEvidence(entityID).Names, matching.NameEvidence{
+				evidence := getEvidence(entityID)
+				evidence.Names = append(evidence.Names, matching.NameEvidence{
 					NormalizedName: normalizedName,
-					Similarity:     1,
+					Similarity:     exactNameSimilarity,
 				})
 			}
 			if err := rows.Err(); err != nil {
@@ -566,6 +789,19 @@ func searchCandidates(
 				return nil, fmt.Errorf("iterate exact-name candidate evidence: %w", err)
 			}
 			rows.Close()
+		}
+		if config.AlgorithmVersion() == matching.AlgorithmVersion4 &&
+			query.EntityType == "person" && query.Dates["date_of_birth"] != "" && !query.ConflictingNames {
+			fullNames := fullNameMatchTerms(names.verifiedOriginals, names.verifiedVariants, config)
+			if len(fullNames) > 0 {
+				exactNames, err := readFullNameEvidence(ctx, db, entityIDs, fullNames, config.MaxCandidates())
+				if err != nil {
+					return nil, fmt.Errorf("read full-name evidence for candidates: %w", err)
+				}
+				for entityID := range exactNames {
+					getEvidence(entityID).ExactFullName = true
+				}
+			}
 		}
 
 		rows, err := db.Query(ctx, candidateIdentifiersQuery, entityIDs)
@@ -594,19 +830,30 @@ func searchCandidates(
 		}
 		rows.Close()
 
-		rows, err = db.Query(ctx, candidateDatesQuery, entityIDs)
+		checkDecisionEvidence := config.AlgorithmVersion() == matching.AlgorithmVersion4 && query.Dates["date_of_birth"] != ""
+		rows, err = db.Query(ctx, candidateDatesQuery, entityIDs, checkDecisionEvidence)
 		if err != nil {
 			return nil, fmt.Errorf("read candidate dates: %w", err)
 		}
 		for rows.Next() {
-			var entityID, field, value string
-			if err := rows.Scan(&entityID, &field, &value); err != nil {
+			var entityID, field, value, rawBirthDate string
+			var compatibleType bool
+			if err := rows.Scan(&entityID, &field, &value, &rawBirthDate, &compatibleType); err != nil {
 				rows.Close()
 				return nil, fmt.Errorf("scan candidate date: %w", err)
 			}
-			if _, err := time.Parse("2006-01-02", value); err == nil {
-				evidence := getEvidence(entityID)
+			evidence := getEvidence(entityID)
+			normalizedDateIsFull := isFullMatchingDate(value)
+			rawDate := strings.TrimSpace(rawBirthDate)
+			rawDateIsFull := isFullMatchingDate(rawDate)
+			if normalizedDateIsFull {
 				evidence.Dates[field] = append(evidence.Dates[field], value)
+			}
+			if rawDateIsFull && rawDate != query.Dates["date_of_birth"] {
+				evidence.ConflictingBirthDate = true
+			}
+			if checkDecisionEvidence && !compatibleType {
+				evidence.ConflictingEntityType = true
 			}
 		}
 		if err := rows.Err(); err != nil {
@@ -624,5 +871,22 @@ func searchCandidates(
 	if err != nil {
 		return nil, fmt.Errorf("generate match candidates: %w", err)
 	}
+	if selected := matching.SelectAutomaticCandidate(candidates, config); selected != "" {
+		for index := range candidates {
+			if candidates[index].EntityID == selected {
+				candidates[index].Recommendation = matching.RecommendationAutoLink
+				break
+			}
+		}
+	}
 	return candidates, nil
+}
+
+func addNameEvidence(evidence *matching.CandidateEvidence, name matching.NameCandidate) {
+	evidence.Names = append(evidence.Names, matching.NameEvidence{
+		NormalizedName: name.NormalizedName,
+		Similarity:     name.Similarity,
+		VariantType:    name.VariantType,
+		VariantVersion: name.VariantVersion,
+	})
 }

@@ -178,10 +178,16 @@ describe('Запуск расследования', () => {
     expect(wrapper.text()).toContain(
       'Укажите имя, название или известный идентификатор',
     )
+    expect(wrapper.get('details').element.open).toBe(false)
+    const identifierSummary = wrapper.get('summary')
+    expect(identifierSummary.text()).toBe('Поиск по идентификатору')
+    await identifierSummary.trigger('click')
+    expect(wrapper.get('details').element.open).toBe(true)
     await wrapper.get('[name=identifier-type]').setValue('bin')
     await wrapper.get('form').trigger('submit')
     expect(wrapper.text()).toContain('Укажите тип и значение идентификатора')
     await wrapper.get('[name=identifier-value]').setValue('001234567890')
+    expect(identifierSummary.text()).toBe('Идентификатор указан')
     await wrapper.get('form').trigger('submit')
     expect(wrapper.text()).toContain('Выберите хотя бы один доступный источник')
     expect(posts()).toHaveLength(0)

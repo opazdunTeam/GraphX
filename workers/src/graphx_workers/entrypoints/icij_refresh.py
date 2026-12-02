@@ -1,19 +1,16 @@
 """Fetch and atomically activate an ICIJ bulk snapshot outside the worker job path."""
 
 import argparse
-import math
 import sqlite3
 import sys
 from collections.abc import Generator
 from contextlib import closing
-from datetime import UTC, datetime
-from email.utils import parsedate_to_datetime
 from http.client import HTTPException
 from queue import Empty, Full, Queue
 from threading import Event, Thread
 from time import monotonic
 from urllib.error import HTTPError, URLError
-from urllib.request import HTTPRedirectHandler, Request, build_opener
+from urllib.request import Request, build_opener
 
 from graphx_workers.config import WorkerSettings
 from graphx_workers.sdk import (
@@ -23,20 +20,17 @@ from graphx_workers.sdk import (
     RateLimitedError,
     TransientAdapterError,
 )
+from graphx_workers.sources.icij.http import NoRedirects, parse_retry_after
 from graphx_workers.sources.icij.snapshot import (
     ARCHIVE_URL,
     CHUNK_BYTES,
+    SEARCH_INDEX_VERSION,
     SnapshotFormatError,
     SnapshotStore,
 )
 
 _IO_TIMEOUT = 15
 _DOWNLOAD_TIMEOUT = 180
-
-
-class _NoRedirects(HTTPRedirectHandler):
-    def redirect_request(self, *args: object, **kwargs: object) -> None:
-        return None
 
 
 def _download(max_bytes: int) -> Generator[bytes]:
@@ -88,7 +82,7 @@ def _download(max_bytes: int) -> Generator[bytes]:
 def _read_download(max_bytes: int) -> Generator[bytes]:
     request = Request(ARCHIVE_URL, headers={"Accept": "application/zip"})
     try:
-        with build_opener(_NoRedirects()).open(request, timeout=_IO_TIMEOUT) as response:
+        with build_opener(NoRedirects()).open(request, timeout=_IO_TIMEOUT) as response:
             if response.status != 200 or response.headers.get_content_type() != "application/zip":
                 raise SnapshotFormatError("ICIJ download did not return a ZIP")
             declared = response.headers.get("Content-Length")
@@ -115,7 +109,7 @@ def _read_download(max_bytes: int) -> Generator[bytes]:
                 raise RateLimitedError(
                     ErrorCode.SOURCE_RATE_LIMITED,
                     "ICIJ download was rate limited",
-                    retry_after_seconds=_retry_after(error.headers.get("Retry-After")),
+                    retry_after_seconds=parse_retry_after(error.headers.get("Retry-After")),
                 ) from None
             if error.code in (408, 504):
                 raise _timeout() from None
@@ -142,28 +136,31 @@ def _timeout() -> TransientAdapterError:
     return TransientAdapterError(ErrorCode.SOURCE_TIMEOUT, "ICIJ download timed out")
 
 
-def _retry_after(value: str | None) -> int | None:
-    if value is None:
-        return None
-    value = value.strip()
-    try:
-        if value.isascii() and value.isdecimal():
-            return max(1, int(value))
-        date = parsedate_to_datetime(value)
-        if date.tzinfo is not None:
-            return max(1, math.ceil((date - datetime.now(UTC)).total_seconds()))
-    except TypeError, ValueError, OverflowError:
-        pass
-    return None
-
-
 def main() -> int:
-    argparse.ArgumentParser(description=__doc__).parse_args()
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--reindex", action="store_true", help="rebuild from the cached official ZIP")
+    mode.add_argument("--ensure", action="store_true", help="prepare the snapshot if needed")
+    args = parser.parse_args()
     settings = WorkerSettings()
     store = SnapshotStore(settings.icij_snapshot_directory, settings.artifact_max_bytes)
     try:
-        with closing(_download(store.max_bytes)) as chunks:
-            snapshot = store.install(chunks)
+        action = "snapshot active"
+        if args.ensure:
+            try:
+                snapshot = store.get()
+            except FileNotFoundError:
+                with closing(_download(store.max_bytes)) as chunks:
+                    snapshot = store.install(chunks)
+            else:
+                if snapshot.index_version != SEARCH_INDEX_VERSION:
+                    snapshot = store.reindex_active()
+        elif args.reindex:
+            snapshot = store.reindex_active()
+            action = "index rebuilt"
+        else:
+            with closing(_download(store.max_bytes)) as chunks:
+                snapshot = store.install(chunks)
     except AdapterError as error:
         print(f"{error.code}: {error.safe_detail}", file=sys.stderr)
         if error.retry_after_seconds is not None:
@@ -175,5 +172,5 @@ def main() -> int:
     except OSError, sqlite3.Error:
         print("SOURCE_UNAVAILABLE: could not prepare the local ICIJ snapshot", file=sys.stderr)
         return 1
-    print(f"ICIJ snapshot active: {snapshot.checksum} ({snapshot.byte_size} bytes)")
+    print(f"ICIJ {action}: {snapshot.checksum} ({snapshot.byte_size} bytes)")
     return 0

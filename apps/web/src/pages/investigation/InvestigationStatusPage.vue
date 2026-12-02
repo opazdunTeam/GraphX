@@ -62,17 +62,26 @@ function formatDateTime(value: string) {
 
 <template>
   <section class="investigation-page" aria-labelledby="page-title">
-    <h1 id="page-title">Статус расследования</h1>
-    <dl class="status-card">
+    <header class="page-heading status-heading">
+      <h1 id="page-title">Статус расследования</h1>
+      <RouterLink class="secondary-action" to="/">
+        <span>Новое расследование</span>
+      </RouterLink>
+    </header>
+    <dl class="investigation-meta">
       <div>
         <dt>Идентификатор расследования</dt>
-        <dd>{{ investigationId }}</dd>
+        <dd class="technical-value">{{ investigationId }}</dd>
       </div>
       <div
         v-if="options.history.state.acceptedInvestigationId === investigationId"
       >
         <dt>Подтверждение запуска</dt>
-        <dd>Принято в работу</dd>
+        <dd>
+          <span class="status-badge" data-status="running">
+            {{ 'Принято в работу' }}
+          </span>
+        </dd>
       </div>
     </dl>
     <LoadingState
@@ -88,54 +97,75 @@ function formatDateTime(value: string) {
       @retry="refresh"
     />
     <template v-if="snapshot">
-      <dl class="status-card">
-        <div>
-          <dt>Расследование</dt>
-          <dd>{{ investigationLabels[snapshot.status] }}</dd>
-        </div>
-        <div>
-          <dt>Этап</dt>
-          <dd>{{ stageLabels[snapshot.stage] }}</dd>
-        </div>
-        <div>
-          <dt>Завершено заданий</dt>
-          <dd>
-            {{ snapshot.progress.terminal_jobs }} из
-            {{ snapshot.progress.known_jobs }} известных
-          </dd>
-        </div>
-      </dl>
-
-      <section
-        v-if="snapshot.partial_result.succeeded_jobs > 0"
-        aria-labelledby="result-summary-title"
-      >
-        <h2 id="result-summary-title">Полученные результаты</h2>
-        <dl class="status-card">
-          <div>
-            <dt>Заданий с результатом</dt>
-            <dd>{{ snapshot.partial_result.succeeded_jobs }}</dd>
+      <div class="status-overview">
+        <section class="panel progress-panel" aria-labelledby="progress-title">
+          <div class="panel-heading">
+            <h2 id="progress-title">Ход расследования</h2>
+            <span class="status-badge" :data-status="snapshot.status">{{
+              investigationLabels[snapshot.status]
+            }}</span>
           </div>
-          <div>
-            <dt>Источников с результатом</dt>
-            <dd>{{ snapshot.partial_result.sources_with_results }}</dd>
-          </div>
-        </dl>
-      </section>
+          <dl class="status-details">
+            <div>
+              <dt>Этап</dt>
+              <dd>{{ stageLabels[snapshot.stage] }}</dd>
+            </div>
+            <div>
+              <dt>Завершено заданий</dt>
+              <dd>
+                {{ snapshot.progress.terminal_jobs }} из
+                {{ snapshot.progress.known_jobs }} известных
+              </dd>
+            </div>
+          </dl>
+          <progress
+            v-if="snapshot.progress.known_jobs > 0"
+            class="job-progress"
+            aria-label="Завершённые задания"
+            :value="snapshot.progress.terminal_jobs"
+            :max="snapshot.progress.known_jobs"
+          />
+        </section>
+        <section
+          v-if="snapshot.partial_result.succeeded_jobs > 0"
+          class="panel result-panel"
+          aria-labelledby="result-summary-title"
+        >
+          <h2 id="result-summary-title">Полученные результаты</h2>
+          <dl class="result-metrics">
+            <div>
+              <dt>Заданий с результатом</dt>
+              <dd>{{ snapshot.partial_result.succeeded_jobs }}</dd>
+            </div>
+            <div>
+              <dt>Источников с результатом</dt>
+              <dd>{{ snapshot.partial_result.sources_with_results }}</dd>
+            </div>
+          </dl>
+        </section>
+      </div>
 
-      <section aria-labelledby="source-status-title">
+      <section class="sources-section" aria-labelledby="source-status-title">
         <h2 id="source-status-title">Источники расследования</h2>
         <EmptyState
           v-if="snapshot.sources.length === 0"
           title="Источников пока нет"
         />
         <ul v-else class="source-status-list">
-          <li v-for="source in snapshot.sources" :key="source.source_code">
+          <li
+            v-for="source in snapshot.sources"
+            :key="source.source_code"
+            class="panel source-status"
+          >
             <h3>{{ source.source_code }}</h3>
-            <dl class="status-card">
+            <dl class="status-details source-details">
               <div>
-                <dt>Состояние</dt>
-                <dd>{{ sourceLabels[source.status] }}</dd>
+                <dt class="visually-hidden">Состояние</dt>
+                <dd>
+                  <span class="status-badge" :data-status="source.status">{{
+                    sourceLabels[source.status]
+                  }}</span>
+                </dd>
               </div>
               <div>
                 <dt>Попытки</dt>
@@ -146,9 +176,9 @@ function formatDateTime(value: string) {
                 <dd>{{ source.succeeded_job_count }}</dd>
               </div>
               <div>
-                <dt>Последнее изменение</dt>
+                <dt>Обновлено</dt>
                 <dd>
-                  <time :datetime="source.updated_at">
+                  <time class="technical-value" :datetime="source.updated_at">
                     {{ formatDateTime(source.updated_at) }}
                   </time>
                 </dd>
@@ -156,12 +186,18 @@ function formatDateTime(value: string) {
               <div v-if="source.next_attempt_at">
                 <dt>Следующая попытка</dt>
                 <dd>
-                  <time :datetime="source.next_attempt_at">
+                  <time
+                    class="technical-value"
+                    :datetime="source.next_attempt_at"
+                  >
                     {{ formatDateTime(source.next_attempt_at) }}
                   </time>
                 </dd>
               </div>
-              <div v-if="source.error_detail || source.error_code">
+              <div
+                v-if="source.error_detail || source.error_code"
+                class="source-error"
+              >
                 <dt>Последняя проблема</dt>
                 <dd>{{ source.error_detail || source.error_code }}</dd>
               </div>
@@ -170,24 +206,5 @@ function formatDateTime(value: string) {
         </ul>
       </section>
     </template>
-    <RouterLink to="/">Новое расследование</RouterLink>
   </section>
 </template>
-
-<style scoped>
-.investigation-page > :not(h1) {
-  margin-block: 1rem;
-}
-
-.source-status-list {
-  display: grid;
-  gap: 1rem;
-  padding: 0;
-  list-style: none;
-}
-
-.source-status-list h3 {
-  margin: 0 0 0.5rem;
-  overflow-wrap: anywhere;
-}
-</style>

@@ -39,84 +39,25 @@ landing/          статический лендинг для демонстр�
 
 ## Начало работы
 
-Требуются Go 1.27, Python 3.15, `uv`, Node.js 24, pnpm 11, GNU Make и Docker Compose для локальной PostgreSQL 18. `.env.example` содержит общий перечень переменных проекта. Значения передаются через shell, Compose или среду запуска; автоматическая загрузка `.env` не является частью runtime.
+Для ручного тестирования нужен Docker с Compose. Выполните команду из корня репозитория:
 
-Команды выполняются из корня репозитория. API, workers и web запускаются в отдельных терминалах. Правила запуска и проверки Go-модуля описаны в [`apps/api/README.md`](apps/api/README.md#запуск-и-проверка).
-
-### Windows (PowerShell): запуск
-
-```powershell
-# Терминал 1: API
-cd apps/api
-$env:POSTGRES_DSN = "postgres://test_user:test_password@localhost:5433/graphx_test?sslmode=disable"
-docker compose -f docker-compose.test.yaml up -d --wait
-go run ./cmd/api
+```text
+docker compose up --build --wait
 ```
 
-```powershell
-# Терминал 2: workers
-cd workers
-uv sync
-uv run graphx-source-worker --check
-uv run graphx-document-worker --check
-uv run graphx-browser-worker --check
-```
+Compose соберёт приложение, поднимет базу, очередь и хранилище, применит миграции и запустит API, воркер и веб-интерфейс. При первом запуске он также скачает официальный снимок ICIJ. Следующие запуски используют сохранённый снимок.
 
-```powershell
-# Терминал 3: web
-cd apps/web
-pnpm install --frozen-lockfile
-pnpm dev
-```
+Откройте [http://127.0.0.1:5173](http://127.0.0.1:5173/). Если порт занят, укажите другой в переменной `GRAPHX_PORT`. Для проверки поиска выберите ICIJ и введите `Сигмюндюр Давид Гюннлёйгссон`. Для тестовых данных выберите `Fixture` и введите `Ada Fixture`.
 
-### Linux: запуск
+`docker compose down` остановит GraphX и удалит контейнеры, сохранив данные. Для полного сброса этого стенда используйте `docker compose down -v`. Это удалит его базу, артефакты и кэш ICIJ. Если запуск прервался, проверьте состояние через `docker compose ps -a` и сообщения через `docker compose logs`.
 
-```bash
-# Терминал 1: API
-cd apps/api
-export POSTGRES_DSN='postgres://test_user:test_password@localhost:5433/graphx_test?sslmode=disable'
-docker compose -f docker-compose.test.yaml up -d --wait
-go run ./cmd/api
-```
-
-```bash
-# Терминал 2: workers
-cd workers
-uv sync
-uv run graphx-source-worker --check
-uv run graphx-document-worker --check
-uv run graphx-browser-worker --check
-```
-
-```bash
-# Терминал 3: web
-cd apps/web
-pnpm install --frozen-lockfile
-pnpm dev
-```
+Для разработки и запуска отдельных компонентов см. [руководство](docs/15-development.md#начало-работы) и [`.env.example`](.env.example).
 
 ## Проверка изменений
 
-### Windows (PowerShell): проверка
+Команды выполняются из корня репозитория.
 
-```powershell
-cd apps/api
-make check
-
-cd ../../workers
-uv run ruff format --check .
-uv run ruff check .
-uv run mypy
-uv run pytest
-
-cd ../apps/web
-pnpm check
-pnpm build
-```
-
-### Linux: проверка
-
-```bash
+```text
 cd apps/api
 make check
 

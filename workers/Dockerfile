@@ -9,7 +9,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     UV_NO_CACHE=1
 
 RUN useradd --create-home --uid 10001 graphx \
-    && install -d -o graphx -g graphx /var/lib/graphx/worker-replay
+    && install -d -o graphx -g graphx /var/lib/graphx/worker-replay /var/lib/graphx/icij
 WORKDIR /app
 COPY --from=uv /uv /uvx /bin/
 COPY workers/pyproject.toml workers/uv.lock workers/README.md ./

@@ -46,6 +46,7 @@ type SourceCollectOutboxFactory struct {
 }
 
 var _ investigations.OutboxFactory = (*SourceCollectOutboxFactory)(nil)
+var _ investigations.EnrichmentFactory = (*SourceCollectOutboxFactory)(nil)
 var _ investigations.OutboxMessage = PreparedOutboxMessage{}
 var _ retries.MessageFactory = (*SourceCollectOutboxFactory)(nil)
 
@@ -100,6 +101,70 @@ func (f *SourceCollectOutboxFactory) PrepareSourceCollect(
 			MessageID:       outboxID,
 			JobID:           jobID,
 			InvestigationID: investigationID,
+			AttemptNo:       1,
+		},
+	)
+}
+
+func (f *SourceCollectOutboxFactory) PrepareEnrichment(
+	command investigations.EnrichmentCommand,
+) (investigations.OutboxMessage, error) {
+	if f == nil || f.registry == nil {
+		return nil, errors.New("RabbitMQ schema registry is required")
+	}
+	if command.Subject.Type != "person" && command.Subject.Type != "organization" {
+		return nil, errors.New("enrichment subject type must be person or organization")
+	}
+	if command.Limits.EntityLimit < 1 {
+		return nil, errors.New("enrichment record limit must be positive")
+	}
+	if _, err := uuid.Parse(command.CausationID); err != nil {
+		return nil, errors.New("enrichment causation_id must be a UUID")
+	}
+	if _, err := uuid.Parse(command.RootCommandID); err != nil {
+		return nil, errors.New("enrichment root_command_id must be a UUID")
+	}
+
+	query := SourceQuery{
+		Type:        command.Subject.Type,
+		Identifiers: command.Subject.Identifiers,
+	}
+	if command.Subject.Name != nil {
+		query.Name = command.Subject.Name
+	}
+	causationID := command.CausationID
+	envelope := Envelope[SourceCollectRequestedPayload]{
+		MessageID:     command.OutboxID,
+		Type:          SourceCollectRequestedType,
+		SchemaVersion: 1,
+		OccurredAt:    command.Now,
+		CorrelationID: command.InvestigationID,
+		CausationID:   &causationID,
+		Producer:      "graphx-api",
+		RootCommandID: command.RootCommandID,
+		Payload: SourceCollectRequestedPayload{
+			JobID:           command.JobID,
+			AttemptNo:       1,
+			InvestigationID: command.InvestigationID,
+			Source:          command.SourceCode,
+			Operation:       SourceSearchSubjectOperation,
+			Purpose:         "enrichment",
+			Query:           query,
+			Limits: CollectLimits{
+				MaxRecords:     command.Limits.EntityLimit,
+				MaxBytes:       1 << 20,
+				TimeoutSeconds: 30,
+			},
+			Deadline: command.Now.Add(30 * time.Second),
+		},
+	}
+	return PrepareSourceCollectRequestedMessage(
+		f.registry,
+		envelope,
+		SourceCollectRequestedIdentity{
+			MessageID:       command.OutboxID,
+			JobID:           command.JobID,
+			InvestigationID: command.InvestigationID,
 			AttemptNo:       1,
 		},
 	)

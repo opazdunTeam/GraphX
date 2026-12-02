@@ -2,6 +2,7 @@ package matching
 
 import (
 	"fmt"
+	"math"
 	"reflect"
 	"testing"
 )
@@ -18,6 +19,25 @@ func TestCandidateConfigValidation(t *testing.T) {
 	}
 	if err := valid.Validate(); err != nil {
 		t.Fatalf("Version1CandidateConfig().Validate() error = %v", err)
+	}
+}
+
+func TestCandidateDoesNotUseBirthDateFromIncompatibleRecordForStrongFeature(t *testing.T) {
+	const dob = "1980-03-05"
+	query := Query{EntityType: "person", Dates: map[string]string{"date_of_birth": dob}}
+	evidence := CandidateEvidence{
+		EntityID: "person", EntityType: "person", ExactFullName: true,
+		Dates: map[string][]string{"date_of_birth": {dob}}, ConflictingEntityType: true,
+	}
+	candidates, err := GenerateCandidates(query, []CandidateEvidence{evidence}, CurrentCandidateConfig())
+	if err != nil || len(candidates) != 1 {
+		t.Fatalf("GenerateCandidates() = %#v, %v", candidates, err)
+	}
+	candidate := candidates[0]
+	if !reflect.DeepEqual(candidate.Conflicts, []string{"conflicting_entity_type"}) ||
+		len(candidate.Features) != 1 || candidate.Features[0].Name != "exact_date_of_birth" ||
+		candidate.Features[0].Strength != "weak" {
+		t.Fatalf("incompatible source record evidence = %#v", candidate)
 	}
 }
 
@@ -110,18 +130,90 @@ func TestGenerateCandidatesUsesFullDatesAndTypeFilter(t *testing.T) {
 	}
 }
 
+func TestNormalizeCandidateQueryRejectsConflictingDateAliases(t *testing.T) {
+	query := Query{Dates: map[string]string{
+		"date_of_birth":   "2000-01-01",
+		" date_of_birth ": "2000-01-02",
+	}}
+	if _, err := NormalizeCandidateQuery(query); err == nil {
+		t.Fatal("NormalizeCandidateQuery() accepted two dates for a canonical field")
+	}
+	query.Dates[" date_of_birth "] = " 2000-01-01 "
+	got, err := NormalizeCandidateQuery(query)
+	if err != nil || !reflect.DeepEqual(got.Dates, map[string]string{"date_of_birth": "2000-01-01"}) {
+		t.Fatalf("date normalization: %v, %v", got.Dates, err)
+	}
+}
+
+func TestGenerateCandidatesDistinguishesIdentifierNamespaceDelimiters(t *testing.T) {
+	first := Identifier{Type: "a:b", Jurisdiction: "c", Value: "same"}
+	second := Identifier{Type: "a", Jurisdiction: "b:c", Value: "same"}
+	firstConflict, secondConflict := first, second
+	firstConflict.Value, secondConflict.Value = "different", "different"
+	query := Query{EntityType: "person", Identifiers: []Identifier{first, second}}
+	evidence := []CandidateEvidence{
+		{EntityID: "a", EntityType: "person", Identifiers: []Identifier{first}},
+		{EntityID: "b", EntityType: "person", Identifiers: []Identifier{first, second, firstConflict, secondConflict}},
+	}
+	got, err := GenerateCandidates(query, evidence, Version2CandidateConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 || got[0].EntityID != "b" || !reflect.DeepEqual(got[0].Features, []ScoreComponent{
+		{Name: "exact_identifier:a%3Ab:c:", Score: 1},
+		{Name: "exact_identifier:a:b%3Ac:", Score: 1},
+	}) || !reflect.DeepEqual(got[0].Conflicts, []string{
+		"conflicting_identifier:a%3Ab:c:", "conflicting_identifier:a:b%3Ac:",
+	}) {
+		t.Fatalf("identifier namespaces were conflated: %#v", got)
+	}
+}
+
+func TestGenerateCandidatesUsesStoredValuesForExactEvidence(t *testing.T) {
+	query := Query{
+		EntityType: "person", Names: []string{"example person"},
+		Identifiers: []Identifier{{Type: "registry", Value: "ID-42"}},
+		Dates:       map[string]string{"date_of_birth": "2000-01-01"},
+	}
+	evidence := []CandidateEvidence{{
+		EntityID: "entity", EntityType: "person",
+		Names:       []NameEvidence{{NormalizedName: "example person"}},
+		Identifiers: []Identifier{{Type: "registry", Value: " ID-42 "}},
+		Dates:       map[string][]string{"date_of_birth": {" 2000-01-01 "}},
+	}}
+	got, err := GenerateCandidates(query, evidence, Version2CandidateConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || !reflect.DeepEqual(got[0].Features, []ScoreComponent{{Name: "exact_name", Score: 1}}) ||
+		!reflect.DeepEqual(got[0].Conflicts, []string{"conflicting_identifier:registry::"}) {
+		t.Fatalf("stored evidence disagrees with exact search: %#v", got)
+	}
+}
+
 func TestGenerateCandidatesUsesStrictNameSimilarityThreshold(t *testing.T) {
 	query := Query{EntityType: "person", Names: []string{"query name"}}
+	threshold := float32(Version1CandidateConfig().NameSimilarityThreshold())
 	got, err := GenerateCandidates(query, []CandidateEvidence{
 		{
 			EntityID:   "at-threshold",
 			EntityType: "person",
-			Names:      []NameEvidence{{NormalizedName: "equal", Similarity: 0.3}},
+			Names:      []NameEvidence{{NormalizedName: "equal", Similarity: float64(threshold)}},
+		},
+		{
+			EntityID:   "variant-at-threshold",
+			EntityType: "person",
+			Names: []NameEvidence{{
+				NormalizedName: "variant equal",
+				Similarity:     float64(threshold),
+				VariantType:    NameVariantTransliteration,
+				VariantVersion: Version1CandidateConfig().NameVariantVersion(),
+			}},
 		},
 		{
 			EntityID:   "above-threshold",
 			EntityType: "person",
-			Names:      []NameEvidence{{NormalizedName: "similar", Similarity: 0.300001}},
+			Names:      []NameEvidence{{NormalizedName: "similar", Similarity: float64(math.Nextafter32(threshold, 1))}},
 		},
 	}, Version1CandidateConfig())
 	if err != nil {
@@ -145,12 +237,12 @@ func TestGenerateCandidatesKeepsNameVariantsWeakAndVersioned(t *testing.T) {
 				VariantVersion: NameVariantVersion,
 			}},
 		}},
-		Version1CandidateConfig(),
+		CurrentCandidateConfig(),
 	)
 	if err != nil {
 		t.Fatalf("GenerateCandidates() error = %v", err)
 	}
-	if len(got) != 1 || got[0].Recommendation != "review" || got[0].Score != maximumWeakNameVariantScore {
+	if len(got) != 1 || got[0].Recommendation != "review" || got[0].Score != MaximumWeakNameVariantScore {
 		t.Fatalf("variant-only candidate = %#v, want a weak review candidate", got)
 	}
 
@@ -163,7 +255,7 @@ func TestGenerateCandidatesKeepsNameVariantsWeakAndVersioned(t *testing.T) {
 			variantFeatureFound = true
 			if feature.VariantType != NameVariantTransliteration ||
 				feature.VariantVersion != NameVariantVersion ||
-				feature.Score != maximumWeakNameVariantScore {
+				feature.Score != MaximumWeakNameVariantScore {
 				t.Fatalf("variant feature = %#v", feature)
 			}
 		}

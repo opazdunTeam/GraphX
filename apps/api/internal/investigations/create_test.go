@@ -2,6 +2,7 @@ package investigations
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 )
 
@@ -30,6 +31,11 @@ func TestNormalizeSubject(t *testing.T) {
 			name:     "Unicode case folding",
 			input:    "Straße",
 			expected: "strasse",
+		},
+		{
+			name:     "Unicode case folding of both Cherokee forms",
+			input:    "\u13a0\u13f0 \uab70\u13f8",
+			expected: "\u13a0\u13f0 \u13a0\u13f0",
 		},
 		{
 			name:     "empty whitespace components collapse without loss",
@@ -84,6 +90,27 @@ func TestNormalizeSubjectRejectsEmptyNameComponents(t *testing.T) {
 	}
 }
 
+func TestNormalizeSubjectLongCombiningSequence(t *testing.T) {
+	acuteMarks := strings.Repeat("\u0301", 30)
+	for _, tt := range []struct {
+		input string
+		want  string
+	}{
+		{input: "A" + acuteMarks + "\u0323", want: "\u1ea1" + acuteMarks},
+		{input: "A\u0323" + acuteMarks, want: "\u1ea1" + acuteMarks},
+		{input: "A" + acuteMarks + "\u034f\u0323", want: "\u00e1" + strings.Repeat("\u0301", 29) + "\u034f\u0323"},
+		{input: acuteMarks + "\u0323 \u1100\u1161", want: "\u0323" + acuteMarks + " \uac00"},
+	} {
+		normalized, err := NormalizeSubject(Subject{Type: "person", Name: &tt.input})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := *normalized.Name; got != tt.want {
+			t.Errorf("NormalizeSubject(%+q) = %+q, want %+q", tt.input, got, tt.want)
+		}
+	}
+}
+
 func TestNormalizeSubjectIdentifierOnlyHasNoNameVersion(t *testing.T) {
 	normalized, err := NormalizeSubject(Subject{
 		Type:        "organization",
@@ -98,9 +125,14 @@ func TestNormalizeSubjectIdentifierOnlyHasNoNameVersion(t *testing.T) {
 	}
 }
 
-func TestMarshalNormalizedSubjectIncludesNameNormalizationVersion(t *testing.T) {
-	name := "  ИВАНОВ\tИванович "
-	raw, err := MarshalNormalizedSubject(Subject{Type: "person", Name: &name})
+func TestMarshalNormalizedSubjectPreservesNameAndVersion(t *testing.T) {
+	const version = "graphx-subject-name/1.0.0"
+	name := "\u00e1" + strings.Repeat("\u0301", 29) + "\u034f\u0323"
+	raw, err := MarshalNormalizedSubject(Subject{
+		Type:                 "person",
+		Name:                 &name,
+		NormalizationVersion: version,
+	})
 	if err != nil {
 		t.Fatalf("MarshalNormalizedSubject() error = %v", err)
 	}
@@ -108,12 +140,23 @@ func TestMarshalNormalizedSubjectIncludesNameNormalizationVersion(t *testing.T) 
 	if err := json.Unmarshal(raw, &result); err != nil {
 		t.Fatalf("decode normalized subject: %v", err)
 	}
-	if result["name"] != "иванов иванович" {
-		t.Fatalf("normalized name = %q, want %q", result["name"], "иванов иванович")
+	if result["name"] != name {
+		t.Fatalf("normalized name = %q, want %q", result["name"], name)
 	}
-	if result["normalization_version"] != SubjectNameNormalizationVersion {
-		t.Fatalf("normalization version = %q, want %q",
-			result["normalization_version"], SubjectNameNormalizationVersion)
+	if result["normalization_version"] != version {
+		t.Fatalf("normalization version = %q, want %q", result["normalization_version"], version)
+	}
+}
+
+func TestMarshalNormalizedSubjectRequiresNameAndVersionTogether(t *testing.T) {
+	name := "ada lovelace"
+	for _, subject := range []Subject{
+		{Type: "person", Name: &name},
+		{Type: "person", NormalizationVersion: SubjectNameNormalizationVersion},
+	} {
+		if _, err := MarshalNormalizedSubject(subject); err == nil {
+			t.Errorf("MarshalNormalizedSubject(%#v) error = nil, want validation error", subject)
+		}
 	}
 }
 

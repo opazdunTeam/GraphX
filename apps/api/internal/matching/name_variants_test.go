@@ -49,6 +49,18 @@ func TestGenerateNameVariantsTransliteratesBothDirections(t *testing.T) {
 			wantValue:   "dzhon shcherbakov",
 			wantVariant: NameVariantTransliteration,
 		},
+		{
+			name:        "Explicit Latin soft sign",
+			input:       "Lyumen Dal'",
+			wantValue:   "люмен даль",
+			wantVariant: NameVariantTransliteration,
+		},
+		{
+			name:        "Explicit Latin hard sign",
+			input:       `Pod"yarkov`,
+			wantValue:   "подъярков",
+			wantVariant: NameVariantTransliteration,
+		},
 	}
 
 	for _, tt := range tests {
@@ -99,13 +111,65 @@ func TestGenerateNameVariantsCreatesBoundedInitialAndComponentOrderForms(t *test
 		type_ string
 	}{
 		{value: "j. ronald reuel tolkien", type_: NameVariantInitials},
-		{value: "j. r. r. tolkien", type_: NameVariantInitials},
+		{value: "john r. reuel tolkien", type_: NameVariantInitials},
 		{value: "tolkien ronald reuel john", type_: NameVariantComponentOrder},
 		{value: "j. r. r. tolkien", type_: NameVariantInitials},
 	} {
 		variant, ok := findNameVariant(first, expected.value)
 		if !ok || variant.Type != expected.type_ {
 			t.Errorf("variant %q = %#v, want type %q", expected.value, variant, expected.type_)
+		}
+	}
+}
+
+func TestGenerateNameVariantsCoversGoldenNameOrders(t *testing.T) {
+	for _, pair := range [][2]string{
+		{"Селвин Ор Альв", "альв селвин ор"},
+		{"Альв Селвин Ор", "селвин ор альв"},
+	} {
+		variant, ok := findNameVariant(GenerateNameVariants(pair[0], "person"), pair[1])
+		if !ok || variant.Type != NameVariantComponentOrder {
+			t.Errorf("order variant for %q = %#v, want %q", pair[0], variant, pair[1])
+		}
+	}
+}
+
+func TestGenerateNameVariantsAbbreviatesTransliteratedComponents(t *testing.T) {
+	variant, ok := findNameVariant(GenerateNameVariants("Щера Альв", "person"), "s. al'v")
+	if !ok || variant.Type != NameVariantTransliteratedInitials {
+		t.Fatalf("transliterated initial variant = %#v", variant)
+	}
+}
+
+func TestGenerateNameVariantsFiltersOversizedResults(t *testing.T) {
+	for _, name := range []string{strings.Repeat("x", 512), strings.Repeat("щ", 256)} {
+		if variants := GenerateNameVariants(name, "person"); len(variants) != 0 {
+			t.Errorf("generated %d oversized variants", len(variants))
+		}
+	}
+}
+
+func TestGenerateNameVariantsChecksLengthAfterCanonicalComposition(t *testing.T) {
+	composed := strings.Repeat("й", 130)
+	decomposed := strings.Repeat("и\u0306", 130)
+	want := GenerateNameVariants(composed, "person")
+	if len(want) == 0 {
+		t.Fatal("canonical input has no variants")
+	}
+	if got := GenerateNameVariants(decomposed, "person"); !reflect.DeepEqual(got, want) {
+		t.Fatalf("canonical equivalents yielded different variants: got %#v, want %#v", got, want)
+	}
+}
+
+func TestLegacyCandidateConfigsKeepOriginalNameVariantRules(t *testing.T) {
+	for _, config := range []CandidateConfig{Version1CandidateConfig(), Version2CandidateConfig()} {
+		variants := config.GenerateNameVariants("Селвин Ор Альв", "person")
+		if _, ok := findNameVariant(variants, "альв селвин ор"); ok {
+			t.Errorf("%s unexpectedly includes rotation", config.AlgorithmVersion())
+		}
+		variant, ok := findNameVariant(variants, "альв ор селвин")
+		if !ok || variant.Version != "graphx-name-variant/1.0.0" {
+			t.Errorf("%s legacy variant = %#v", config.AlgorithmVersion(), variant)
 		}
 	}
 }
@@ -130,7 +194,7 @@ func TestGenerateNameVariantsPreservesUnsupportedAndMixedScripts(t *testing.T) {
 			}
 		}
 	}
-	for _, name := range []string{"Straße Holding", "İvan Petrov", "ﬃ Ivanov"} {
+	for _, name := range []string{"Straße Holding", "İvan Petrov", "ﬃ Ivanov", "Иван Пetroв"} {
 		for _, variant := range GenerateNameVariants(name, "person") {
 			if variant.Type == NameVariantTransliteration ||
 				variant.Type == NameVariantTransliteratedInitials ||

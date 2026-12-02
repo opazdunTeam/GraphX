@@ -24,6 +24,15 @@ from zipfile import ZIP_DEFLATED, ZIP_STORED, BadZipFile, ZipFile, ZipInfo
 from zlib import MAX_WBITS, decompressobj
 from zlib import error as ZlibError
 
+from graphx_workers.sources.icij.names import (
+    NameForm,
+    fuzzy_keys,
+    match_methods,
+    name_forms,
+    partial_forms,
+    phonetic_keys,
+)
+
 ARCHIVE_URL = "https://offshoreleaks-data.icij.org/offshoreleaks/csv/full-oldb.LATEST.zip"
 ARCHIVE_NAME = "full-oldb.zip"
 INDEX_NAME = "index.sqlite"
@@ -35,7 +44,11 @@ _CSV_RECORD_MAX_CHARS = 256 * 1024
 _INDEX_MAX_BYTES = 512 * 1024 * 1024
 CSV_HEADER = ("node_id", "name", "countries", "country_codes", "sourceID", "valid_until", "note")
 CHUNK_BYTES = 256 * 1024
-_INDEX_VERSION = 2
+LEGACY_INDEX_VERSION = 2
+PATRONYMIC_INDEX_VERSION = 3
+PARTIAL_INDEX_VERSION = 4
+PHONETIC_INDEX_VERSION = 5
+SEARCH_INDEX_VERSION = PHONETIC_INDEX_VERSION
 _HASH = re.compile(r"[0-9a-f]{64}")
 _GENERATION = re.compile(r"[0-9a-f]{32}")
 _NODE_ID = re.compile(r"[0-9]{1,32}")
@@ -66,6 +79,7 @@ class Officer:
     row_number: int
     normalized_name: str
     fields: dict[str, str]
+    search_methods: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -75,6 +89,7 @@ class Snapshot:
     retrieved_at: datetime
     byte_size: int
     index_sha256: str
+    index_version: int
 
     async def archive_chunks(self) -> AsyncGenerator[bytes]:
         digest = sha256()
@@ -101,6 +116,7 @@ class Snapshot:
 
     def search(self, normalized_name: str, limit: int) -> Generator[Officer]:
         with closing(_open_index(self.directory)) as db:
+            seen: set[str] = set()
             rows = db.execute(
                 "SELECT csv_row, node_id, name, countries, country_codes, source_id, valid_until, "
                 "note FROM officers INDEXED BY officer_name "
@@ -108,9 +124,114 @@ class Snapshot:
                 (normalized_name, limit),
             )
             for row_number, *fields in rows:
+                seen.add(fields[0])
                 yield Officer(
-                    row_number, normalized_name, dict(zip(CSV_HEADER, fields, strict=True))
+                    row_number,
+                    normalized_name,
+                    dict(zip(CSV_HEADER, fields, strict=True)),
+                    ("exact",) if self.index_version > LEGACY_INDEX_VERSION else (),
                 )
+            if self.index_version == LEGACY_INDEX_VERSION or len(seen) >= limit:
+                return
+
+            for keys, query, kind, fuzzy in self._variant_passes(normalized_name):
+                if kind == _PHONETIC_KEY and seen:
+                    return
+                with closing(
+                    db.execute(_VARIANT_SEARCH_SQL, (json.dumps(list(keys)), kind, limit))
+                ) as variants:
+                    for row_number, *fields in variants:
+                        if fields[0] in seen:
+                            continue
+                        stored_name = name_key(fields[1])
+                        stored_forms = name_forms(
+                            stored_name, extended_latin=self.index_version >= PARTIAL_INDEX_VERSION
+                        )
+                        if not stored_forms:
+                            raise SnapshotFormatError("ICIJ search key does not match its row")
+                        if kind == _PHONETIC_KEY and query is not None:
+                            if not keys.keys() & set(phonetic_keys(stored_forms[0])):
+                                raise SnapshotFormatError("ICIJ search key does not match its row")
+                            methods = match_methods(
+                                query, stored_forms[0], fuzzy=False, phonetic=True
+                            )
+                        elif query is None:
+                            candidate_pairs = partial_forms(stored_forms[0])
+                            shared = keys.keys() & candidate_pairs.keys()
+                            if not shared:
+                                raise SnapshotFormatError("ICIJ search key does not match its row")
+                            key = min(shared)
+                            methods = match_methods(
+                                keys[key], candidate_pairs[key], fuzzy=False, omitted_component=True
+                            )
+                        else:
+                            if len(stored_forms) <= kind:
+                                raise SnapshotFormatError("ICIJ search key does not match its row")
+                            methods = match_methods(query, stored_forms[kind], fuzzy=fuzzy)
+                        seen.add(fields[0])
+                        yield Officer(
+                            row_number,
+                            stored_name,
+                            dict(zip(CSV_HEADER, fields, strict=True)),
+                            methods,
+                        )
+                        if len(seen) >= limit:
+                            return
+
+    def _variant_passes(
+        self, normalized_name: str
+    ) -> Generator[tuple[dict[str, NameForm], NameForm | None, int, bool]]:
+        extended = self.index_version >= PARTIAL_INDEX_VERSION
+        forms = name_forms(normalized_name, extended_latin=extended)
+        if not forms:
+            return
+        full = forms[0]
+        passes = [(full, 0)]
+        if len(forms) == 2:
+            passes.append((forms[1], 0))
+        elif len(full.folded) == 2:
+            passes.append((full, 1))
+        for fuzzy in (False, True):
+            for query, kind in passes:
+                keys = fuzzy_keys(query) if fuzzy else [query.key]
+                if keys:
+                    yield dict.fromkeys(keys, query), query, kind, fuzzy
+        if extended:
+            pairs = partial_forms(full)
+            if pairs:
+                kind = _PARTIAL_KEY if len(full.folded) == 2 else 0
+                yield pairs, None, kind, False
+        if self.index_version >= PHONETIC_INDEX_VERSION and (keys := phonetic_keys(full)):
+            yield dict.fromkeys(keys, full), full, _PHONETIC_KEY, False
+
+
+_PARTIAL_KEY = 2
+_PHONETIC_KEY = 3
+_VARIANT_SEARCH_SQL = """
+    SELECT csv_row, officers.node_id, name, countries, country_codes, source_id, valid_until, note
+    FROM (
+        SELECT DISTINCT lookup.node_id
+        FROM json_each(?) AS keys
+        CROSS JOIN officer_name_keys AS lookup
+        WHERE lookup.search_key = keys.value AND lookup.shortened = ?
+        ORDER BY lookup.node_id LIMIT ?
+    ) AS matches
+    JOIN officers ON officers.node_id = matches.node_id
+    ORDER BY officers.node_id
+"""
+
+
+def _index_name_keys(name: str, version: int) -> Generator[tuple[str, int]]:
+    extended = version >= PARTIAL_INDEX_VERSION
+    forms = name_forms(name, extended_latin=extended)
+    for form in forms:
+        yield form.key, int(form.without_patronymic)
+    if extended and forms and len(forms[0].folded) == 3:
+        for key in partial_forms(forms[0]):
+            yield key, _PARTIAL_KEY
+    if version >= PHONETIC_INDEX_VERSION and forms:
+        for key in phonetic_keys(forms[0]):
+            yield key, _PHONETIC_KEY
 
 
 class SnapshotStore:
@@ -118,13 +239,30 @@ class SnapshotStore:
         self.directory = directory
         self.max_bytes = min(max_bytes, ARCHIVE_MAX_BYTES)
 
-    def get(self, checksum: str | None = None) -> Snapshot:
+    def get(self, checksum: str | None = None, *, index_version: int | None = None) -> Snapshot:
         if checksum is None:
             checksum = _read_pointer(self.directory / "active", 66)
         if _HASH.fullmatch(checksum) is None:
             raise SnapshotFormatError("ICIJ snapshot hash is invalid")
-        root = self.directory / f"{checksum}-v{_INDEX_VERSION}"
-        generation = _read_pointer(root / "current", 34)
+        versions = (
+            (index_version,)
+            if index_version is not None
+            else (
+                SEARCH_INDEX_VERSION,
+                PARTIAL_INDEX_VERSION,
+                PATRONYMIC_INDEX_VERSION,
+                LEGACY_INDEX_VERSION,
+            )
+        )
+        for version in versions:
+            root = self.directory / f"{checksum}-v{version}"
+            try:
+                generation = _read_pointer(root / "current", 34)
+            except FileNotFoundError:
+                continue
+            break
+        else:
+            raise FileNotFoundError("ICIJ snapshot index is unavailable")
         if _GENERATION.fullmatch(generation) is None:
             raise SnapshotFormatError("ICIJ snapshot generation is invalid")
         directory = root / generation
@@ -154,9 +292,16 @@ class SnapshotStore:
             raise SnapshotFormatError("ICIJ index timestamp is invalid") from error
         if retrieved_at.utcoffset() is None:
             raise SnapshotFormatError("ICIJ index timestamp has no timezone")
-        return Snapshot(directory, checksum, retrieved_at, size, index_digest)
+        return Snapshot(directory, checksum, retrieved_at, size, index_digest, version)
 
-    def install(self, chunks: Iterable[bytes], retrieved_at: datetime | None = None) -> Snapshot:
+    def install(
+        self,
+        chunks: Iterable[bytes],
+        retrieved_at: datetime | None = None,
+        *,
+        expected_checksum: str | None = None,
+        activate: bool = True,
+    ) -> Snapshot:
         """Stage original bytes, build the index, then atomically select the pair."""
         self.directory.mkdir(parents=True, exist_ok=True)
         with TemporaryDirectory(prefix=".refresh-", dir=self.directory) as staging:
@@ -165,6 +310,8 @@ class SnapshotStore:
             pair.mkdir()
             archive = pair / ARCHIVE_NAME
             size, checksum = _save_archive(archive, chunks, self.max_bytes)
+            if expected_checksum is not None and checksum != expected_checksum:
+                raise SnapshotFormatError("ICIJ archive does not match its snapshot checksum")
             timestamp = retrieved_at or datetime.now(UTC)
             if timestamp.utcoffset() is None:
                 raise ValueError("ICIJ retrieval timestamp must include a timezone")
@@ -183,24 +330,35 @@ class SnapshotStore:
                 encoding="ascii",
             )
             if not self._verified_existing_pair(checksum, size):
-                root = self.directory / f"{checksum}-v{_INDEX_VERSION}"
+                root = self.directory / f"{checksum}-v{SEARCH_INDEX_VERSION}"
                 root.mkdir(exist_ok=True)
                 generation = uuid4().hex
                 pair.rename(root / generation)
                 pointer = work / "current"
                 pointer.write_text(generation + "\n", encoding="ascii")
                 _replace_pointer(pointer, root / "current")
-            snapshot = self.get(checksum)
+            snapshot = self.get(checksum, index_version=SEARCH_INDEX_VERSION)
             if snapshot.byte_size != size:
                 raise SnapshotFormatError("ICIJ index size does not match its archive")
-            pointer = work / "active"
-            pointer.write_text(checksum + "\n", encoding="ascii")
-            _replace_pointer(pointer, self.directory / "active")
+            if activate:
+                pointer = work / "active"
+                pointer.write_text(checksum + "\n", encoding="ascii")
+                _replace_pointer(pointer, self.directory / "active")
             return snapshot
+
+    def reindex_active(self) -> Snapshot:
+        snapshot = self.get()
+        with (snapshot.directory / ARCHIVE_NAME).open("rb") as archive:
+            return self.install(
+                _bounded_chunks(archive, snapshot.byte_size),
+                snapshot.retrieved_at,
+                expected_checksum=snapshot.checksum,
+                activate=False,
+            )
 
     def _verified_existing_pair(self, checksum: str, size: int) -> bool:
         try:
-            snapshot = self.get(checksum)
+            snapshot = self.get(checksum, index_version=SEARCH_INDEX_VERSION)
             if snapshot.byte_size != size:
                 return False
             with (snapshot.directory / ARCHIVE_NAME).open("rb") as archive:
@@ -322,6 +480,19 @@ def _build_index(directory: Path) -> None:
                 )
                 db.executemany("INSERT INTO officers VALUES (?,?,?,?,?,?,?,?,?)", _rows(csv_file))
                 db.execute("CREATE INDEX officer_name ON officers (search_name, node_id)")
+                db.execute(
+                    "CREATE TABLE officer_name_keys (search_key TEXT NOT NULL, "
+                    "shortened INTEGER NOT NULL, node_id TEXT NOT NULL, "
+                    "PRIMARY KEY (search_key, shortened, node_id)) WITHOUT ROWID"
+                )
+                db.executemany(
+                    "INSERT INTO officer_name_keys VALUES (?,?,?)",
+                    (
+                        (key, kind, node_id)
+                        for node_id, name in db.execute("SELECT node_id, search_name FROM officers")
+                        for key, kind in _index_name_keys(name, SEARCH_INDEX_VERSION)
+                    ),
+                )
     except (
         BadZipFile,
         UnicodeError,

@@ -461,14 +461,6 @@ func (h *Handler) GetReview(
 	h.notImplemented(c)
 }
 
-func (h *Handler) DecideReview(
-	c *gin.Context,
-	_ generated.ReviewID,
-	_ generated.DecideReviewParams,
-) {
-	h.notImplemented(c)
-}
-
 func (h *Handler) RevertReviewDecision(
 	c *gin.Context,
 	_ generated.ReviewID,

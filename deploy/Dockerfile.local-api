@@ -1,0 +1,12 @@
+# syntax=docker/dockerfile:1
+FROM golang:1.27.3-alpine AS build
+
+WORKDIR /src
+COPY apps/api/go.mod apps/api/go.sum ./
+RUN go mod download
+COPY apps/api/ ./
+RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/ ./cmd/api ./cmd/consumer ./cmd/publisher
+
+FROM gcr.io/distroless/static-debian13:nonroot
+COPY --from=build /out/ /usr/local/bin/
+COPY contracts/schemas /contracts/schemas

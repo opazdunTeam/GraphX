@@ -144,7 +144,7 @@ func TestStoreApplySourceResultMaterializesAtomicallyAndDeduplicates(t *testing.
 		linkCount != 1 || runCount != 1 || recordCount != 1 || claimCount != 1 ||
 		reviewCount != 1 || candidateCount != 0 ||
 		status != "succeeded" || adapterVersion != "fixture-adapter/1" ||
-		algorithmVersion != matching.AlgorithmVersion1 {
+		algorithmVersion != matching.AlgorithmVersion4 {
 		t.Fatalf(
 			"materialized result state = inbox %d receipts %d artifacts %d links %d runs %d records %d claims %d reviews %d candidates %d status %s adapter %s matcher %s",
 			inboxCount, resultCount, artifactCount, linkCount, runCount, recordCount, claimCount,
@@ -349,6 +349,81 @@ func TestStoreApplySourceResultConcurrentDeliveriesApplyOnce(t *testing.T) {
 	}
 	if applied != 1 || duplicate != 1 {
 		t.Fatalf("concurrent results: applied = %d, duplicate = %d", applied, duplicate)
+	}
+}
+
+func TestStoreApplySourceResultDeduplicatesConcurrentIgnoredDeliveries(t *testing.T) {
+	ctx := t.Context()
+	pool, err := Open(ctx, testPostgresConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close)
+	investigationID, jobID := uuid.NewString(), uuid.NewString()
+	seedRunningInvestigation(t, ctx, pool, investigationID, "Ingest concurrent ignored results")
+	seedSourceResultJob(t, ctx, pool, jobID, investigationID, jobID)
+	if _, err := pool.Exec(ctx, "update investigations set status = 'cancelled' where id = $1", investigationID); err != nil {
+		t.Fatal(err)
+	}
+
+	lockTx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = lockTx.Rollback(ctx) }()
+	if _, err := lockTx.Exec(ctx, "select id from source_jobs where id = $1 for update", jobID); err != nil {
+		t.Fatal(err)
+	}
+	type delivery struct {
+		outcome ingestion.ResultApplyOutcome
+		err     error
+	}
+	deliveries := make(chan delivery, 2)
+	store := NewStore(pool)
+	result := testSourceResultCommand(jobID, investigationID, 1, uuid.NewString())
+	for range cap(deliveries) {
+		go func() {
+			outcome, err := store.ApplySourceResult(ctx, ingestion.DefaultResultConsumerName, result)
+			deliveries <- delivery{outcome: outcome, err: err}
+		}()
+	}
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		var waiting int
+		if err := pool.QueryRow(ctx, `
+			select count(*) from pg_stat_activity
+			where datname = current_database() and wait_event_type = 'Lock'
+				and query like '%select status, attempt_no, max_attempts, investigation_id, source_id%'
+		`).Scan(&waiting); err != nil {
+			t.Fatal(err)
+		}
+		if waiting == cap(deliveries) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("waiting deliveries = %d, want %d", waiting, cap(deliveries))
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if err := lockTx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	ignored, duplicates := 0, 0
+	for range cap(deliveries) {
+		got := <-deliveries
+		if got.err != nil || got.outcome.Applied {
+			t.Fatalf("ignored delivery = %+v, %v", got.outcome, got.err)
+		}
+		if got.outcome.Duplicate {
+			duplicates++
+		} else if got.outcome.IgnoredReason == "late_cancelled_investigation" {
+			ignored++
+		}
+	}
+	if ignored != 1 || duplicates != 1 {
+		t.Fatalf("concurrent deliveries: ignored = %d, duplicates = %d", ignored, duplicates)
 	}
 }
 

@@ -6,23 +6,15 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/opazdunTeam/GraphX/apps/api/internal/investigations"
+	"github.com/opazdunTeam/GraphX/apps/api/internal/platform/rabbitmq"
 )
-
-type testInvestigationOutboxFactory struct{}
-
-func (testInvestigationOutboxFactory) PrepareSourceCollect(
-	investigationID, jobID, outboxID, sourceCode string,
-	command investigations.CreateCommand,
-	_ time.Time,
-) (investigations.OutboxMessage, error) {
-	return sourceCollectRequestedOutboxMessage(outboxID, jobID, investigationID, 1), nil
-}
 
 func TestInvestigationCreationStoreIsIdempotentAndTransactional(t *testing.T) {
 	ctx := context.Background()
@@ -33,17 +25,20 @@ func TestInvestigationCreationStoreIsIdempotentAndTransactional(t *testing.T) {
 	t.Cleanup(pool.Close)
 	store := NewInvestigationStore(pool)
 
-	sources, err := store.ResolveSources(ctx, []string{"fixture"})
+	registry, err := rabbitmq.NewSchemaRegistry(filepath.Join("..", "..", "..", "..", "..", "..", "contracts", "schemas"))
 	if err != nil {
-		t.Fatalf("ResolveSources() error = %v", err)
+		t.Fatal(err)
+	}
+	factory, err := rabbitmq.NewSourceCollectOutboxFactory(registry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	creator, err := investigations.NewCreator(store, factory)
+	if err != nil {
+		t.Fatal(err)
 	}
 	name := "  ИВАНОВ   Иван\tИванович "
-	rawSubject, err := json.Marshal(map[string]any{
-		"subject": map[string]string{
-			"type": "person",
-			"name": name,
-		},
-	})
+	rawSubject, err := json.Marshal(map[string]string{"type": "person", "name": name})
 	if err != nil {
 		t.Fatalf("marshal raw subject: %v", err)
 	}
@@ -61,21 +56,7 @@ func TestInvestigationCreationStoreIsIdempotentAndTransactional(t *testing.T) {
 			Sources:     []string{"fixture"},
 		},
 	}
-	command.InvestigationID = "10000000-0000-4000-8000-000000000091"
-	jobID := "20000000-0000-4000-8000-000000000091"
-	outboxID := "30000000-0000-4000-8000-000000000091"
-	message, err := testInvestigationOutboxFactory{}.PrepareSourceCollect(
-		command.InvestigationID, jobID, outboxID, "fixture", command, time.Now().UTC(),
-	)
-	if err != nil {
-		t.Fatalf("prepare initial outbox: %v", err)
-	}
-	command.InitialJobs = []investigations.InitialJob{{
-		JobID:  jobID,
-		Source: sources[0],
-		Outbox: message,
-	}}
-	accepted, err := store.Create(ctx, command, sources)
+	accepted, err := creator.Create(ctx, command)
 	if err != nil {
 		t.Fatalf("Create() error = %v", err)
 	}
@@ -99,16 +80,12 @@ func TestInvestigationCreationStoreIsIdempotentAndTransactional(t *testing.T) {
 	if len(storedRawSubject) == 0 || len(normalizedSubject) == 0 || len(limits) == 0 {
 		t.Fatal("investigation subject or limits were not stored")
 	}
-	var storedRaw struct {
-		Subject struct {
-			Name string `json:"name"`
-		} `json:"subject"`
-	}
+	var storedRaw struct{ Name string }
 	if err := json.Unmarshal(storedRawSubject, &storedRaw); err != nil {
 		t.Fatalf("decode stored raw subject: %v", err)
 	}
-	if storedRaw.Subject.Name != name {
-		t.Fatalf("stored raw name = %q, want unchanged %q", storedRaw.Subject.Name, name)
+	if storedRaw.Name != name {
+		t.Fatalf("stored raw name = %q, want unchanged %q", storedRaw.Name, name)
 	}
 	var storedNormalized struct {
 		Name                 string `json:"name"`
@@ -127,7 +104,7 @@ func TestInvestigationCreationStoreIsIdempotentAndTransactional(t *testing.T) {
 	}
 
 	var jobs, outboxes, idem int
-	var storedOperation, payloadOperation string
+	var storedOperation, payloadOperation, payloadName string
 	if err := pool.QueryRow(ctx, `
 		select
 			(select count(*) from source_jobs where investigation_id = $1),
@@ -138,9 +115,12 @@ func TestInvestigationCreationStoreIsIdempotentAndTransactional(t *testing.T) {
 			(select operation from source_jobs where investigation_id = $1),
 			(select payload->'payload'->>'operation' from outbox_messages
 				where aggregate_id in
+					(select id from source_jobs where investigation_id = $1)),
+			(select payload #>> '{payload,query,name}' from outbox_messages
+				where aggregate_id in
 					(select id from source_jobs where investigation_id = $1))
 	`, accepted.ID, command.IdempotencyKey).Scan(
-		&jobs, &outboxes, &idem, &storedOperation, &payloadOperation,
+		&jobs, &outboxes, &idem, &storedOperation, &payloadOperation, &payloadName,
 	); err != nil {
 		t.Fatalf("count creation records: %v", err)
 	}
@@ -151,8 +131,11 @@ func TestInvestigationCreationStoreIsIdempotentAndTransactional(t *testing.T) {
 		t.Fatalf("stored source operation = %q and payload operation = %q, want both search_subject",
 			storedOperation, payloadOperation)
 	}
+	if payloadName != name {
+		t.Fatalf("outbox query name = %q, want unchanged %q", payloadName, name)
+	}
 
-	replayed, err := store.Create(ctx, command, sources)
+	replayed, err := creator.Create(ctx, command)
 	if err != nil {
 		t.Fatalf("Create(replay) error = %v", err)
 	}
@@ -163,9 +146,9 @@ func TestInvestigationCreationStoreIsIdempotentAndTransactional(t *testing.T) {
 	conflictCommand := command
 	conflictCommand.RequestHash = strings.Repeat("b", 64)
 	conflictCommand.Limits.Sources = []string{"unknown-source"}
-	creator, err := investigations.NewCreator(store, testInvestigationOutboxFactory{})
+	sources, err := store.ResolveSources(ctx, []string{"fixture"})
 	if err != nil {
-		t.Fatalf("NewCreator() error = %v", err)
+		t.Fatal(err)
 	}
 	if _, err := creator.Create(ctx, conflictCommand); err == nil {
 		t.Fatal("creator.Create(different hash/unknown source) error = nil, want conflict")
@@ -178,8 +161,7 @@ func TestInvestigationCreationStoreIsIdempotentAndTransactional(t *testing.T) {
 
 	conflictCommand.RequestHash = strings.Repeat("c", 64)
 	conflictCommand.Limits.Sources = []string{"fixture"}
-	conflictCommand.InvestigationID = command.InvestigationID
-	conflictCommand.InitialJobs = command.InitialJobs
+	conflictCommand.InitialJobs = []investigations.InitialJob{{Source: sources[0]}}
 	if _, err := store.Create(ctx, conflictCommand, sources); err == nil {
 		t.Fatal("Create(different hash) error = nil, want conflict")
 	} else {
@@ -232,10 +214,25 @@ func TestInvestigationCreationStoreIsIdempotentAndTransactional(t *testing.T) {
 	rollbackCommand := command
 	rollbackCommand.IdempotencyKey = "00000000-0000-4000-8000-000000000093"
 	rollbackCommand.InvestigationID = "10000000-0000-4000-8000-000000000093"
-	rollbackCommand.InitialJobs = append([]investigations.InitialJob(nil), command.InitialJobs...)
-	rollbackCommand.InitialJobs[0].JobID = "20000000-0000-4000-8000-000000000093"
-	if _, err := store.Create(ctx, rollbackCommand, sources); err == nil {
-		t.Fatal("Create(mismatched prepared job) succeeded")
+	rollbackCommand.Subject, err = investigations.NormalizeSubject(command.Subject)
+	if err != nil {
+		t.Fatal(err)
+	}
+	message, err := factory.PrepareSourceCollect(rollbackCommand.InvestigationID,
+		"20000000-0000-4000-8000-000000000091", "30000000-0000-4000-8000-000000000091",
+		sources[0].Code, command, time.Now().UTC(),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rollbackCommand.InitialJobs = []investigations.InitialJob{{
+		JobID:  "20000000-0000-4000-8000-000000000093",
+		Source: sources[0],
+		Outbox: message,
+	}}
+	if _, err := store.Create(ctx, rollbackCommand, sources); err == nil ||
+		err.Error() != "prepared source collect identity or operation mismatch" {
+		t.Fatalf("Create(mismatched prepared job) error = %v, want prepared job mismatch", err)
 	}
 	var residualRows int
 	if err := pool.QueryRow(ctx, `

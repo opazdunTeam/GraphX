@@ -744,12 +744,16 @@ async def check_icij(
         assert evidence["source_record"]["record_type"] == "Officer"
         assert evidence["source_record"]["external_id"] == external_id == str(99000000 + row - 1)
         assert evidence["claim"]["normalized_value"] == "élia graphx-fixture"
+        assert evidence["claim"]["qualifiers"]["icij_name_search"] == {
+            "version": "icij-name-search/1.2.0",
+            "methods": ["exact"],
+        }
         assert evidence["evidence_locator"] == {"csv_file": CSV_NAME, "csv_row": row}
         assert {key: value for key, value in evidence["processing"].items() if key != "id"} == {
             "schema_version": "icij-officer/1",
-            "adapter_version": "icij-adapter/1.0.0",
+            "adapter_version": "icij-adapter/1.3.0",
             "parser_version": "icij-officers-csv/1.0.0",
-            "mapping_version": "icij-officer-mapper/1.0.0",
+            "mapping_version": "icij-officer-mapper/1.3.0",
             "normalization_version": "icij-name-normalization/1.0.0",
         }
         artifact = evidence["artifact"]
@@ -775,12 +779,15 @@ async def check_icij(
     stack.committed(result, applied=True, status="succeeded")
     assert (
         stack.sql(f"""
-        select record.external_id from source_job_results result
+        select record.external_id || '|'
+            || (claim.qualifiers -> 'icij_name_search' -> 'methods' ->> 0)
+        from source_job_results result
         join processing_runs run on run.source_job_result_id = result.id
         join source_records record on record.processing_run_id = run.id
-        where result.source_job_id = '{job}';
+        join claims claim on claim.subject_source_record_id = record.id
+        where result.source_job_id = '{job}' order by record.external_id;
     """)
-        == "99000003"
+        == "99000003|exact\n99000004|spelling_variant"
     )
 
 

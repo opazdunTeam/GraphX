@@ -25,6 +25,8 @@
     "check": "pnpm lint:openapi && pnpm check:api && pnpm check:architecture && pnpm typecheck && pnpm lint && pnpm test:run && pnpm format:check"
   },
   "dependencies": {
+    "@fontsource-variable/inter": "5.3.0",
+    "@fontsource-variable/jetbrains-mono": "5.3.0",
     "pinia": "4.1.0",
     "vue": "3.5.44",
     "vue-router": "5.4.0"
