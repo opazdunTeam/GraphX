@@ -1662,6 +1662,83 @@ func TestNoneOfAboveResolvesToEntityOutsideCandidateSet(t *testing.T) {
 	})
 }
 
+func TestOrganizationsRequireDecisionBeforeCommit(t *testing.T) {
+	t.Run("rejects organization without a decision", func(t *testing.T) {
+		withMigrationTx(t, func(ctx context.Context, tx pgx.Tx) {
+			seedIngestionChain(t, ctx, tx)
+			if _, err := tx.Exec(ctx, `
+				insert into entities (id, entity_type, display_name)
+				values ('80000000-0000-4000-8000-000000000091', 'organization', 'Unresolved')
+			`); err != nil {
+				t.Fatalf("insert organization: %v", err)
+			}
+			_, err := tx.Exec(ctx, "set constraints organizations_require_creation_decision immediate")
+			requireDatabaseRejection(t, err, "organization without a decision")
+		})
+	})
+
+	t.Run("rejects organization with a decision but noncanonical display name", func(t *testing.T) {
+		withMigrationTx(t, func(ctx context.Context, tx pgx.Tx) {
+			seedIngestionChain(t, ctx, tx)
+			const entityID = "80000000-0000-4000-8000-000000000092"
+			const reviewID = "90000000-0000-4000-8000-000000000092"
+			const decisionID = "92000000-0000-4000-8000-000000000092"
+			if _, err := tx.Exec(ctx, `
+				insert into entities (id, entity_type, display_name)
+				values ($1, 'organization', 'Resolved')
+			`, entityID); err != nil {
+				t.Fatalf("insert organization: %v", err)
+			}
+			if _, err := tx.Exec(ctx, `
+				insert into match_reviews (id, source_record_id) values ($1, $2)
+			`, reviewID, testRecordID); err != nil {
+				t.Fatalf("insert organization review: %v", err)
+			}
+			if _, err := tx.Exec(ctx, `
+				insert into match_decisions (
+					id, match_review_id, candidate_set_version, resolved_entity_id,
+					expected_lock_version, decision, actor_type
+				) values ($1, $2, 1, $3, 1, 'none_of_above', 'user')
+			`, decisionID, reviewID, entityID); err != nil {
+				t.Fatalf("insert organization decision: %v", err)
+			}
+			_, err := tx.Exec(ctx, "set constraints organizations_require_creation_decision immediate")
+			requireDatabaseRejection(t, err, "organization with a noncanonical display name")
+		})
+	})
+
+	t.Run("accepts canonical organization with a decision in the same transaction", func(t *testing.T) {
+		withMigrationTx(t, func(ctx context.Context, tx pgx.Tx) {
+			seedIngestionChain(t, ctx, tx)
+			const entityID = "80000000-0000-4000-8000-000000000093"
+			const reviewID = "90000000-0000-4000-8000-000000000093"
+			const decisionID = "92000000-0000-4000-8000-000000000093"
+			if _, err := tx.Exec(ctx, `
+				insert into entities (id, entity_type, display_name)
+				values ($1, 'organization', 'Organization without a reported name')
+			`, entityID); err != nil {
+				t.Fatalf("insert organization: %v", err)
+			}
+			if _, err := tx.Exec(ctx, `
+				insert into match_reviews (id, source_record_id) values ($1, $2)
+			`, reviewID, testRecordID); err != nil {
+				t.Fatalf("insert organization review: %v", err)
+			}
+			if _, err := tx.Exec(ctx, `
+				insert into match_decisions (
+					id, match_review_id, candidate_set_version, resolved_entity_id,
+					expected_lock_version, decision, actor_type
+				) values ($1, $2, 1, $3, 1, 'none_of_above', 'user')
+			`, decisionID, reviewID, entityID); err != nil {
+				t.Fatalf("insert organization decision: %v", err)
+			}
+			if _, err := tx.Exec(ctx, "set constraints organizations_require_creation_decision immediate"); err != nil {
+				t.Fatalf("validate organization creation decision: %v", err)
+			}
+		})
+	})
+}
+
 func TestEntityLinkCanBeUnlinkedAndReassigned(t *testing.T) {
 	withMigrationTx(t, func(ctx context.Context, tx pgx.Tx) {
 		seedIngestionChain(t, ctx, tx)
