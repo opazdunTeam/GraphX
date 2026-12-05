@@ -14,6 +14,7 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/opazdunTeam/GraphX/apps/api/internal/ingestion"
 	"github.com/opazdunTeam/GraphX/apps/api/internal/investigations"
 	"github.com/opazdunTeam/GraphX/apps/api/internal/matching"
@@ -886,7 +887,7 @@ func goldenEntityID(jurisdiction, recordID string) string {
 func seedGoldenMatchCandidate(
 	t *testing.T,
 	ctx context.Context,
-	pool DBTX,
+	pool *pgxpool.Pool,
 	store *Store,
 	record goldenCandidateRecord,
 	jurisdiction string,
@@ -968,12 +969,17 @@ func seedGoldenMatchCandidate(
 	if record.projectionEntityType != "" {
 		entityType = record.projectionEntityType
 	}
-	if _, err := pool.Exec(ctx, `
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin golden candidate transaction %q: %v", record.ID, err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, `
 		insert into entities (id, entity_type, display_name) values ($1, $2, $3)
 	`, entityID, entityType, record.Name); err != nil {
 		t.Fatalf("insert golden candidate entity %q: %v", record.ID, err)
 	}
-	if _, err := pool.Exec(ctx, `
+	if _, err := tx.Exec(ctx, `
 		insert into match_candidates (
 			id, match_review_id, candidate_set_version, entity_id,
 			score, recommendation, algorithm_version
@@ -981,7 +987,7 @@ func seedGoldenMatchCandidate(
 	`, candidateID, reviewID, entityID); err != nil {
 		t.Fatalf("insert golden candidate review entry %q: %v", record.ID, err)
 	}
-	if _, err := pool.Exec(ctx, `
+	if _, err := tx.Exec(ctx, `
 		insert into match_decisions (
 			id, match_review_id, candidate_set_version, selected_candidate_id,
 			resolved_entity_id, expected_lock_version, decision, actor_type
@@ -989,7 +995,7 @@ func seedGoldenMatchCandidate(
 	`, decisionID, reviewID, candidateID, entityID); err != nil {
 		t.Fatalf("insert golden candidate decision %q: %v", record.ID, err)
 	}
-	if _, err := pool.Exec(ctx, `
+	if _, err := tx.Exec(ctx, `
 		insert into entity_records (
 			id, entity_id, source_record_id, match_decision_id, link_method
 		) values ($1, $2, $3, $4, 'manual')
@@ -1004,7 +1010,7 @@ func seedGoldenMatchCandidate(
 	if record.projectionNormalizedName != "" {
 		normalizedProjectionName = record.projectionNormalizedName
 	}
-	if _, err := pool.Exec(ctx, `
+	if _, err := tx.Exec(ctx, `
 		insert into entity_names (
 			id, entity_id, claim_id, raw_name, normalized_name, normalization_version, variant_type
 		) values ($1, $2, $3, $4, $5, $6, $7)
@@ -1012,7 +1018,7 @@ func seedGoldenMatchCandidate(
 		normalized.NormalizationVersion, record.projectionVariant); err != nil {
 		t.Fatalf("insert golden candidate name %q: %v", record.ID, err)
 	}
-	rows, err := pool.Query(ctx, `
+	rows, err := tx.Query(ctx, `
 		select id, qualifiers ->> 'identifier_type',
 			normalized_value #>> '{}', qualifiers ->> 'jurisdiction'
 		from claims
@@ -1041,7 +1047,7 @@ func seedGoldenMatchCandidate(
 	}
 	rows.Close()
 	for _, projection := range identifierProjections {
-		if _, err := pool.Exec(ctx, `
+		if _, err := tx.Exec(ctx, `
 			insert into entity_identifiers (
 				id, entity_id, claim_id, identifier_type, raw_value,
 				normalized_value, jurisdiction, normalization_version
@@ -1050,6 +1056,9 @@ func seedGoldenMatchCandidate(
 			projection.value, projection.jurisdiction); err != nil {
 			t.Fatalf("insert golden candidate identifier %q: %v", record.ID, err)
 		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatalf("commit golden candidate %q: %v", record.ID, err)
 	}
 	return entityID
 }
