@@ -10,9 +10,12 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/opazdunTeam/GraphX/apps/api/internal/ingestion"
 	"github.com/opazdunTeam/GraphX/apps/api/internal/investigations"
 	"github.com/opazdunTeam/GraphX/apps/api/internal/platform/api/generated"
 	"github.com/opazdunTeam/GraphX/apps/api/internal/platform/rabbitmq"
@@ -255,6 +258,414 @@ func TestDecideReviewSelectCandidateLinksExistingEntity(t *testing.T) {
 	if linkMethod != "manual" {
 		t.Fatalf("link method = %q, want manual", linkMethod)
 	}
+}
+
+func TestOrganizationDecisionBuildsCanonicalNameAndRevertKeepsProvenance(t *testing.T) {
+	ctx := t.Context()
+	pool, err := Open(ctx, testPostgresConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close)
+	store := newReviewDecisionTestStore(t, pool)
+
+	investigationID, discoveryJobID := uuid.NewString(), uuid.NewString()
+	canonicalName := "GraphX Organization " + uuid.NewString()
+	seedDecisionTestInvestigation(t, ctx, pool, investigationID, canonicalName)
+	seedSourceResultJob(t, ctx, pool, discoveryJobID, investigationID, discoveryJobID)
+
+	discoveryResult := testSourceResultWithNameAndIdentifier(
+		discoveryJobID, investigationID, canonicalName, "registration_number", "GB-12345",
+	)
+	setOrganizationRecordType(&discoveryResult)
+	discoveryResult.Claims[1].Qualifiers = map[string]any{
+		"identifier_type": "registration_number",
+		"jurisdiction":    "GB",
+		"issuer":          "Companies House",
+	}
+	if _, err := store.ApplySourceResult(ctx, "organization-canonical-test", discoveryResult); err != nil {
+		t.Fatalf("ApplySourceResult(discovery) error = %v", err)
+	}
+
+	var discoveryReviewID string
+	if err := pool.QueryRow(ctx, `
+		select review.id
+		from match_reviews review
+		join source_records record on record.id = review.source_record_id
+		join processing_runs run on run.id = record.processing_run_id
+		where run.source_job_result_id = $1
+	`, discoveryResult.ID).Scan(&discoveryReviewID); err != nil {
+		t.Fatalf("read organization discovery review: %v", err)
+	}
+	decisionBody, err := store.DecideReview(ctx, investigations.ReviewDecisionCommand{
+		ReviewID:        discoveryReviewID,
+		IdempotencyKey:  uuid.NewString(),
+		RequestHash:     strings.Repeat("e", 64),
+		ExpectedVersion: 1,
+		Decision:        "none_of_above",
+	})
+	if err != nil {
+		t.Fatalf("DecideReview(none_of_above) error = %v", err)
+	}
+	var decisionResponse struct {
+		ResolvedEntityID string `json:"resolved_entity_id"`
+	}
+	if err := json.Unmarshal(decisionBody, &decisionResponse); err != nil {
+		t.Fatalf("decode organization decision response: %v", err)
+	}
+	if decisionResponse.ResolvedEntityID == "" {
+		t.Fatal("none_of_above did not create an organization")
+	}
+	entityID := decisionResponse.ResolvedEntityID
+
+	var displayName, identifierType, identifierValue, jurisdiction, issuer string
+	var identifierClaimID, identifierRecordID, identifierRawValue, identifierVersion string
+	if err := pool.QueryRow(ctx, `
+		select entity.display_name, identifier.identifier_type, identifier.normalized_value,
+			identifier.jurisdiction, identifier.issuer, identifier.claim_id::text,
+			claim.subject_source_record_id::text, claim.raw_value #>> '{}',
+			identifier.normalization_version
+		from entities entity
+		join entity_identifiers identifier on identifier.entity_id = entity.id and identifier.active
+		join claims claim on claim.id = identifier.claim_id
+		where entity.id = $1 and entity.entity_type = 'organization'
+	`, entityID).Scan(
+		&displayName, &identifierType, &identifierValue, &jurisdiction, &issuer,
+		&identifierClaimID, &identifierRecordID, &identifierRawValue, &identifierVersion,
+	); err != nil {
+		t.Fatalf("read canonical organization and identifier projection: %v", err)
+	}
+	if displayName != canonicalName || identifierType != "registration_number" ||
+		identifierValue != "GB-12345" || jurisdiction != "GB" || issuer != "Companies House" ||
+		identifierClaimID == "" || identifierRecordID == "" || identifierRawValue != "GB-12345" ||
+		identifierVersion != "normalization/1" {
+		t.Fatalf("organization projection = %q, %q, %q, %q, %q, claim %q from record %q, raw %q, version %q",
+			displayName, identifierType, identifierValue, jurisdiction, issuer,
+			identifierClaimID, identifierRecordID, identifierRawValue, identifierVersion)
+	}
+
+	if _, err := pool.Exec(ctx, `
+		update entities set display_name = 'unverified replacement' where id = $1
+	`, entityID); err == nil {
+		t.Fatal("direct organization display_name update succeeded")
+	}
+	if _, err := pool.Exec(ctx, `
+		update entities set entity_type = 'person' where id = $1
+	`, entityID); err == nil {
+		t.Fatal("organization entity_type update succeeded")
+	}
+
+	enrichmentJobID := uuid.NewString()
+	if _, err := pool.Exec(ctx, `
+		insert into source_jobs (
+			id, investigation_id, source_id, operation, purpose, request_hash, idempotency_key
+		) values ($1, $2, $3, 'search_subject', 'enrichment', $4, $5)
+	`, enrichmentJobID, investigationID, testSourceID, strings.Repeat("f", 64), enrichmentJobID); err != nil {
+		t.Fatalf("insert enrichment source job: %v", err)
+	}
+	secondName := strings.ToUpper(canonicalName)
+	enrichmentResult := testSourceResultWithNameAndIdentifier(
+		enrichmentJobID, investigationID, secondName, "", "",
+	)
+	setOrganizationRecordType(&enrichmentResult)
+	if _, err := store.ApplySourceResult(ctx, "organization-canonical-test", enrichmentResult); err != nil {
+		t.Fatalf("ApplySourceResult(enrichment) error = %v", err)
+	}
+
+	var enrichmentReviewID, candidateID string
+	if err := pool.QueryRow(ctx, `
+		select review.id, candidate.id
+		from match_reviews review
+		join source_records record on record.id = review.source_record_id
+		join processing_runs run on run.id = record.processing_run_id
+		join match_candidates candidate on candidate.match_review_id = review.id
+		where run.source_job_result_id = $1 and candidate.entity_id = $2
+	`, enrichmentResult.ID, entityID).Scan(&enrichmentReviewID, &candidateID); err != nil {
+		t.Fatalf("read organization candidate: %v", err)
+	}
+	var reviewStatus string
+	var autoDecisions int
+	if err := pool.QueryRow(ctx, `
+		select review.status,
+			(select count(*) from match_decisions decision
+			 where decision.match_review_id = review.id)
+		from match_reviews review
+		where review.id = $1
+	`, enrichmentReviewID).Scan(&reviewStatus, &autoDecisions); err != nil {
+		t.Fatalf("read organization review before manual decision: %v", err)
+	}
+	if reviewStatus != "open" || autoDecisions != 0 {
+		t.Fatalf("organization candidate auto-decided: status=%q decisions=%d", reviewStatus, autoDecisions)
+	}
+	if _, err := store.DecideReview(ctx, investigations.ReviewDecisionCommand{
+		ReviewID:        enrichmentReviewID,
+		IdempotencyKey:  uuid.NewString(),
+		RequestHash:     strings.Repeat("1", 64),
+		ExpectedVersion: 1,
+		Decision:        "select_candidate",
+		CandidateID:     &candidateID,
+	}); err != nil {
+		t.Fatalf("DecideReview(select_candidate) error = %v", err)
+	}
+
+	var secondRecordID, secondDecisionID string
+	if err := pool.QueryRow(ctx, `
+		select review.source_record_id::text, decision.id::text
+		from match_reviews review
+		join match_decisions decision on decision.match_review_id = review.id
+		where review.id = $1 and decision.supersedes_decision_id is null
+	`, enrichmentReviewID).Scan(&secondRecordID, &secondDecisionID); err != nil {
+		t.Fatalf("read linked organization record and decision: %v", err)
+	}
+	var refreshedName string
+	if err := pool.QueryRow(ctx, `select display_name from entities where id = $1`, entityID).
+		Scan(&refreshedName); err != nil {
+		t.Fatal(err)
+	}
+	if refreshedName != secondName {
+		t.Fatalf("canonical name after second source claim = %q, want %q", refreshedName, secondName)
+	}
+
+	var revertID string
+	if err := pool.QueryRow(ctx, `
+		insert into match_decisions (
+			id, match_review_id, candidate_set_version, expected_lock_version,
+			decision, actor_type, reason, supersedes_decision_id
+		) values ($1, $2, 1, 2, 'revert', 'user', 'organization mapping correction', $3)
+		returning id::text
+	`, uuid.NewString(), enrichmentReviewID, secondDecisionID).Scan(&revertID); err != nil {
+		t.Fatalf("append organization decision revert: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `
+		update entity_records link
+		set active = false, unlinked_at = decision.created_at
+		from match_decisions decision
+		where decision.id = $1
+			and link.match_decision_id = decision.supersedes_decision_id
+			and link.active
+	`, revertID); err != nil {
+		t.Fatalf("unlink organization source record: %v", err)
+	}
+
+	var finalName string
+	var activeNames, historicalNames, activeIdentifiers, activeLinks, claims, records, artifacts, decisions int
+	if err := pool.QueryRow(ctx, `
+		select entity.display_name,
+			(select count(*) from entity_names where entity_id = entity.id and active),
+			(select count(*) from entity_names where entity_id = entity.id),
+			(select count(*) from entity_identifiers where entity_id = entity.id and active),
+			(select count(*) from entity_records where source_record_id = $2 and active),
+			(select count(*) from claims where subject_source_record_id = $2),
+			(select count(*) from source_records where id = $2),
+			(select count(*) from source_job_result_artifacts link
+			 join processing_runs run on run.source_job_result_id = link.source_job_result_id
+			 join source_records record on record.processing_run_id = run.id
+			 where record.id = $2),
+			(select count(*) from match_decisions where match_review_id = $3)
+		from entities entity
+		where entity.id = $1
+	`, entityID, secondRecordID, enrichmentReviewID).Scan(
+		&finalName, &activeNames, &historicalNames, &activeIdentifiers, &activeLinks,
+		&claims, &records, &artifacts, &decisions,
+	); err != nil {
+		t.Fatalf("read organization state after unlink: %v", err)
+	}
+	if finalName != canonicalName || activeNames != 1 || historicalNames != 2 ||
+		activeIdentifiers != 1 || activeLinks != 0 || claims != 1 ||
+		records != 1 || artifacts != 1 || decisions != 2 {
+		t.Fatalf("post-unlink org state name=%q names=%d/%d identifiers=%d links=%d claims=%d records=%d artifacts=%d decisions=%d",
+			finalName, activeNames, historicalNames, activeIdentifiers, activeLinks,
+			claims, records, artifacts, decisions)
+	}
+}
+
+func TestOrganizationCanonicalNameSerializesConcurrentClaimAndLink(t *testing.T) {
+	ctx := t.Context()
+	pool, err := Open(ctx, testPostgresConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close)
+	store := newReviewDecisionTestStore(t, pool)
+
+	investigationID, jobID := uuid.NewString(), uuid.NewString()
+	initialName := "Zulu Organization " + uuid.NewString()
+	seedDecisionTestInvestigation(t, ctx, pool, investigationID, initialName)
+	seedSourceResultJob(t, ctx, pool, jobID, investigationID, jobID)
+	result := testSourceResultWithNameAndIdentifier(jobID, investigationID, initialName, "", "")
+	setOrganizationRecordType(&result)
+	if _, err := store.ApplySourceResult(ctx, "organization-projection-race-test", result); err != nil {
+		t.Fatalf("ApplySourceResult() error = %v", err)
+	}
+
+	var sourceRecordID, reviewID string
+	if err := pool.QueryRow(ctx, `
+		select record.id, review.id
+		from source_records record
+		join processing_runs run on run.id = record.processing_run_id
+		join match_reviews review on review.source_record_id = record.id
+		where run.source_job_result_id = $1
+	`, result.ID).Scan(&sourceRecordID, &reviewID); err != nil {
+		t.Fatalf("read organization source record and review: %v", err)
+	}
+
+	claimTx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin claim transaction: %v", err)
+	}
+	defer func() { _ = claimTx.Rollback(ctx) }()
+	if _, err := claimTx.Exec(ctx, `
+		insert into claims (
+			id, subject_source_record_id, kind, predicate, raw_value, normalized_value,
+			valid_from_precision, valid_to_precision, temporal_basis, evidence_locator,
+			parser_version, mapping_version, normalization_version
+		) values (
+			$1, $2, 'attribute', 'name', to_jsonb($3::text), to_jsonb($4::text),
+			'unknown', 'unknown', 'unknown', '{"pointer":"/name"}'::jsonb,
+			'parser/1', 'mapping/1', 'normalization/1'
+		)
+	`, uuid.NewString(), sourceRecordID, "A Organization", "a organization"); err != nil {
+		t.Fatalf("insert concurrent organization name claim: %v", err)
+	}
+
+	linkConn, err := pool.Acquire(ctx)
+	if err != nil {
+		t.Fatalf("acquire connection for link transaction: %v", err)
+	}
+	defer linkConn.Release()
+	applicationName := "organization-link-race-" + uuid.NewString()
+	linkTx, err := linkConn.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin link transaction: %v", err)
+	}
+	defer func() { _ = linkTx.Rollback(ctx) }()
+	if _, err := linkTx.Exec(ctx, `select set_config('application_name', $1, true)`, applicationName); err != nil {
+		t.Fatalf("set link transaction application name: %v", err)
+	}
+
+	entityID, decisionID := uuid.NewString(), uuid.NewString()
+	if _, err := linkTx.Exec(ctx, `
+		insert into entities (id, entity_type, display_name)
+		values ($1, 'organization', 'Temporary name')
+	`, entityID); err != nil {
+		t.Fatalf("insert resolved organization: %v", err)
+	}
+	if _, err := linkTx.Exec(ctx, `
+		insert into match_decisions (
+			id, match_review_id, candidate_set_version, resolved_entity_id,
+			expected_lock_version, decision, actor_type
+		) values ($1, $2, 1, $3, 1, 'none_of_above', 'user')
+	`, decisionID, reviewID, entityID); err != nil {
+		t.Fatalf("insert organization decision: %v", err)
+	}
+
+	linkInsertResult := make(chan error, 1)
+	go func() {
+		_, err := linkTx.Exec(ctx, `
+			insert into entity_records (
+				id, entity_id, source_record_id, match_decision_id, link_method
+			) values ($1, $2, $3, $4, 'manual')
+		`, uuid.NewString(), entityID, sourceRecordID, decisionID)
+		linkInsertResult <- err
+	}()
+
+	waitDeadline := time.NewTimer(5 * time.Second)
+	pollInterval := time.NewTicker(10 * time.Millisecond)
+	defer waitDeadline.Stop()
+	defer pollInterval.Stop()
+	waitingOnProjectionLock := false
+	for !waitingOnProjectionLock {
+		var waitEvent string
+		if err := pool.QueryRow(ctx, `
+			select coalesce((
+				select wait_event_type
+				from pg_stat_activity
+				where application_name = $1 and state = 'active'
+				limit 1
+			), '')
+		`, applicationName).Scan(&waitEvent); err != nil {
+			t.Fatalf("read link transaction wait state: %v", err)
+		}
+		waitingOnProjectionLock = waitEvent == "Lock"
+		if waitingOnProjectionLock {
+			break
+		}
+		select {
+		case err := <-linkInsertResult:
+			if err != nil {
+				t.Fatalf("insert organization link before claim commit: %v", err)
+			}
+			t.Fatal("organization link did not wait for the in-flight name claim")
+		case <-pollInterval.C:
+		case <-waitDeadline.C:
+			_ = claimTx.Rollback(ctx)
+			t.Fatal("organization link did not wait for the projection lock")
+		}
+	}
+
+	if err := claimTx.Commit(ctx); err != nil {
+		t.Fatalf("commit concurrent name claim: %v", err)
+	}
+	select {
+	case err := <-linkInsertResult:
+		if err != nil {
+			t.Fatalf("insert organization link after claim commit: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("organization link remained blocked after the name claim committed")
+	}
+	if err := linkTx.Commit(ctx); err != nil {
+		t.Fatalf("commit organization link: %v", err)
+	}
+
+	var displayName string
+	if err := pool.QueryRow(ctx, `select display_name from entities where id = $1`, entityID).
+		Scan(&displayName); err != nil {
+		t.Fatalf("read canonical organization name after concurrent writes: %v", err)
+	}
+	if displayName != "A Organization" {
+		t.Fatalf("canonical name after concurrent claim and link = %q, want %q", displayName, "A Organization")
+	}
+
+	staleTx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin repeatable-read transaction: %v", err)
+	}
+	defer func() { _ = staleTx.Rollback(ctx) }()
+	if _, err := staleTx.Exec(ctx, "set transaction isolation level repeatable read"); err != nil {
+		t.Fatalf("set repeatable-read isolation: %v", err)
+	}
+	var revision int64
+	if err := staleTx.QueryRow(ctx, `
+		select revision
+		from organization_name_projection_locks
+		where source_record_id = $1
+	`, sourceRecordID).Scan(&revision); err != nil {
+		t.Fatalf("read projection lock revision: %v", err)
+	}
+
+	updateTx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin projection lock update: %v", err)
+	}
+	if _, err := updateTx.Exec(ctx, `select advance_organization_name_projection_lock($1)`, sourceRecordID); err != nil {
+		_ = updateTx.Rollback(ctx)
+		t.Fatalf("advance projection lock: %v", err)
+	}
+	if err := updateTx.Commit(ctx); err != nil {
+		t.Fatalf("commit projection lock update: %v", err)
+	}
+	_, err = staleTx.Exec(ctx, `select advance_organization_name_projection_lock($1)`, sourceRecordID)
+	var databaseError *pgconn.PgError
+	if !errors.As(err, &databaseError) || databaseError.Code != "40001" {
+		t.Fatalf("stale repeatable-read projection update error = %v, want serialization failure", err)
+	}
+}
+
+func setOrganizationRecordType(result *ingestion.SourceResultCommand) {
+	result.ProcessingRuns[0].SchemaVersion = "organization/1"
+	result.ProcessingRuns[0].Records[0].RecordType = "organization"
+	result.ProcessingRuns[0].Records[0].SchemaVersion = "organization/1"
 }
 
 func newReviewDecisionTestStore(t *testing.T, pool *pgxpool.Pool) *Store {
