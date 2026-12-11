@@ -2,8 +2,8 @@
 import { computed } from 'vue'
 import { RouterLink, useRoute, useRouter } from 'vue-router'
 
-import { reviewEvidenceUrl, type MatchReview } from '@/shared/api'
-import { ErrorState, LoadingState } from '@/shared/ui'
+import { isUuid, type MatchReview } from '@/shared/api'
+import { ErrorState, EvidenceView, LoadingState } from '@/shared/ui'
 
 import { useReviewDetail } from './useReviews'
 
@@ -99,11 +99,12 @@ function isNormalized({ raw_value, normalized_value }: ReviewAttribute) {
 }
 
 async function save() {
-  const investigationId = await submit()
-  if (investigationId) {
+  const result = await submit()
+  if (result) {
     await router.push({
       name: 'investigation-status',
-      params: { id: investigationId },
+      params: { id: result.review.investigation_id },
+      state: { resolvedEntityId: result.resolved_entity_id },
     })
   }
 }
@@ -179,14 +180,10 @@ async function save() {
               <span v-if="attribute.jurisdiction">
                 Юрисдикция: {{ attribute.jurisdiction }}
               </span>
-              <a
-                v-if="reviewEvidenceUrl(attribute)"
-                :href="reviewEvidenceUrl(attribute)"
-                target="_blank"
-                rel="noopener noreferrer"
-              >
-                Доказательство
-              </a>
+              <EvidenceView
+                :claim-id="attribute.claim_id"
+                :evidence-url="attribute.evidence_url"
+              />
             </dd>
           </div>
         </dl>
@@ -268,6 +265,22 @@ async function save() {
           </p>
         </fieldset>
         <div class="form-actions-row">
+          <RouterLink
+            v-if="
+              review.status === 'decided' && isUuid(review.decision?.entity_id)
+            "
+            class="primary-action"
+            :to="{
+              name: 'entity-detail',
+              params: {
+                id: review.investigation_id,
+                entityId: review.decision.entity_id,
+              },
+              state: { resolvedEntityId: review.decision.entity_id },
+            }"
+          >
+            Открыть сущность
+          </RouterLink>
           <p v-if="review.status === 'open' && !versionCanBeSubmitted">
             Версия проверки превышает диапазон отправки решения.
           </p>

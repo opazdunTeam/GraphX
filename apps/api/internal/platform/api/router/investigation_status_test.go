@@ -46,6 +46,7 @@ func TestInvestigationStatusRoute(t *testing.T) {
 	upperCaseID := uuid.MustParse("aaaaaaaa-bbbb-4aaa-8bbb-cccccccccccc")
 	now := time.Date(2026, 11, 28, 12, 0, 30, 0, time.UTC)
 	retryAt := now.Add(30 * time.Second)
+	subjectName := "Ada Fixture"
 	const privateError = "private source diagnostics"
 	for _, tc := range []struct {
 		name   string
@@ -56,9 +57,9 @@ func TestInvestigationStatusRoute(t *testing.T) {
 		status int
 	}{
 		{name: "empty", id: id.String(), status: http.StatusOK},
-		{name: "partial result", id: id.String(), status: http.StatusOK, jobs: []investigations.StatusJob{
-			{SourceCode: "fixture", Status: "succeeded", AttemptNo: 1, UpdatedAt: now},
-			{SourceCode: "fixture", Status: "retry_wait", AttemptNo: 1, UpdatedAt: now, NextAttemptAt: &retryAt, ErrorCode: "SOURCE_TIMEOUT", ErrorAt: &now},
+		{name: "partial result", id: id.String(), status: http.StatusOK, count: 1, jobs: []investigations.StatusJob{
+			{SourceCode: "fixture", SourceName: "Fixture", RecordCount: 1, Status: "succeeded", AttemptNo: 1, UpdatedAt: now},
+			{SourceCode: "fixture", SourceName: "Fixture", Status: "retry_wait", AttemptNo: 1, UpdatedAt: now, NextAttemptAt: &retryAt, ErrorCode: "SOURCE_TIMEOUT", ErrorAt: &now},
 		}},
 		{name: "isolated failure", id: id.String(), status: http.StatusOK, jobs: []investigations.StatusJob{
 			{SourceCode: "fixture", Status: "failed", AttemptNo: 1, UpdatedAt: now, ErrorCode: privateError, ErrorAt: &now},
@@ -81,10 +82,14 @@ func TestInvestigationStatusRoute(t *testing.T) {
 				if want := uuid.MustParse(tc.id); got != want {
 					t.Fatalf("lookup ID = %s, want %s", got, want)
 				}
-				return investigations.StatusSnapshot{
+				snapshot := investigations.StatusSnapshot{
 					Status: "running", Stage: "subject_discovery", StateVersion: 1,
-					UpdatedAt: now, Jobs: tc.jobs, PendingReviewCount: tc.count,
-				}, tc.err
+					UpdatedAt: now, Jobs: tc.jobs, PendingReviewCount: tc.count, ReviewCount: tc.count,
+				}
+				if tc.name == "partial result" {
+					snapshot.SubjectName = &subjectName
+				}
+				return snapshot, tc.err
 			})
 			handler := handlers.New(&readinessStub{}, time.Second, config.Investigation{}, nil, reader, nil, nil)
 			router := NewRouter(slog.New(slog.NewTextHandler(io.Discard, nil)), handler)

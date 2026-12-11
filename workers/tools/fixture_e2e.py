@@ -44,6 +44,7 @@ from graphx_workers.runtime.rabbitmq import (
     REQUESTED_ROUTING_KEY,
 )
 from graphx_workers.runtime.terminal import COMPLETED_ROUTING_KEY, FAILED_ROUTING_KEY
+from graphx_workers.sdk import AdapterContext, CollectRequest, CollectResult
 from graphx_workers.sources.fixture import FixtureAdapter
 from graphx_workers.sources.fixture.client import FixtureCase, FixtureClient, FixtureResponse
 from graphx_workers.sources.icij.snapshot import ARCHIVE_URL, CSV_NAME, SnapshotStore
@@ -68,13 +69,39 @@ class FailingFixtureAdapter(FixtureAdapter):
     metadata = replace(FixtureAdapter.metadata, source=FAILED_SOURCE)
 
 
+class AlternateNameFixture(FixtureClient):
+    def fetch(self, fixture_case: FixtureCase) -> FixtureResponse:
+        response = super().fetch(fixture_case)
+        if fixture_case == "success":
+            return replace(
+                response,
+                content=ORIGINAL.replace(b"Ada Fixture", b"Ada Fixtures").replace(
+                    b"fixture-person-1", b"fixture-person-2"
+                ),
+                source_uri="https://example.test/fixture/person/2",
+                etag="fixture-response-alternate-v1",
+            )
+        return response
+
+
+class ReviewFixtureAdapter(FixtureAdapter):
+    async def collect(self, request: CollectRequest, context: AdapterContext) -> CollectResult:
+        if request.purpose == "enrichment":
+            await asyncio.sleep(6)
+            query = request.query.model_copy(update={"identifiers": {"fixture_case": "not_found"}})
+            return await super().collect(request.model_copy(update={"query": query}), context)
+        if request.query.name == "Ada Fixtures":
+            return await FixtureAdapter(AlternateNameFixture()).collect(request, context)
+        return await super().collect(request, context)
+
+
 async def worker() -> None:
     settings = WorkerSettings(worker_kind=WorkerKind.SOURCE)
     await run_source_worker(
         settings,
         configure_logging(settings.log_level, settings.log_format),
         registrations=(
-            AdapterRegistration(adapter=FixtureAdapter()),
+            AdapterRegistration(adapter=ReviewFixtureAdapter()),
             AdapterRegistration(adapter=FailingFixtureAdapter(FailingFixture())),
         ),
     )
@@ -338,15 +365,17 @@ class Stack:
             input=query,
         )
 
-    def http(self, path: str, *, data: dict[str, Any] | None = None) -> tuple[Any, bytes]:
+    def http(
+        self, path: str, *, data: dict[str, Any] | None = None, expected_status: int = 200
+    ) -> tuple[Any, bytes]:
         headers = {}
         body = None
         if data is not None:
             body = json.dumps(data).encode()
             headers = {"Content-Type": "application/json", "Idempotency-Key": str(uuid4())}
         assert path.startswith("/api/v1/"), path
-        with HTTP.open(Request(self.api + path, body, headers), timeout=5) as response:
-            assert response.status == (202 if data is not None else 200), response.status
+        with HTTP.open(Request(self.api + path, body, headers), timeout=15) as response:
+            assert response.status == expected_status, response.status
             return response.headers, response.read()
 
     def create(
@@ -362,12 +391,34 @@ class Stack:
                 },
                 "limits": {"sources": sources},
             },
+            expected_status=202,
         )
         return str(UUID(json.loads(body)["id"]))
 
     def status(self, investigation: str) -> dict[str, Any]:
         _, body = self.http(f"/api/v1/investigations/{investigation}/status")
         return json_object(body)
+
+    def review(self, investigation: str) -> dict[str, Any]:
+        _, body = self.http(f"/api/v1/investigations/{investigation}/reviews")
+        (summary,) = json_object(body)["items"]
+        _, detail = self.http(f"/api/v1/reviews/{UUID(summary['id'])}")
+        return json_object(detail)
+
+    def seed_candidate(self, investigation: str) -> str:
+        review = self.review(investigation)
+        _, response = self.http(
+            f"/api/v1/reviews/{UUID(review['id'])}/decision",
+            data={
+                "decision": "none_of_above",
+                "candidate_id": None,
+                "expected_version": review["lock_version"],
+                "reason": None,
+            },
+        )
+        decision = json_object(response)
+        assert decision["enrichment_scheduled"] is True
+        return str(UUID(decision["resolved_entity_id"]))
 
     def browser(self, browser: str, scenario: str, investigation: str | None = None) -> str:
         command = [
@@ -550,6 +601,7 @@ async def check_slice(stack: Stack, browser: str, *, include_icij: bool) -> None
 
         print("success: browser → outbox → worker → ingestion → evidence", flush=True)
         investigation = await asyncio.to_thread(stack.browser, browser, "success")
+        primary_seed = investigation
         delivery, command = await receive(command_tap)
         original_delivery, result = await receive(result_tap)
         job = check_lineage(command, result, investigation)
@@ -675,6 +727,51 @@ async def check_slice(stack: Stack, browser: str, *, include_icij: bool) -> None
         }
         stack.verify_raw_result(job, result, ORIGINAL)
         await asyncio.to_thread(stack.browser, browser, "cancelled", investigation)
+
+        print("entity details: both review decisions and original availability", flush=True)
+
+        async def fixture_result(investigation: str, purpose: str) -> None:
+            _, command = await receive(command_tap)
+            _, result = await receive(result_tap)
+            check_lineage(command, result, investigation)
+            assert command["payload"]["purpose"] == purpose
+            expected = "not_found" if purpose == "enrichment" else "succeeded"
+            assert result["payload"]["outcome"] == expected
+            stack.committed(result, applied=True, duplicate=False)
+
+        primary = stack.seed_candidate(primary_seed)
+        await fixture_result(primary_seed, "enrichment")
+        secondary_seed = stack.create(["fixture"], name="Ada Fixtures")
+        await fixture_result(secondary_seed, "subject_discovery")
+        secondary = stack.seed_candidate(secondary_seed)
+        await fixture_result(secondary_seed, "enrichment")
+        for scenario in ("select-candidate", "none-of-above"):
+            investigation = await asyncio.to_thread(stack.browser, browser, scenario)
+            await fixture_result(investigation, "subject_discovery")
+            await fixture_result(investigation, "enrichment")
+            review = stack.review(investigation)
+            candidates = review["candidates"]
+            assert [candidate["entity"]["id"] for candidate in candidates] == [primary, secondary]
+            assert candidates[0]["score"] > candidates[1]["score"]
+            entity_id = str(UUID(review["decision"]["entity_id"]))
+            if scenario == "select-candidate":
+                assert review["decision"]["decision"] == "select_candidate"
+                assert entity_id == primary
+            else:
+                assert review["decision"]["decision"] == "none_of_above"
+                assert entity_id not in {primary, secondary}
+                (name,) = review["source_record"]["attributes"]
+                _, body = stack.http(f"/api/v1/claims/{UUID(name['claim_id'])}/evidence")
+                artifact_id = UUID(json_object(body)["artifact"]["id"])
+                key = stack.sql(f"select object_key from artifacts where id = '{artifact_id}'")
+                assert key
+                stack.s3.put_object(
+                    Bucket=BUCKET,
+                    Key=key,
+                    Body=b"!" * len(ORIGINAL),
+                    ContentType="application/json",
+                )
+                await asyncio.to_thread(stack.browser, browser, "corrupt-original", investigation)
 
         if include_icij:
             stack.stop_process(stack.processes["worker"])

@@ -1,0 +1,16 @@
+{
+  "items": [
+    {
+      "id": "22222222-2222-4222-8222-222222222222",
+      "source_code": "fixture",
+      "record_type": "person",
+      "purpose": "subject_discovery",
+      "display_name": "Ada Fixture",
+      "external_id_preview": "fixture-person-1",
+      "evidence_claim_id": "33333333-3333-4333-8333-333333333333",
+      "review_id": "44444444-4444-4444-8444-444444444444",
+      "entity_id": null
+    }
+  ],
+  "next_cursor": null
+}

@@ -1,4 +1,4 @@
-import { apiBaseUrl, apiClient } from './client'
+import { apiClient } from './client'
 import { ApiError } from './errors'
 import type {
   MatchReview,
@@ -7,11 +7,7 @@ import type {
   ReviewPage,
 } from './types'
 
-const uuidPattern = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i
-
-function isUuid(value: unknown): value is string {
-  return typeof value === 'string' && uuidPattern.test(value)
-}
+import { isUuid } from './uuid'
 
 function reviewPath(id: string) {
   return `/reviews/${encodeURIComponent(id)}`
@@ -137,12 +133,4 @@ export async function decideReview(
     throw invalidReviewResponse()
   }
   return result
-}
-
-export function reviewEvidenceUrl(
-  attribute: MatchReview['source_record']['attributes'][number],
-) {
-  const path = `/claims/${encodeURIComponent(attribute.claim_id)}/evidence`
-  if (attribute.evidence_url !== `/api/v1${path}`) return undefined
-  return `${apiBaseUrl.replace(/\/+$/, '')}${path}`
 }

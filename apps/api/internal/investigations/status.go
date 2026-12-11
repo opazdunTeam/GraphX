@@ -19,13 +19,18 @@ type StatusSnapshot struct {
 	Stage              string
 	StateVersion       int
 	PendingReviewCount int
+	ReviewCount        int
 	UpdatedAt          time.Time
 	Jobs               []StatusJob
+	SubjectName        *string
+	RootEntityID       *uuid.UUID
 }
 
 type StatusJob struct {
 	ID            uuid.UUID
 	SourceCode    string
+	SourceName    string
+	RecordCount   int
 	Status        orchestration.Status
 	AttemptNo     int
 	UpdatedAt     time.Time
@@ -42,6 +47,8 @@ type Progress struct {
 
 type SourceProgress struct {
 	Code          string
+	Name          string
+	RecordCount   int
 	Status        string
 	Progress      Progress
 	SucceededJobs int
@@ -86,7 +93,7 @@ func (snapshot StatusSnapshot) Summarize() ProgressSummary {
 		source := sources[job.SourceCode]
 		if source == nil {
 			source = &sourceAccumulator{
-				SourceProgress: SourceProgress{Code: job.SourceCode},
+				SourceProgress: SourceProgress{Code: job.SourceCode, Name: job.SourceName},
 				counts:         make(map[orchestration.Status]int),
 			}
 			sources[job.SourceCode] = source
@@ -140,6 +147,7 @@ func (source *sourceAccumulator) add(job *StatusJob) {
 		source.Progress.ActiveJobs++
 	}
 	source.AttemptCount += job.AttemptNo
+	source.RecordCount += job.RecordCount
 	if job.UpdatedAt.After(source.UpdatedAt) {
 		source.UpdatedAt = job.UpdatedAt
 	}

@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import App from '@/App.vue'
 import { router } from '@/app/router'
 import type {
+  EntityDetails,
   InvestigationStatus,
   MatchReview,
   ReviewDecisionResult,
@@ -26,6 +27,7 @@ const timestamp = '2026-11-28T08:30:00Z'
 const statusPath = `/investigations/${investigationId}/status`
 const listPath = `/investigations/${investigationId}/reviews`
 const detailPath = `/reviews/${reviewId}`
+const entityPath = `/investigations/${investigationId}/entities/${entityId}`
 
 const record = {
   id: recordId,
@@ -197,6 +199,166 @@ describe('review flow', () => {
     await flushPromises()
   }
 
+  it('shows a loading error when required entity time metadata is missing', async () => {
+    request.mockResolvedValueOnce(
+      Response.json({
+        id: entityId,
+        type: 'organization',
+        display_name: 'GraphX Ltd',
+        names: [],
+        identifiers: [],
+        attributes: [
+          { claim_id: claimId, predicate: 'registered_city', temporal: null },
+        ],
+      }),
+    )
+    await open(entityPath)
+    expect(wrapper.get('[role="alert"]').text()).toContain(
+      'Не удалось загрузить карточку сущности.',
+    )
+  })
+
+  it('keeps entity claims visible when their original cannot be opened', async () => {
+    const temporal: EntityDetails['attributes'][number]['temporal'] = {
+      valid_from: null,
+      valid_to: null,
+      valid_from_precision: 'unknown',
+      valid_to_precision: 'unknown',
+      temporal_basis: 'unknown',
+      snapshot_at: null,
+    }
+    const evidenceUrl = `/api/v1/claims/${claimId}/evidence`
+    const contentUrl = `/api/v1/artifacts/${recordId}/content`
+    const attribute = {
+      predicate: 'registered_city',
+      value: 'London',
+      claim_id: claimId,
+      source_code: 'fixture',
+      temporal: {
+        ...temporal,
+        valid_from: '2025-01-01',
+        valid_from_precision: 'year' as const,
+        temporal_basis: 'explicit' as const,
+      },
+      evidence_url: evidenceUrl,
+    }
+    request
+      .mockResolvedValueOnce(
+        Response.json({
+          id: entityId,
+          type: 'organization',
+          display_name: 'GraphX Ltd',
+          status: 'active',
+          created_at: timestamp,
+          updated_at: timestamp,
+          names: [],
+          identifiers: [
+            {
+              type: 'registry',
+              value: '0012',
+              issuer: 'Companies House',
+              jurisdiction: 'GB',
+              claim_id: candidateId,
+              evidence_url: '',
+            },
+          ],
+          attributes: [
+            attribute,
+            {
+              ...attribute,
+              value: 'Edinburgh',
+              claim_id: reviewId,
+              evidence_url: `/api/v1/claims/${reviewId}/evidence`,
+              temporal: {
+                ...temporal,
+                snapshot_at: '2026-03-04T00:00:00Z',
+                temporal_basis: 'snapshot',
+              },
+            },
+            {
+              ...attribute,
+              predicate: 'name',
+              value: 'Source Only',
+              claim_id: recordId,
+              evidence_url: '',
+            },
+          ],
+        } satisfies EntityDetails),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            claim: {
+              id: claimId,
+              subject_source_record_id: recordId,
+              raw_value: 'original-number',
+            },
+            source_record: record,
+            evidence_locator: { json_pointer: '/city' },
+            artifact: { id: recordId, byte_size: 4, content_url: contentUrl },
+          }).replace('"original-number"', '9007199254740993'),
+          {
+            headers: { 'Content-Type': 'application/json' },
+          },
+        ),
+      )
+      .mockResolvedValueOnce(problem('ARTIFACT_NOT_FOUND', 404))
+      .mockResolvedValueOnce(
+        Response.json({
+          claim: {
+            id: reviewId,
+            subject_source_record_id: recordId,
+            raw_value: '\t',
+            normalized_value: 'Edinburgh',
+          },
+          source_record: record,
+          evidence_locator: { json_pointer: '/city' },
+          artifact: { id: recordId, byte_size: 4, content_url: contentUrl },
+        }),
+      )
+      .mockResolvedValueOnce(status('enrichment', 0))
+    await open(entityPath)
+    for (const value of [
+      'GraphX Ltd',
+      'Companies House',
+      'GB',
+      'London',
+      'Edinburgh',
+      'Доказательство недоступно.',
+      'Начало периода: 2025',
+      'Снимок на 2026-03-04T00:00:00Z',
+    ]) {
+      expect(wrapper.text()).toContain(value)
+    }
+    expect(wrapper.get('[aria-labelledby="entity-names"]').text()).toContain(
+      'Source Only',
+    )
+    expect(
+      wrapper.get('[aria-labelledby="entity-attributes"]').text(),
+    ).not.toContain('Source Only')
+    await wrapper.get('button[aria-expanded]').trigger('click')
+    await flushPromises()
+    expect(request.mock.calls[1]?.[0]).toBe(evidenceUrl)
+    expect(wrapper.text()).toContain('9007199254740993')
+    expect(wrapper.text()).toContain('/city')
+    await wrapper.get('.evidence-details button').trigger('click')
+    await flushPromises()
+    expect(request.mock.calls[2]?.[0]).toBe(contentUrl)
+    expect(wrapper.get('.evidence-details [role="alert"]').text()).toBe(
+      'Оригинал не найден.',
+    )
+    expect(wrapper.text()).toContain('Edinburgh')
+    await wrapper.findAll('button[aria-expanded]')[1]!.trigger('click')
+    await flushPromises()
+    expect(wrapper.findAll('.evidence-details')[1]?.text()).toContain(
+      'Исходное значениеНет данных',
+    )
+    await wrapper.get(`a[href="${statusPath}"]`).trigger('click')
+    await flushPromises()
+    expect(router.currentRoute.value.path).toBe(statusPath)
+    expect(wrapper.find(`a[href="${entityPath}"]`).exists()).toBe(false)
+  })
+
   it('navigates from status to summaries, paginates, loads detail and leaves it open', async () => {
     const summary: ReviewPage['items'][number] = {
       id: reviewId,
@@ -266,9 +428,9 @@ describe('review flow', () => {
     ]) {
       expect(wrapper.text()).toContain(value)
     }
-    expect(
-      wrapper.find(`a[href="/api/v1/claims/${claimId}/evidence"]`).exists(),
-    ).toBe(true)
+    expect(wrapper.find('.review-attributes button').text()).toBe(
+      'Доказательство',
+    )
     expect(
       wrapper.get(`input[value="${entityId}"]`).attributes('disabled'),
     ).toBeDefined()
@@ -334,7 +496,14 @@ describe('review flow', () => {
       reason: null,
     })
     expect(router.currentRoute.value.path).toBe(statusPath)
-    expect(wrapper.text()).toContain('Сбор дополнительных данных')
+    expect(wrapper.text()).toContain('Нет активных заданий')
+    expect(
+      wrapper
+        .get(
+          `a[href="/investigations/${investigationId}/entities/${entityId}"]`,
+        )
+        .text(),
+    ).toBe('Открыть сущность')
     await vi.advanceTimersByTimeAsync(3000)
     expect(request.mock.calls.slice(5).map(([url]) => url)).toEqual(
       Array(2).fill(`/api/v1${statusPath}`),
@@ -396,6 +565,13 @@ describe('review flow', () => {
     await wrapper.get('form').trigger('submit')
     await flushPromises()
     expect(wrapper.text()).toContain('Выбран кандидат «Возможный кандидат»')
+    expect(
+      wrapper
+        .get(
+          `a[href="/investigations/${investigationId}/entities/${entityId}"]`,
+        )
+        .text(),
+    ).toBe('Открыть сущность')
     expect(wrapper.find('button[type="submit"]').exists()).toBe(false)
   })
 

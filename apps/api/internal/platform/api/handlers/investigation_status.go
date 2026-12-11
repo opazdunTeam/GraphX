@@ -35,10 +35,13 @@ func (h *Handler) GetInvestigationStatus(
 		Stage:              generated.InvestigationStage(snapshot.Stage),
 		StateVersion:       snapshot.StateVersion,
 		PendingReviewCount: snapshot.PendingReviewCount,
+		ReviewCount:        &snapshot.ReviewCount,
 		RequiresAction:     snapshot.PendingReviewCount > 0 || len(summary.Actions) > 0,
 		Sources:            make([]generated.SourceStatus, 0, len(summary.Sources)),
 		SourceActions:      make([]generated.SourceAction, 0, len(summary.Actions)),
 		UpdatedAt:          summary.UpdatedAt.UTC(),
+		SubjectName:        snapshot.SubjectName,
+		RootEntityId:       snapshot.RootEntityID,
 	}
 	dto.Progress.ActiveJobs = summary.ActiveJobs
 	dto.Progress.TerminalJobs = summary.TerminalJobs
@@ -52,6 +55,7 @@ func (h *Handler) GetInvestigationStatus(
 	for _, source := range summary.Sources {
 		dto.Sources = append(dto.Sources, generated.SourceStatus{
 			SourceCode: source.Code, Status: generated.SourceAggregateState(source.Status),
+			SourceName: optionalSourceName(source.Name), RecordCount: &source.RecordCount,
 			ActiveJobCount: source.Progress.ActiveJobs, TerminalJobCount: source.Progress.TerminalJobs,
 			KnownJobCount: source.Progress.KnownJobs, SucceededJobCount: source.SucceededJobs, AttemptCount: source.AttemptCount,
 			ErrorCode: source.ErrorCode, ErrorDetail: source.ErrorDetail,
@@ -64,4 +68,11 @@ func (h *Handler) GetInvestigationStatus(
 		})
 	}
 	c.JSON(http.StatusOK, dto)
+}
+
+func optionalSourceName(name string) *string {
+	if name == "" {
+		return nil
+	}
+	return &name
 }

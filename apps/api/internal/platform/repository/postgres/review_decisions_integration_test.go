@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -453,6 +454,15 @@ func TestOrganizationDecisionBuildsCanonicalNameAndRevertKeepsProvenance(t *test
 	controlName.NormalizedValue = "zulu alternative name"
 	controlName.Qualifiers = map[string]any{"variant_type": "\t"}
 	discoveryResult.Claims = append(discoveryResult.Claims, blankName, controlName)
+	for _, city := range []string{"London", "Edinburgh"} {
+		location := discoveryResult.Claims[0]
+		location.Predicate = "registered_city"
+		location.RawValue, location.NormalizedValue = city, nil
+		if city == "London" {
+			location.NormalizedValue = "london"
+		}
+		discoveryResult.Claims = append(discoveryResult.Claims, location)
+	}
 	if _, err := store.ApplySourceResult(ctx, "organization-canonical-test", discoveryResult); err != nil {
 		t.Fatalf("ApplySourceResult(discovery) error = %v", err)
 	}
@@ -491,6 +501,41 @@ func TestOrganizationDecisionBuildsCanonicalNameAndRevertKeepsProvenance(t *test
 		t.Fatal("an organization cannot become the root of a person investigation")
 	}
 	entityID := decisionResponse.ResolvedEntityID
+
+	details, err := store.ReadEntity(ctx, uuid.MustParse(entityID))
+	if err != nil || details.DisplayName != canonicalName || len(details.Attributes) != 2 {
+		t.Fatalf("read organization details: %#v, %v", details, err)
+	}
+	var names []generated.EntityName
+	var identifiers []generated.EntityIdentifier
+	if err := json.Unmarshal(details.Names, &names); err != nil || len(names) != 2 {
+		t.Fatalf("entity name projections: %s, %v", details.Names, err)
+	}
+	if err := json.Unmarshal(details.Identifiers, &identifiers); err != nil || len(identifiers) != 1 {
+		t.Fatalf("entity identifier projections: %s, %v", details.Identifiers, err)
+	}
+	identifier := identifiers[0]
+	if identifier.Value != "GB-12345" || identifier.Issuer == nil || *identifier.Issuer != "Companies House" ||
+		identifier.Jurisdiction == nil || *identifier.Jurisdiction != "GB" {
+		t.Fatalf("entity identifier lost its namespace: %#v", identifier)
+	}
+	values := make(map[string]bool)
+	evidenceStore := NewEvidenceStore(pool)
+	for _, attr := range details.Attributes {
+		claim, err := evidenceStore.ReadClaimEvidence(ctx, attr.ClaimID)
+		value := claim.Claim.NormalizedValue
+		if value == nil {
+			value = claim.Claim.RawValue
+		}
+		if err != nil || attr.Predicate != "registered_city" || attr.SourceCode != "fixture" ||
+			string(attr.Value) != fmt.Sprintf("%q", value) {
+			t.Fatalf("attribute lost evidence: %#v, %#v, %v", attr, claim, err)
+		}
+		values[string(attr.Value)] = true
+	}
+	if !values[`"london"`] || !values[`"Edinburgh"`] {
+		t.Fatalf("conflicting claims must coexist: %v", values)
+	}
 
 	var displayName, identifierType, identifierValue, jurisdiction, issuer string
 	var identifierClaimID, identifierRecordID, identifierRawValue, identifierVersion string
@@ -701,6 +746,13 @@ func TestOrganizationDecisionBuildsCanonicalNameAndRevertKeepsProvenance(t *test
 		t.Fatalf("post-unlink org state name=%q names=%d/%d identifiers=%d links=%d claims=%d records=%d artifacts=%d decisions=%d",
 			finalName, activeNames, historicalNames, activeIdentifiers, activeLinks,
 			claims, records, artifacts, decisions)
+	}
+	details, err = store.ReadEntity(ctx, uuid.MustParse(entityID))
+	if err != nil || details.DisplayName != fallbackName {
+		t.Fatalf("read organization after unlink: %#v, %v", details, err)
+	}
+	if err := json.Unmarshal(details.Names, &names); err != nil || len(names) != 2 {
+		t.Fatalf("inactive name leaked into entity details: %s, %v", details.Names, err)
 	}
 	const normalizedOnly = "Alpha Organization"
 	if _, err := pool.Exec(ctx, appendNameClaim, uuid.NewString(), identifierRecordID, "\x01", normalizedOnly); err != nil {

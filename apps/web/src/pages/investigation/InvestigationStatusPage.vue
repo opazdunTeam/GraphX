@@ -2,9 +2,10 @@
 import { computed } from 'vue'
 import { RouterLink, useRoute, useRouter } from 'vue-router'
 
-import type { InvestigationStatusSnapshot } from '@/shared/api'
+import { isUuid, type InvestigationStatusSnapshot } from '@/shared/api'
 import { EmptyState, ErrorState, LoadingState } from '@/shared/ui'
 
+import SourceRecords from './SourceRecords.vue'
 import { useInvestigationStatus } from './useInvestigationStatus'
 
 const route = useRoute()
@@ -41,9 +42,9 @@ const sourceLabels: Record<
   running: 'В работе',
   retry_wait: 'Ожидает повторной попытки',
   action_required: 'Требуется действие',
-  succeeded: 'Результат получен',
+  succeeded: 'Сбор завершён',
   not_found: 'Ничего не найдено',
-  completed_partial: 'Часть результатов получена',
+  completed_partial: 'Данные собраны частично',
   unavailable: 'Недоступен',
   failed: 'Ошибка',
   cancelled: 'Отменён',
@@ -58,12 +59,68 @@ function formatDateTime(value: string) {
   const timestamp = Date.parse(value)
   return Number.isNaN(timestamp) ? value : dateTimeFormat.format(timestamp)
 }
+
+const resolvedEntityId = computed(() => {
+  const saved = options.history.state.resolvedEntityId
+  return isUuid(saved) ? saved : snapshot.value?.root_entity_id
+})
+
+const reviewAction = computed(() => {
+  const current = snapshot.value
+  if (!current) return undefined
+  const pending = current.pending_review_count
+  if (pending > 0) return `Проверить совпадения (${pending} открыто)`
+  if (
+    current.review_count === undefined ||
+    current.review_count > 0 ||
+    resolvedEntityId.value
+  ) {
+    return 'Проверки совпадений'
+  }
+  return undefined
+})
+
+const idle = computed(
+  () =>
+    snapshot.value?.status === 'running' &&
+    snapshot.value.progress.active_jobs === 0,
+)
+const statusTone = computed(() => {
+  if (!idle.value) return snapshot.value?.status
+  return snapshot.value?.pending_review_count ? 'action_required' : 'pending'
+})
+function sourceRevision(recordCount?: number) {
+  const current = snapshot.value
+  if (!current) return ''
+  return [
+    current.updated_at,
+    current.pending_review_count,
+    current.review_count,
+    current.root_entity_id,
+    recordCount,
+  ].join('/')
+}
+const statusLabel = computed(() => {
+  const current = snapshot.value
+  if (!current) return ''
+  if (idle.value) {
+    return current.pending_review_count > 0
+      ? 'Ожидает проверки'
+      : 'Нет активных заданий'
+  }
+  return investigationLabels[current.status]
+})
 </script>
 
 <template>
   <section class="investigation-page" aria-labelledby="page-title">
     <header class="page-heading status-heading">
-      <h1 id="page-title">Статус расследования</h1>
+      <div>
+        <h1 id="page-title">Статус расследования</h1>
+        <p v-if="snapshot?.subject_name" class="subject-name">
+          {{ snapshot.subject_name }}
+        </p>
+      </div>
       <RouterLink class="secondary-action" to="/">
         <span>Новое расследование</span>
       </RouterLink>
@@ -97,27 +154,42 @@ function formatDateTime(value: string) {
       @retry="refresh"
     />
     <template v-if="snapshot">
-      <div class="state-actions">
+      <div v-if="resolvedEntityId || reviewAction" class="state-actions">
         <RouterLink
-          class="secondary-action"
+          v-if="resolvedEntityId"
+          class="primary-action"
+          :to="{
+            name: 'entity-detail',
+            params: {
+              id: investigationId,
+              entityId: resolvedEntityId,
+            },
+            state: { resolvedEntityId },
+          }"
+        >
+          Открыть сущность
+        </RouterLink>
+        <RouterLink
+          v-if="reviewAction"
+          :class="resolvedEntityId ? 'secondary-action' : 'primary-action'"
           :to="{
             name: 'investigation-reviews',
             params: { id: investigationId },
           }"
         >
-          Проверки совпадений ({{ snapshot.pending_review_count }} открыто)
+          {{ reviewAction }}
         </RouterLink>
       </div>
       <div class="status-overview">
         <section class="panel progress-panel" aria-labelledby="progress-title">
           <div class="panel-heading">
             <h2 id="progress-title">Ход расследования</h2>
-            <span class="status-badge" :data-status="snapshot.status">{{
-              investigationLabels[snapshot.status]
+            <span class="status-badge" :data-status="statusTone">{{
+              statusLabel
             }}</span>
           </div>
           <dl class="status-details">
-            <div>
+            <div v-if="!idle">
               <dt>Этап</dt>
               <dd>{{ stageLabels[snapshot.stage] }}</dd>
             </div>
@@ -142,7 +214,7 @@ function formatDateTime(value: string) {
           class="panel result-panel"
           aria-labelledby="result-summary-title"
         >
-          <h2 id="result-summary-title">Полученные результаты</h2>
+          <h2 id="result-summary-title">Сводка сбора</h2>
           <dl class="result-metrics">
             <div>
               <dt>Заданий с результатом</dt>
@@ -167,8 +239,9 @@ function formatDateTime(value: string) {
             v-for="source in snapshot.sources"
             :key="source.source_code"
             class="panel source-status"
+            :data-source-code="source.source_code"
           >
-            <h3>{{ source.source_code }}</h3>
+            <h3>{{ source.source_name ?? source.source_code }}</h3>
             <dl class="status-details source-details">
               <div>
                 <dt class="visually-hidden">Состояние</dt>
@@ -213,9 +286,32 @@ function formatDateTime(value: string) {
                 <dd>{{ source.error_detail || source.error_code }}</dd>
               </div>
             </dl>
+            <SourceRecords
+              v-if="(source.record_count ?? 0) > 0"
+              :investigation-id="investigationId"
+              :source-code="source.source_code"
+              :record-count="source.record_count"
+              :revision="sourceRevision(source.record_count)"
+            />
           </li>
         </ul>
       </section>
     </template>
   </section>
 </template>
+
+<style scoped>
+.subject-name {
+  margin-top: 0.35rem;
+  color: var(--ink-soft);
+  font-size: 1.1rem;
+  overflow-wrap: anywhere;
+}
+.status-heading > div {
+  min-width: 0;
+}
+.source-status h3 {
+  font-family: inherit;
+  font-size: 1.05rem;
+}
+</style>

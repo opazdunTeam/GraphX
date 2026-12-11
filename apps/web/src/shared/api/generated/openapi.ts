@@ -89,6 +89,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/investigations/{investigation_id}/records": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Получить найденные записи источника */
+        get: operations["listInvestigationSourceRecords"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/investigations/{investigation_id}/cancel": {
         parameters: {
             query?: never;
@@ -420,6 +437,10 @@ export interface components {
             /** @description Есть открытый review или действие по источнику */
             requires_action: boolean;
             pending_review_count: number;
+            review_count?: number;
+            subject_name?: string;
+            /** Format: uuid */
+            root_entity_id?: string;
             /**
              * Format: uri-reference
              * @description Список reviews расследования; null, если открытых reviews нет
@@ -431,6 +452,9 @@ export interface components {
         };
         SourceStatus: {
             source_code: string;
+            source_name?: string;
+            /** @description Число сохранённых записей этого источника в расследовании */
+            record_count?: number;
             status: components["schemas"]["SourceAggregateState"];
             active_job_count: number;
             terminal_job_count: number;
@@ -446,6 +470,31 @@ export interface components {
             next_attempt_at: string | null;
             /** Format: date-time */
             updated_at: string;
+        };
+        InvestigationSourceRecordPage: {
+            items: components["schemas"]["InvestigationSourceRecord"][];
+            /** Format: uuid */
+            next_cursor: string | null;
+        };
+        InvestigationSourceRecord: {
+            /** Format: uuid */
+            id: string;
+            source_code: string;
+            record_type: string;
+            /** @enum {string} */
+            purpose: "subject_discovery" | "enrichment" | "branch_expansion";
+            display_name: string | null;
+            /** @description Отображаемый идентификатор. Длинные значения сокращаются с многоточием. */
+            external_id_preview: string | null;
+            /**
+             * Format: uuid
+             * @description Утверждение об отображаемом имени или первое утверждение об атрибуте
+             */
+            evidence_claim_id: string | null;
+            /** Format: uuid */
+            review_id: string | null;
+            /** Format: uuid */
+            entity_id: string | null;
         };
         SourceAction: {
             /** Format: uuid */
@@ -1093,6 +1142,37 @@ export interface operations {
             500: components["responses"]["ProblemResponse"];
         };
     };
+    listInvestigationSourceRecords: {
+        parameters: {
+            query: {
+                source_code: string;
+                cursor?: string;
+            };
+            header?: {
+                /** @description Диагностический идентификатор клиента. Если значение отсутствует или не проходит безопасную проверку, API создаёт новый идентификатор и возвращает его в одноимённом заголовке ответа. */
+                "X-Request-ID"?: components["parameters"]["RequestID"];
+            };
+            path: {
+                investigation_id: components["parameters"]["InvestigationID"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Страница записей источника с переходами к доказательствам и сопоставлению */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InvestigationSourceRecordPage"];
+                };
+            };
+            400: components["responses"]["ProblemResponse"];
+            404: components["responses"]["ProblemResponse"];
+            500: components["responses"]["ProblemResponse"];
+        };
+    };
     cancelInvestigation: {
         parameters: {
             query?: never;
@@ -1340,7 +1420,9 @@ export interface operations {
                     "application/json": components["schemas"]["EntityDetails"];
                 };
             };
+            400: components["responses"]["ProblemResponse"];
             404: components["responses"]["ProblemResponse"];
+            500: components["responses"]["ProblemResponse"];
         };
     };
     expandEntity: {

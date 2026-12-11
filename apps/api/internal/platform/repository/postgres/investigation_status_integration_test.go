@@ -17,6 +17,9 @@ import (
 func TestReadInvestigationStatus(t *testing.T) {
 	withMigrationTx(t, func(ctx context.Context, tx pgx.Tx) {
 		seedIngestionChain(t, ctx, tx)
+		const nameClaimID = "70000000-0000-4000-8000-000000000022"
+		seedAttributeClaim(t, ctx, tx, "70000000-0000-4000-8000-000000000021", "name", `" "`)
+		seedAttributeClaim(t, ctx, tx, nameClaimID, "name", `"Ada"`)
 		seedProjectionEntities(t, ctx, tx)
 		const otherInvestigation = "11000000-0000-4000-8000-000000000022"
 		const emptyInvestigation = "11000000-0000-4000-8000-000000000023"
@@ -64,6 +67,31 @@ func TestReadInvestigationStatus(t *testing.T) {
 			t.Fatal(err)
 		}
 		summary := snapshot.Summarize()
+		if snapshot.ReviewCount != 2 || len(summary.Sources) != 1 || summary.Sources[0].RecordCount != 2 {
+			t.Fatalf("status should count both source records and both reviews: %#v / %#v", snapshot, summary)
+		}
+		records, err := listInvestigationSourceRecords(ctx, tx, id, summary.Sources[0].Code, nil)
+		if err != nil || len(records) != 2 {
+			t.Fatalf("source records = %#v, %v", records, err)
+		}
+		first, second := records[0], records[1]
+		if first.EvidenceClaimID == nil || first.EvidenceClaimID.String() != nameClaimID ||
+			first.EntityID == nil || first.ReviewID == nil ||
+			second.Name == nil || *second.Name != "Bob" || second.EntityID != nil || second.ReviewID == nil ||
+			first.Purpose != "subject_discovery" {
+			t.Fatalf("source records lost display or provenance: %#v", records)
+		}
+		next, err := listInvestigationSourceRecords(ctx, tx, id, summary.Sources[0].Code, &first.ID)
+		if err != nil || len(next) != 1 || next[0].ID != second.ID {
+			t.Fatalf("page after first record = %#v, %v", next, err)
+		}
+		otherRecords, err := listInvestigationSourceRecords(ctx, tx, uuid.MustParse(otherInvestigation), summary.Sources[0].Code, nil)
+		if err != nil || len(otherRecords) != 0 {
+			t.Fatalf("source records leaked to other investigation: %#v, %v", otherRecords, err)
+		}
+		if _, err := listInvestigationSourceRecords(ctx, tx, id, "unknown-source", nil); !errors.Is(err, apperrors.ErrNotFound) {
+			t.Fatalf("unassigned source lookup = %v, want not found", err)
+		}
 		if snapshot.Status != "running" || snapshot.Stage != "subject_discovery" || snapshot.StateVersion != 1 ||
 			snapshot.PendingReviewCount != 1 || summary.KnownJobs != 2 || summary.ActiveJobs != 1 ||
 			summary.SucceededJobs != 1 || len(summary.Sources) != 1 || summary.Sources[0].Status != "retry_wait" ||

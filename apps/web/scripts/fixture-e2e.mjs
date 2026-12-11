@@ -2,13 +2,14 @@
 
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
-import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, readdir, rm } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { build, preview } from 'vite'
 
 const [outDir, browserPath, api, scenario, investigationId] =
   process.argv.slice(2)
+const decisionScenarios = ['select-candidate', 'none-of-above']
 
 async function waitFor(description, predicate) {
   const deadline = Date.now() + 35_000
@@ -52,7 +53,7 @@ function connect(socketUrl) {
   })
   return {
     close: () => socket.close(),
-    async send(method, params) {
+    async send(method, params, timeout) {
       await withTimeout(opened, 'Chromium debugging socket')
       assert.equal(socket.readyState, WebSocket.OPEN)
       const id = ++sequence
@@ -61,7 +62,7 @@ function connect(socketUrl) {
         socket.send(JSON.stringify({ id, method, params }))
       })
       try {
-        return await withTimeout(response, method)
+        return await withTimeout(response, method, timeout)
       } finally {
         pending.delete(id)
       }
@@ -86,14 +87,24 @@ async function inspectBrowser(browser, origin, portFile) {
   })
   const browserPage = connect(target.webSocketDebuggerUrl)
   try {
+    const downloads = join(dirname(portFile), 'downloads')
+    if (decisionScenarios.includes(scenario)) {
+      await mkdir(downloads)
+      await browserPage.send('Browser.setDownloadBehavior', {
+        behavior: 'allow',
+        downloadPath: downloads,
+      })
+    }
     const path = investigationId
       ? '/investigations/' + investigationId + '/status'
       : '/'
-    const navigation = await browserPage.send('Page.navigate', {
-      url: origin + path,
-    })
+    const navigation = await browserPage.send(
+      'Page.navigate',
+      { url: origin + path },
+      15_000,
+    )
     assert.equal(navigation.errorText, undefined)
-    return await verifyPage(async (action, ...args) => {
+    const evaluate = async (action, ...args) => {
       const { result, exceptionDetails } = await browserPage.send(
         'Runtime.evaluate',
         {
@@ -103,44 +114,167 @@ async function inspectBrowser(browser, origin, portFile) {
       )
       assert.equal(exceptionDetails, undefined, result.description)
       return result.value
-    })
+    }
+    if (
+      decisionScenarios.includes(scenario) ||
+      scenario === 'corrupt-original'
+    ) {
+      return await verifyEntityFlow(evaluate, downloads)
+    }
+    return await verifyPage(evaluate)
   } finally {
     await browserPage.send('Browser.close').catch(() => {})
     browserPage.close()
   }
 }
 
+async function submitInvestigation(evaluate, source, subject) {
+  await waitFor(source + ' in the source catalog', () =>
+    evaluate(
+      (code) => !!document.querySelector(`input[value="${code}"]`),
+      source,
+    ),
+  )
+  await evaluate(
+    (code, displayName) => {
+      const name = document.querySelector('input[name="subject-name"]')
+      name.value = displayName
+      name.dispatchEvent(new Event('input', { bubbles: true }))
+      document.querySelector(`input[value="${code}"]`).click()
+      document.querySelector('button[type="submit"]').click()
+    },
+    source,
+    subject,
+  )
+  await waitFor('investigation accepted', () =>
+    evaluate(() => document.body.innerText.includes('Принято в работу')),
+  )
+}
+
+async function verifyEntityFlow(evaluate, downloads) {
+  const saving = decisionScenarios.includes(scenario)
+  if (saving) await submitInvestigation(evaluate, 'fixture', 'Ada Fixture')
+  const statusPath = await evaluate(() => location.pathname)
+  const match = /^\/investigations\/([^/]+)\/status$/.exec(statusPath)
+  assert.ok(match, 'Expected the investigation status route, got ' + statusPath)
+
+  const click = (selector, label) =>
+    waitFor(label ?? selector, () =>
+      evaluate(
+        (query, text) => {
+          const element = Array.from(document.querySelectorAll(query)).find(
+            (item) =>
+              (!text || item.textContent.trim() === text) && !item.disabled,
+          )
+          if (!element) return false
+          element.click()
+          return true
+        },
+        selector,
+        label,
+      ),
+    )
+  const review = async () => {
+    await click('a[href$="/reviews"]')
+    await click('a[href^="/reviews/"]', 'Ada Fixture')
+  }
+  const expectText = (selector, text) =>
+    waitFor(text, () =>
+      evaluate(
+        (query, expected) =>
+          document
+            .querySelector(query)
+            ?.innerText.replace(/\s+/g, ' ')
+            .includes(expected),
+        selector,
+        text,
+      ),
+    )
+  const verifyEvidence = async () => {
+    await click('.evidence-view button', 'Доказательство')
+    await expectText('.evidence-details', '/person/name')
+    await expectText('.evidence-details', 'fixture-person-1')
+    await expectText('.evidence-details', 'Ada Fixture')
+  }
+
+  if (saving) await expectText('.state-actions', '1 открыто')
+  await review()
+  await expectText('#page-title', 'Проверка совпадения')
+  const reviewPath = await evaluate(() => location.pathname)
+  if (saving) {
+    await verifyEvidence()
+    const scores = await evaluate(() =>
+      Array.from(
+        document.querySelectorAll('.candidate .technical-value'),
+        (item) => Number(item.textContent),
+      ),
+    )
+    assert.equal(scores.length, 2)
+    assert.ok(scores[0] > scores[1])
+    await click(
+      scenario === 'select-candidate'
+        ? '.candidate input[name="candidate"]'
+        : 'input[value="none_of_above"]',
+    )
+    await click('button[type="submit"]', 'Сохранить решение')
+    await expectText('#page-title', 'Статус расследования')
+    await expectText('.progress-panel', '1 из 2 известных')
+    await expectText('.progress-panel', '2 из 2 известных')
+  }
+  await click('a', 'Открыть сущность')
+  const entityPath = await evaluate(() => location.pathname)
+  const persistedReview = await fetch(api + '/api/v1' + reviewPath, {
+    signal: AbortSignal.timeout(15_000),
+  })
+  assert.equal(persistedReview.status, 200)
+  const { decision } = await persistedReview.json()
+  assert.equal(
+    entityPath,
+    `/investigations/${match[1]}/entities/${decision.entity_id}`,
+  )
+  await expectText('#page-title', 'Ada Fixture')
+  await verifyEvidence()
+  await click('.evidence-details button', 'Открыть оригинал')
+  if (saving) {
+    const original = await waitFor('original download', async () => {
+      const files = await readdir(downloads)
+      const file = files.find((value) => /^[\da-f-]{36}\.json$/i.test(value))
+      return file ? readFile(join(downloads, file), 'utf8') : null
+    })
+    assert.equal(
+      original,
+      '{"case":"success","person":{"external_id":"fixture-person-1","name":"Ada Fixture"}}',
+    )
+  } else {
+    await expectText('.evidence-details [role="alert"]', 'Оригинал повреждён')
+    await expectText('#page-title', 'Ada Fixture')
+    await expectText(
+      '.entity-section:last-child',
+      'Нет данных о других атрибутах.',
+    )
+  }
+  await click('a', 'К статусу расследования')
+  await expectText('#page-title', 'Статус расследования')
+  assert.equal(await evaluate(() => location.pathname), statusPath)
+  await review()
+  await click('a', 'Открыть сущность')
+  await expectText('#page-title', 'Ada Fixture')
+  assert.equal(await evaluate(() => location.pathname), entityPath)
+  return match[1]
+}
+
 async function verifyPage(evaluate) {
   if (scenario === 'success' || scenario === 'icij') {
     const source = scenario === 'icij' ? 'icij' : 'fixture'
     const subject = scenario === 'icij' ? 'Élia Graphx-fixture' : 'Ada Fixture'
-    await waitFor(source + ' in the source catalog', () =>
-      evaluate(
-        (code) => !!document.querySelector(`input[value="${code}"]`),
-        source,
-      ),
-    )
-    await evaluate(
-      (code, displayName) => {
-        const name = document.querySelector('input[name="subject-name"]')
-        name.value = displayName
-        name.dispatchEvent(new Event('input', { bubbles: true }))
-        document.querySelector(`input[value="${code}"]`).click()
-        document.querySelector('button[type="submit"]').click()
-      },
-      source,
-      subject,
-    )
-    await waitFor('investigation accepted', () =>
-      evaluate(() => document.body.innerText.includes('Принято в работу')),
-    )
+    await submitInvestigation(evaluate, source, subject)
   }
 
   const expectedSources = {
-    icij: { icij: 'Результат получен' },
-    success: { fixture: 'Результат получен' },
+    icij: { icij: 'Сбор завершён' },
+    success: { fixture: 'Сбор завершён' },
     not_found: { fixture: 'Ничего не найдено' },
-    partial: { fixture: 'Результат получен', 'fixture-e2e-failure': 'Ошибка' },
+    partial: { fixture: 'Сбор завершён', 'fixture-e2e-failure': 'Ошибка' },
     cancelled: { fixture: 'Отменён' },
   }[scenario]
   const hasResult = ['icij', 'success', 'partial'].includes(scenario)
@@ -159,7 +293,7 @@ async function verifyPage(evaluate) {
           Object.entries(sources).every(([source, label]) =>
             rows.some(
               (row) =>
-                row.querySelector('h3')?.textContent === source &&
+                row.dataset.sourceCode === source &&
                 Array.from(row.querySelectorAll('dd')).some(
                   (value) => value.textContent.trim() === label,
                 ),
@@ -179,6 +313,43 @@ async function verifyPage(evaluate) {
       headings[scenario],
     ),
   )
+  if (scenario === 'success' || scenario === 'icij') {
+    const expected = scenario === 'icij' ? 2 : 1
+    await evaluate(() =>
+      document.querySelector('.source-results-heading button').click(),
+    )
+    await waitFor('source records displayed', () =>
+      evaluate(
+        (size) => document.querySelectorAll('.record-row').length === size,
+        expected,
+      ),
+    )
+    const recordState = await evaluate(() => ({
+      text: document.querySelector('.record-list').innerText,
+      reviews: document.querySelectorAll('.record-list a[href^="/reviews/"]')
+        .length,
+    }))
+    if (scenario === 'icij') {
+      assert.match(
+        recordState.text,
+        /Сопоставление этого типа записей пока недоступно/,
+      )
+      assert.equal(recordState.reviews, 0)
+    } else {
+      assert.match(recordState.text, /Ada Fixture/)
+      assert.equal(recordState.reviews, 1)
+    }
+    await evaluate(() =>
+      document.querySelector('.record-evidence button').click(),
+    )
+    await waitFor('source record evidence and original action', () =>
+      evaluate(() =>
+        document
+          .querySelector('.record-evidence .evidence-details')
+          ?.innerText.includes('Открыть оригинал'),
+      ),
+    )
+  }
   const path = await evaluate(() => location.pathname)
   const match = /^\/investigations\/([^/]+)\/status$/.exec(path)
   assert.ok(match, 'Expected the investigation status route, got ' + path)

@@ -3,9 +3,11 @@ import { ApiError } from './errors'
 import type {
   CreateInvestigationRequest,
   InvestigationAccepted,
+  InvestigationSourceRecordPage,
   InvestigationStatusSnapshot,
   SourceCatalog,
 } from './types'
+import { isUuid } from './uuid'
 
 const investigationStates = new Set<InvestigationStatusSnapshot['status']>([
   'created',
@@ -93,6 +95,9 @@ function hasConsistentSourceTotals(
       typeof source.source_code !== 'string' ||
       source.source_code.length === 0 ||
       sourceCodes.has(source.source_code) ||
+      (source.record_count !== undefined && !isCount(source.record_count)) ||
+      (source.source_name !== undefined &&
+        typeof source.source_name !== 'string') ||
       !isCount(source.active_job_count) ||
       !isCount(source.terminal_job_count) ||
       !isCount(source.known_job_count) ||
@@ -138,9 +143,15 @@ export async function getInvestigationStatus(
     typeof status?.id !== 'string' ||
     !uuidPattern.test(status.id) ||
     status.id.toLowerCase() !== id.toLowerCase() ||
+    (status.root_entity_id !== undefined && !isUuid(status.root_entity_id)) ||
+    (status.subject_name !== undefined &&
+      typeof status.subject_name !== 'string') ||
     !investigationStates.has(status.status) ||
     !investigationStages.has(status.stage) ||
     !isCount(status.pending_review_count) ||
+    (status.review_count !== undefined &&
+      (!isCount(status.review_count) ||
+        status.review_count < status.pending_review_count)) ||
     !status.progress ||
     !isCount(status.progress.terminal_jobs) ||
     !isCount(status.progress.known_jobs) ||
@@ -160,6 +171,49 @@ export async function getInvestigationStatus(
     })
   }
   return status
+}
+
+export async function listInvestigationSourceRecords(
+  investigationId: string,
+  sourceCode: string,
+  signal: AbortSignal,
+  cursor?: string,
+) {
+  const query = new URLSearchParams({ source_code: sourceCode })
+  if (cursor) query.set('cursor', cursor)
+  const page = await apiClient.request<InvestigationSourceRecordPage>(
+    `/investigations/${encodeURIComponent(investigationId)}/records?${query}`,
+    { expectedStatus: 200, signal, cache: 'no-store' },
+  )
+  if (
+    !Array.isArray(page?.items) ||
+    page.items.length > 20 ||
+    (page.next_cursor !== null &&
+      (!isUuid(page.next_cursor) || page.next_cursor === cursor)) ||
+    !page.items.every(
+      (record) =>
+        isUuid(record?.id) &&
+        record.source_code === sourceCode &&
+        typeof record.record_type === 'string' &&
+        ['subject_discovery', 'enrichment', 'branch_expansion'].includes(
+          record.purpose,
+        ) &&
+        [record.display_name, record.external_id_preview].every(
+          (label) => label === null || typeof label === 'string',
+        ) &&
+        [record.evidence_claim_id, record.review_id, record.entity_id].every(
+          (id) => id === null || isUuid(id),
+        ),
+    )
+  ) {
+    throw new ApiError({
+      status: 200,
+      code: 'invalid_investigation_source_records',
+      title: 'Некорректный ответ API',
+      detail: 'Не удалось прочитать записи источника.',
+    })
+  }
+  return page
 }
 
 export async function listSources(signal: AbortSignal): Promise<SourceCatalog> {

@@ -34,6 +34,18 @@ func testRouter(checker *readinessStub) http.Handler {
 	return NewRouter(logger, handler)
 }
 
+func TestEntityRouteRejectsInvalidUUID(t *testing.T) {
+	response := httptest.NewRecorder()
+	testRouter(&readinessStub{}).ServeHTTP(
+		response, httptest.NewRequest(http.MethodGet, "/api/v1/entities/invalid", nil),
+	)
+	if response.Code != http.StatusBadRequest ||
+		response.Header().Get("Content-Type") != "application/problem+json" ||
+		!strings.Contains(response.Body.String(), "INVALID_REQUEST") {
+		t.Fatalf("invalid entity ID = %d %s", response.Code, response.Body)
+	}
+}
+
 func TestLiveness(t *testing.T) {
 	checker := &readinessStub{err: errors.New("must not be called")}
 	router := testRouter(checker)

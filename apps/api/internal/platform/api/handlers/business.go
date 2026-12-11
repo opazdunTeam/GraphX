@@ -133,14 +133,6 @@ func (h *Handler) GetClaimEvidence(
 		return
 	}
 
-	var validFrom, validTo *openapi_types.Date
-	if snapshot.Claim.Temporal.ValidFrom != nil {
-		validFrom = &openapi_types.Date{Time: *snapshot.Claim.Temporal.ValidFrom}
-	}
-	if snapshot.Claim.Temporal.ValidTo != nil {
-		validTo = &openapi_types.Date{Time: *snapshot.Claim.Temporal.ValidTo}
-	}
-
 	response := generated.ClaimEvidence{
 		Claim: generated.ClaimDetails{
 			Id:                    openapi_types.UUID(snapshot.Claim.ID),
@@ -151,14 +143,7 @@ func (h *Handler) GetClaimEvidence(
 			RawValue:              snapshot.Claim.RawValue,
 			NormalizedValue:       snapshot.Claim.NormalizedValue,
 			Qualifiers:            snapshot.Claim.Qualifiers,
-			Temporal: generated.TemporalSpan{
-				ValidFrom:          validFrom,
-				ValidTo:            validTo,
-				ValidFromPrecision: generated.DatePrecision(snapshot.Claim.Temporal.ValidFromPrecision),
-				ValidToPrecision:   generated.DatePrecision(snapshot.Claim.Temporal.ValidToPrecision),
-				TemporalBasis:      generated.TemporalBasis(snapshot.Claim.Temporal.TemporalBasis),
-				SnapshotAt:         optionalEvidenceTimestamp(snapshot.Claim.Temporal.SnapshotAt),
-			},
+			Temporal:              temporalSpan(snapshot.Claim.Temporal),
 		},
 		SourceRecord: generated.SourceRecordDetails{
 			Id:         openapi_types.UUID(snapshot.SourceRecord.ID),
@@ -218,12 +203,22 @@ func evidenceTimestamp(value time.Time) time.Time {
 	}
 }
 
-func (h *Handler) GetEntity(
-	c *gin.Context,
-	_ generated.EntityID,
-	_ generated.GetEntityParams,
-) {
-	h.notImplemented(c)
+func temporalSpan(temporal evidence.Temporal) generated.TemporalSpan {
+	var validFrom, validTo *openapi_types.Date
+	if temporal.ValidFrom != nil {
+		validFrom = &openapi_types.Date{Time: *temporal.ValidFrom}
+	}
+	if temporal.ValidTo != nil {
+		validTo = &openapi_types.Date{Time: *temporal.ValidTo}
+	}
+	return generated.TemporalSpan{
+		ValidFrom:          validFrom,
+		ValidTo:            validTo,
+		ValidFromPrecision: generated.DatePrecision(temporal.ValidFromPrecision),
+		ValidToPrecision:   generated.DatePrecision(temporal.ValidToPrecision),
+		TemporalBasis:      generated.TemporalBasis(temporal.TemporalBasis),
+		SnapshotAt:         optionalEvidenceTimestamp(temporal.SnapshotAt),
+	}
 }
 
 func (h *Handler) ExpandEntity(

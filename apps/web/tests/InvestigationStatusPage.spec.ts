@@ -145,6 +145,131 @@ describe('Статус расследования', () => {
     expect(request.mock.calls.map(([url]) => url)).toEqual([`/api/v1${path()}`])
   })
 
+  it('показывает найденную запись ICIJ с доказательством до сопоставления', async () => {
+    const record = {
+      id: nextId,
+      source_code: 'icij',
+      record_type: 'Officer',
+      purpose: 'subject_discovery',
+      display_name: 'Демонстрационная запись',
+      external_id_preview: '99000001',
+      evidence_claim_id: id,
+      review_id: null,
+      entity_id: null,
+    }
+    request
+      .mockResolvedValueOnce(
+        status({
+          subject_name: 'Тестовый запрос',
+          review_count: 0,
+          sources: [
+            source('succeeded', {
+              source_code: 'icij',
+              source_name: 'ICIJ Offshore Leaks',
+              record_count: 3,
+            }),
+          ],
+        }),
+      )
+      .mockResolvedValueOnce(
+        Response.json({ items: [record], next_cursor: nextId }),
+      )
+      .mockResolvedValueOnce(
+        Response.json({
+          claim: {
+            id,
+            subject_source_record_id: nextId,
+            raw_value: 'Оригинальное имя',
+          },
+          source_record: {
+            id: nextId,
+            source_code: 'icij',
+            record_type: 'Officer',
+            external_id: '99000001',
+          },
+          evidence_locator: { csv_row: 2 },
+          artifact: { id: nextId },
+        }),
+      )
+      .mockResolvedValueOnce(
+        Response.json({
+          items: [{ ...record, id, display_name: 'Вторая запись' }],
+          next_cursor: null,
+        }),
+      )
+    wrapper = mountApp()
+    await flushPromises()
+    expect(wrapper.text()).toContain('Тестовый запрос')
+    expect(wrapper.text()).toContain('Найдено 3 записи')
+    expect(wrapper.text()).toContain('Нет активных заданий')
+    expect(wrapper.find('a[href$="/reviews"]').exists()).toBe(false)
+    await wrapper.get('.source-results-heading button').trigger('click')
+    await flushPromises()
+    const recordsPath = `/api/v1/investigations/${id}/records?source_code=icij`
+    expect(request.mock.calls[1]?.[0]).toBe(recordsPath)
+    expect(wrapper.get('.record-list').text()).toContain(
+      'Демонстрационная запись',
+    )
+    expect(wrapper.get('.record-list').text()).toContain(
+      'Сопоставление этого типа записей пока недоступно.',
+    )
+    await wrapper.get('.record-evidence button').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('.record-evidence').text()).toContain('Оригинальное имя')
+    expect(wrapper.get('.record-evidence').text()).toContain('csv_row')
+    expect(wrapper.get('.record-evidence').text()).toContain('Открыть оригинал')
+    await wrapper.get('.source-results-body > button').trigger('click')
+    await flushPromises()
+    expect(request.mock.calls[3]?.[0]).toBe(`${recordsPath}&cursor=${nextId}`)
+    expect(wrapper.findAll('.record-row')).toHaveLength(2)
+  })
+
+  it('обновляет действие у записи после решения в другой вкладке', async () => {
+    const record = {
+      id: nextId,
+      source_code: 'fixture',
+      record_type: 'person',
+      purpose: 'subject_discovery',
+      display_name: 'Ada Fixture',
+      external_id_preview: 'fixture-1',
+      evidence_claim_id: null,
+      review_id: id,
+      entity_id: null,
+    }
+    const sources = [
+      source('succeeded', { source_code: 'fixture', record_count: 1 }),
+    ]
+    request
+      .mockResolvedValueOnce(
+        status({ sources, pending_review_count: 1, review_count: 1 }),
+      )
+      .mockResolvedValueOnce(
+        Response.json({ items: [record], next_cursor: null }),
+      )
+      .mockResolvedValueOnce(
+        status({
+          sources,
+          review_count: 1,
+          root_entity_id: nextId,
+        }),
+      )
+      .mockResolvedValueOnce(
+        Response.json({
+          items: [{ ...record, entity_id: nextId }],
+          next_cursor: null,
+        }),
+      )
+    wrapper = mountApp()
+    await flushPromises()
+    await wrapper.get('.source-results-heading button').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('.record-actions').text()).toBe('Проверить совпадение')
+    await vi.advanceTimersByTimeAsync(2_500)
+    await flushPromises()
+    expect(wrapper.get('.record-actions').text()).toBe('Открыть сущность')
+    expect(wrapper.get('.state-actions').text()).toContain('Открыть сущность')
+  })
+
   it('показывает все агрегированные состояния, результат и детали попыток до завершения', async () => {
     request.mockResolvedValueOnce(
       status({
@@ -189,9 +314,9 @@ describe('Статус расследования', () => {
       'В работе',
       'Ожидает повторной попытки',
       'Требуется действие',
-      'Результат получен',
+      'Сбор завершён',
       'Ничего не найдено',
-      'Часть результатов получена',
+      'Данные собраны частично',
       'Недоступен',
       'Ошибка',
       'Отменён',

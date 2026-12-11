@@ -32,9 +32,11 @@ type Handler struct {
 	create               investigations.CreateUseCase
 	sources              sourceCatalogReader
 	status               investigations.StatusReader
+	sourceRecords        investigations.SourceRecordReader
 	reviewDecisions      investigations.ReviewDecisionStore
 	reviews              investigations.ReviewReader
 	evidence             evidence.Reader
+	entities             evidence.EntityReader
 	artifacts            artifactContentReader
 	artifactReadTimeout  time.Duration
 	artifactWriteTimeout time.Duration
@@ -72,6 +74,16 @@ func (h *Handler) WithReviewDecisions(store investigations.ReviewDecisionStore) 
 
 func (h *Handler) WithReviews(reader investigations.ReviewReader) *Handler {
 	h.reviews = reader
+	return h
+}
+
+func (h *Handler) WithEntities(reader evidence.EntityReader) *Handler {
+	h.entities = reader
+	return h
+}
+
+func (h *Handler) WithSourceRecords(reader investigations.SourceRecordReader) *Handler {
+	h.sourceRecords = reader
 	return h
 }
 

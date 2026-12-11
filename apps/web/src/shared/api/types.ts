@@ -14,10 +14,16 @@ export type InvestigationStatusSnapshot = Pick<
   | 'progress'
   | 'partial_result'
   | 'pending_review_count'
+  | 'review_count'
+  | 'subject_name'
+  | 'root_entity_id'
+  | 'updated_at'
 > & {
   sources: Pick<
     InvestigationStatus['sources'][number],
     | 'source_code'
+    | 'source_name'
+    | 'record_count'
     | 'status'
     | 'active_job_count'
     | 'terminal_job_count'
@@ -38,3 +44,7 @@ export type MatchReview = components['schemas']['MatchReview']
 export type ReviewDecisionRequest =
   components['schemas']['ReviewDecisionRequest']
 export type ReviewDecisionResult = components['schemas']['ReviewDecisionResult']
+export type EntityDetails = components['schemas']['EntityDetails']
+export type ClaimEvidence = components['schemas']['ClaimEvidence']
+export type InvestigationSourceRecordPage =
+  components['schemas']['InvestigationSourceRecordPage']

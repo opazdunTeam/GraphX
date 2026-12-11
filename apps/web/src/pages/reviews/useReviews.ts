@@ -8,6 +8,7 @@ import {
   listReviews,
   type MatchReview,
   type ReviewDecisionRequest,
+  type ReviewDecisionResult,
   type ReviewPage,
 } from '@/shared/api'
 
@@ -86,7 +87,8 @@ export function useReviewDetail(id: Readonly<Ref<string>>) {
   const loadError = shallowRef<ReturnType<typeof requestError>>()
   const submitError = shallowRef<ReturnType<typeof requestError>>()
   let load = () => {}
-  let submit: () => Promise<string | undefined> = async () => undefined
+  let submit: () => Promise<ReviewDecisionResult | undefined> = async () =>
+    undefined
 
   watch(
     id,
@@ -166,7 +168,7 @@ export function useReviewDetail(id: Readonly<Ref<string>>) {
           )
           if (lifetime.signal.aborted) return
           review.value = result.review
-          return result.review.investigation_id
+          return result
         } catch (cause) {
           if (lifetime.signal.aborted) return
           if (

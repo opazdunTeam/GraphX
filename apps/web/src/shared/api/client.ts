@@ -14,6 +14,7 @@ export interface ApiRequestOptions<T> extends Omit<
   idempotencyKey?: string
   json?: unknown
   parse?: ApiResponseParser<T>
+  preserveNumbers?: boolean
   requestId?: string
 }
 
@@ -49,7 +50,26 @@ function joinApiUrl(baseUrl: string, path: string): string {
     : normalizedBaseUrl
 }
 
-async function parseJson<T>(response: Response, requestId: string): Promise<T> {
+function preserveNumber(
+  _key: string,
+  value: unknown,
+  context?: { source?: string },
+) {
+  const token = context?.source
+  if (typeof value !== 'number' || !token || JSON.stringify(value) === token)
+    return value
+  // Keep the original token when the display formatter serializes a value.
+  const { rawJSON } = JSON as typeof JSON & {
+    rawJSON?: (text: string) => unknown
+  }
+  return rawJSON ? rawJSON(token) : token
+}
+
+async function parseJson<T>(
+  response: Response,
+  requestId: string,
+  preserveNumbers: boolean,
+): Promise<T> {
   const body = await response.text()
   if (!body) {
     return undefined as T
@@ -65,7 +85,7 @@ async function parseJson<T>(response: Response, requestId: string): Promise<T> {
   }
 
   try {
-    return JSON.parse(body) as T
+    return JSON.parse(body, preserveNumbers ? preserveNumber : undefined) as T
   } catch (cause) {
     throw new ApiError({
       status: response.status,
@@ -132,6 +152,7 @@ export function createApiClient(
         idempotencyKey,
         json,
         parse,
+        preserveNumbers = false,
         requestId = requestIdFactory(),
         ...requestInit
       } = requestOptions
@@ -175,6 +196,7 @@ export function createApiClient(
       return parseJson<T>(
         response,
         response.headers.get('X-Request-ID') ?? requestId,
+        preserveNumbers,
       )
     },
   }

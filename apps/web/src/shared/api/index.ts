@@ -11,19 +11,24 @@ export { ApiError, ApiProblemError } from './errors'
 export {
   createInvestigation,
   getInvestigationStatus,
+  listInvestigationSourceRecords,
   listSources,
 } from './investigations'
-export { createUuid } from './uuid'
+export { createUuid, isUuid } from './uuid'
+export { decideReview, getReview, listReviews } from './reviews'
 export {
-  decideReview,
-  getReview,
-  listReviews,
-  reviewEvidenceUrl,
-} from './reviews'
+  getEntity,
+  getClaimEvidence,
+  getOriginal,
+  hasEvidenceLink,
+} from './evidence'
 export type {
+  ClaimEvidence,
   CreateInvestigationRequest,
+  EntityDetails,
   InvestigationAccepted,
   InvestigationLimits,
+  InvestigationSourceRecordPage,
   InvestigationStatus,
   InvestigationStatusSnapshot,
   MatchReview,

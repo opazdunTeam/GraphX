@@ -209,6 +209,27 @@ func (e InvestigationEntityAddedReason) Valid() bool {
 	}
 }
 
+// Defines values for InvestigationSourceRecordPurpose.
+const (
+	InvestigationSourceRecordPurposeBranchExpansion  InvestigationSourceRecordPurpose = "branch_expansion"
+	InvestigationSourceRecordPurposeEnrichment       InvestigationSourceRecordPurpose = "enrichment"
+	InvestigationSourceRecordPurposeSubjectDiscovery InvestigationSourceRecordPurpose = "subject_discovery"
+)
+
+// Valid indicates whether the value is a known member of the InvestigationSourceRecordPurpose enum.
+func (e InvestigationSourceRecordPurpose) Valid() bool {
+	switch e {
+	case InvestigationSourceRecordPurposeBranchExpansion:
+		return true
+	case InvestigationSourceRecordPurposeEnrichment:
+		return true
+	case InvestigationSourceRecordPurposeSubjectDiscovery:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for InvestigationStage.
 const (
 	InvestigationStageAnalysis          InvestigationStage = "analysis"
@@ -859,6 +880,32 @@ type InvestigationLimits struct {
 	Sources     *[]string `json:"sources,omitempty"`
 }
 
+// InvestigationSourceRecord defines model for InvestigationSourceRecord.
+type InvestigationSourceRecord struct {
+	DisplayName *string             `json:"display_name"`
+	EntityId    *openapi_types.UUID `json:"entity_id"`
+
+	// EvidenceClaimId Утверждение об отображаемом имени или первое утверждение об атрибуте
+	EvidenceClaimId *openapi_types.UUID `json:"evidence_claim_id"`
+
+	// ExternalIdPreview Отображаемый идентификатор. Длинные значения сокращаются с многоточием.
+	ExternalIdPreview *string                          `json:"external_id_preview"`
+	Id                openapi_types.UUID               `json:"id"`
+	Purpose           InvestigationSourceRecordPurpose `json:"purpose"`
+	RecordType        string                           `json:"record_type"`
+	ReviewId          *openapi_types.UUID              `json:"review_id"`
+	SourceCode        string                           `json:"source_code"`
+}
+
+// InvestigationSourceRecordPurpose defines model for InvestigationSourceRecord.Purpose.
+type InvestigationSourceRecordPurpose string
+
+// InvestigationSourceRecordPage defines model for InvestigationSourceRecordPage.
+type InvestigationSourceRecordPage struct {
+	Items      []InvestigationSourceRecord `json:"items"`
+	NextCursor *openapi_types.UUID         `json:"next_cursor"`
+}
+
 // InvestigationStage defines model for InvestigationStage.
 type InvestigationStage string
 
@@ -891,15 +938,18 @@ type InvestigationStatus struct {
 
 	// RequiresAction Есть открытый review или действие по источнику
 	RequiresAction bool `json:"requires_action"`
+	ReviewCount    *int `json:"review_count,omitempty"`
 
 	// ReviewsUrl Список reviews расследования; null, если открытых reviews нет
-	ReviewsUrl    *string            `json:"reviews_url"`
-	SourceActions []SourceAction     `json:"source_actions"`
-	Sources       []SourceStatus     `json:"sources"`
-	Stage         InvestigationStage `json:"stage"`
-	StateVersion  int                `json:"state_version"`
-	Status        InvestigationState `json:"status"`
-	UpdatedAt     time.Time          `json:"updated_at"`
+	ReviewsUrl    *string             `json:"reviews_url"`
+	RootEntityId  *openapi_types.UUID `json:"root_entity_id,omitempty"`
+	SourceActions []SourceAction      `json:"source_actions"`
+	Sources       []SourceStatus      `json:"sources"`
+	Stage         InvestigationStage  `json:"stage"`
+	StateVersion  int                 `json:"state_version"`
+	Status        InvestigationState  `json:"status"`
+	SubjectName   *string             `json:"subject_name,omitempty"`
+	UpdatedAt     time.Time           `json:"updated_at"`
 }
 
 // InvestigationTimeline defines model for InvestigationTimeline.
@@ -1203,7 +1253,11 @@ type SourceStatus struct {
 	ErrorDetail   *string    `json:"error_detail"`
 	KnownJobCount int        `json:"known_job_count"`
 	NextAttemptAt *time.Time `json:"next_attempt_at"`
-	SourceCode    string     `json:"source_code"`
+
+	// RecordCount Число сохранённых записей этого источника в расследовании
+	RecordCount *int    `json:"record_count,omitempty"`
+	SourceCode  string  `json:"source_code"`
+	SourceName  *string `json:"source_name,omitempty"`
 
 	// Status Сводное состояние всех заданий источника в расследовании. Это не состояние отдельной строки source_jobs.
 	Status SourceAggregateState `json:"status"`
@@ -1346,6 +1400,15 @@ type ListInvestigationEntitiesParams struct {
 type GetInvestigationGraphParams struct {
 	IncludeDerived    *bool `form:"include_derived,omitempty" json:"include_derived,omitempty"`
 	IncludeHypotheses *bool `form:"include_hypotheses,omitempty" json:"include_hypotheses,omitempty"`
+
+	// XRequestID Диагностический идентификатор клиента. Если значение отсутствует или не проходит безопасную проверку, API создаёт новый идентификатор и возвращает его в одноимённом заголовке ответа.
+	XRequestID *RequestID `json:"X-Request-ID,omitempty"`
+}
+
+// ListInvestigationSourceRecordsParams defines parameters for ListInvestigationSourceRecords.
+type ListInvestigationSourceRecordsParams struct {
+	SourceCode string              `form:"source_code" json:"source_code"`
+	Cursor     *openapi_types.UUID `form:"cursor,omitempty" json:"cursor,omitempty"`
 
 	// XRequestID Диагностический идентификатор клиента. Если значение отсутствует или не проходит безопасную проверку, API создаёт новый идентификатор и возвращает его в одноимённом заголовке ответа.
 	XRequestID *RequestID `json:"X-Request-ID,omitempty"`
@@ -2141,6 +2204,9 @@ type ServerInterface interface {
 	// GetInvestigationGraph Получить компактный граф расследования
 	// (GET /investigations/{investigation_id}/graph)
 	GetInvestigationGraph(c *gin.Context, investigationId InvestigationID, params GetInvestigationGraphParams)
+	// ListInvestigationSourceRecords Получить найденные записи источника
+	// (GET /investigations/{investigation_id}/records)
+	ListInvestigationSourceRecords(c *gin.Context, investigationId InvestigationID, params ListInvestigationSourceRecordsParams)
 	// ListInvestigationReviews Получить проверки совпадений расследования
 	// (GET /investigations/{investigation_id}/reviews)
 	ListInvestigationReviews(c *gin.Context, investigationId InvestigationID, params ListInvestigationReviewsParams)
@@ -2706,6 +2772,71 @@ func (siw *ServerInterfaceWrapper) GetInvestigationGraph(c *gin.Context) {
 	siw.Handler.GetInvestigationGraph(c, investigationId, params)
 }
 
+// ListInvestigationSourceRecords operation middleware
+func (siw *ServerInterfaceWrapper) ListInvestigationSourceRecords(c *gin.Context) {
+
+	var err error
+	_ = err
+
+	// ------------- Path parameter "investigation_id" -------------
+	var investigationId InvestigationID
+
+	err = runtime.BindStyledParameterWithOptions("simple", "investigation_id", c.Param("investigation_id"), &investigationId, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true, Type: "string", Format: "uuid", ValueIsUnescaped: true})
+	if err != nil {
+		siw.ErrorHandler(c, fmt.Errorf("Invalid format for parameter investigation_id: %w", err), http.StatusBadRequest)
+		return
+	}
+
+	// Parameter object where we will unmarshal all parameters from the context
+	var params ListInvestigationSourceRecordsParams
+
+	// ------------- Required query parameter "source_code" -------------
+
+	err = runtime.BindQueryParameterWithOptions("form", true, true, "source_code", c.Request.URL.Query(), &params.SourceCode, runtime.BindQueryParameterOptions{Type: "string", Format: ""})
+	if err != nil {
+		siw.ErrorHandler(c, fmt.Errorf("Invalid format for parameter source_code: %w", err), http.StatusBadRequest)
+		return
+	}
+
+	// ------------- Optional query parameter "cursor" -------------
+
+	err = runtime.BindQueryParameterWithOptions("form", true, false, "cursor", c.Request.URL.Query(), &params.Cursor, runtime.BindQueryParameterOptions{Type: "string", Format: "uuid"})
+	if err != nil {
+		siw.ErrorHandler(c, fmt.Errorf("Invalid format for parameter cursor: %w", err), http.StatusBadRequest)
+		return
+	}
+
+	headers := c.Request.Header
+
+	// ------------- Optional header parameter "X-Request-ID" -------------
+	if valueList, found := headers[http.CanonicalHeaderKey("X-Request-ID")]; found {
+		var XRequestID RequestID
+		n := len(valueList)
+		if n != 1 {
+			siw.ErrorHandler(c, fmt.Errorf("Expected one value for X-Request-ID, got %d", n), http.StatusBadRequest)
+			return
+		}
+
+		err = runtime.BindStyledParameterWithOptions("simple", "X-Request-ID", valueList[0], &XRequestID, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""})
+		if err != nil {
+			siw.ErrorHandler(c, fmt.Errorf("Invalid format for parameter X-Request-ID: %w", err), http.StatusBadRequest)
+			return
+		}
+
+		params.XRequestID = &XRequestID
+
+	}
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		middleware(c)
+		if c.IsAborted() {
+			return
+		}
+	}
+
+	siw.Handler.ListInvestigationSourceRecords(c, investigationId, params)
+}
+
 // ListInvestigationReviews operation middleware
 func (siw *ServerInterfaceWrapper) ListInvestigationReviews(c *gin.Context) {
 
@@ -3187,6 +3318,7 @@ func RegisterHandlersWithOptions(router gin.IRouter, si ServerInterface, options
 	router.POST(options.BaseURL+"/investigations", wrapper.CreateInvestigation)
 	router.GET(options.BaseURL+"/investigations/:investigation_id", wrapper.GetInvestigation)
 	router.GET(options.BaseURL+"/investigations/:investigation_id/status", wrapper.GetInvestigationStatus)
+	router.GET(options.BaseURL+"/investigations/:investigation_id/records", wrapper.ListInvestigationSourceRecords)
 	router.POST(options.BaseURL+"/investigations/:investigation_id/cancel", wrapper.CancelInvestigation)
 	router.GET(options.BaseURL+"/sources", wrapper.ListSources)
 	router.GET(options.BaseURL+"/investigations/:investigation_id/reviews", wrapper.ListInvestigationReviews)

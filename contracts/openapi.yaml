@@ -150,6 +150,39 @@ paths:
           $ref: "#/components/responses/ProblemResponse"
         "500":
           $ref: "#/components/responses/ProblemResponse"
+  /investigations/{investigation_id}/records:
+    get:
+      operationId: listInvestigationSourceRecords
+      summary: Получить найденные записи источника
+      tags: [investigations]
+      parameters:
+        - $ref: "#/components/parameters/InvestigationID"
+        - $ref: "#/components/parameters/RequestID"
+        - name: source_code
+          in: query
+          required: true
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 128
+        - name: cursor
+          in: query
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: Страница записей источника с переходами к доказательствам и сопоставлению
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/InvestigationSourceRecordPage"
+        "400":
+          $ref: "#/components/responses/ProblemResponse"
+        "404":
+          $ref: "#/components/responses/ProblemResponse"
+        "500":
+          $ref: "#/components/responses/ProblemResponse"
   /investigations/{investigation_id}/cancel:
     post:
       operationId: cancelInvestigation
@@ -357,7 +390,11 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/EntityDetails"
+        "400":
+          $ref: "#/components/responses/ProblemResponse"
         "404":
+          $ref: "#/components/responses/ProblemResponse"
+        "500":
           $ref: "#/components/responses/ProblemResponse"
   /entities/{entity_id}/expand:
     post:
@@ -842,6 +879,15 @@ components:
         pending_review_count:
           type: integer
           minimum: 0
+        review_count:
+          type: integer
+          minimum: 0
+        subject_name:
+          type: string
+          minLength: 1
+        root_entity_id:
+          type: string
+          format: uuid
         reviews_url:
           type: [string, "null"]
           format: uri-reference
@@ -872,6 +918,13 @@ components:
         source_code:
           type: string
           minLength: 1
+        source_name:
+          type: string
+          minLength: 1
+        record_count:
+          type: integer
+          minimum: 0
+          description: Число сохранённых записей этого источника в расследовании
         status:
           $ref: "#/components/schemas/SourceAggregateState"
         active_job_count:
@@ -902,6 +955,53 @@ components:
         updated_at:
           type: string
           format: date-time
+    InvestigationSourceRecordPage:
+      type: object
+      additionalProperties: false
+      required: [items, next_cursor]
+      properties:
+        items:
+          type: array
+          maxItems: 20
+          items:
+            $ref: "#/components/schemas/InvestigationSourceRecord"
+        next_cursor:
+          type: [string, "null"]
+          format: uuid
+    InvestigationSourceRecord:
+      type: object
+      additionalProperties: false
+      required: [id, source_code, record_type, purpose, display_name, external_id_preview, evidence_claim_id, review_id, entity_id]
+      properties:
+        id:
+          type: string
+          format: uuid
+        source_code:
+          type: string
+          minLength: 1
+        record_type:
+          type: string
+          minLength: 1
+        purpose:
+          type: string
+          enum: [subject_discovery, enrichment, branch_expansion]
+        display_name:
+          type: [string, "null"]
+          maxLength: 500
+        external_id_preview:
+          type: [string, "null"]
+          maxLength: 500
+          description: Отображаемый идентификатор. Длинные значения сокращаются с многоточием.
+        evidence_claim_id:
+          type: [string, "null"]
+          format: uuid
+          description: Утверждение об отображаемом имени или первое утверждение об атрибуте
+        review_id:
+          type: [string, "null"]
+          format: uuid
+        entity_id:
+          type: [string, "null"]
+          format: uuid
     SourceAction:
       type: object
       additionalProperties: false
