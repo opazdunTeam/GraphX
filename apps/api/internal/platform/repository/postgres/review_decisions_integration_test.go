@@ -13,10 +13,12 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/opazdunTeam/GraphX/apps/api/internal/ingestion"
 	"github.com/opazdunTeam/GraphX/apps/api/internal/investigations"
+	"github.com/opazdunTeam/GraphX/apps/api/internal/matching"
 	"github.com/opazdunTeam/GraphX/apps/api/internal/platform/api/generated"
 	"github.com/opazdunTeam/GraphX/apps/api/internal/platform/rabbitmq"
 )
@@ -413,9 +415,17 @@ func TestOrganizationDecisionBuildsCanonicalNameAndRevertKeepsProvenance(t *test
 	setOrganizationRecordType(&discoveryResult)
 	discoveryResult.Claims[1].Qualifiers = map[string]any{
 		"identifier_type": "registration_number",
-		"jurisdiction":    "GB",
-		"issuer":          "Companies House",
+		"jurisdiction":    "\u00a0GB\u00a0",
+		"issuer":          "\tCompanies House\t",
 	}
+	blankName := discoveryResult.Claims[0]
+	blankName.RawValue = "\t\u00a0"
+	blankName.NormalizedValue = nil
+	controlName := discoveryResult.Claims[0]
+	controlName.RawValue = "\x01"
+	controlName.NormalizedValue = "zulu alternative name"
+	controlName.Qualifiers = map[string]any{"variant_type": "\t"}
+	discoveryResult.Claims = append(discoveryResult.Claims, blankName, controlName)
 	if _, err := store.ApplySourceResult(ctx, "organization-canonical-test", discoveryResult); err != nil {
 		t.Fatalf("ApplySourceResult(discovery) error = %v", err)
 	}
@@ -479,6 +489,30 @@ func TestOrganizationDecisionBuildsCanonicalNameAndRevertKeepsProvenance(t *test
 		t.Fatalf("organization projection = %q, %q, %q, %q, %q, claim %q from record %q, raw %q, version %q",
 			displayName, identifierType, identifierValue, jurisdiction, issuer,
 			identifierClaimID, identifierRecordID, identifierRawValue, identifierVersion)
+	}
+	var projectedName string
+	var projectedVariant *string
+	if err := pool.QueryRow(ctx, `
+		select raw_name, variant_type from entity_names where entity_id = $1 and normalized_name = $2
+	`, entityID, controlName.NormalizedValue).Scan(&projectedName, &projectedVariant); err != nil ||
+		projectedName != controlName.NormalizedValue || projectedVariant != nil {
+		t.Fatalf("normalized name projection = %q, variant = %v, err = %v", projectedName, projectedVariant, err)
+	}
+
+	identifierQuery := matching.Query{
+		EntityType: "organization",
+		Identifiers: []matching.Identifier{{
+			Type: identifierType, Value: identifierValue, Jurisdiction: jurisdiction, Issuer: issuer,
+		}},
+	}
+	candidates, err := store.SearchCandidates(ctx, identifierQuery, matching.CurrentCandidateConfig())
+	if err != nil || len(candidates) != 1 || candidates[0].EntityID != entityID {
+		t.Fatalf("search by organization identifier = %v, err = %v, want %s", candidates, err, entityID)
+	}
+	identifierQuery.Identifiers[0].Issuer = "Different registry"
+	candidates, err = store.SearchCandidates(ctx, identifierQuery, matching.CurrentCandidateConfig())
+	if err != nil || len(candidates) != 0 {
+		t.Fatalf("search by organization identifier with different issuer = %v, err = %v", candidates, err)
 	}
 
 	if _, err := pool.Exec(ctx, `
@@ -563,25 +597,52 @@ func TestOrganizationDecisionBuildsCanonicalNameAndRevertKeepsProvenance(t *test
 		t.Fatalf("canonical name after second source claim = %q, want %q", refreshedName, secondName)
 	}
 
-	var revertID string
-	if err := pool.QueryRow(ctx, `
+	const appendRevert = `
 		insert into match_decisions (
 			id, match_review_id, candidate_set_version, expected_lock_version,
 			decision, actor_type, reason, supersedes_decision_id
 		) values ($1, $2, 1, 2, 'revert', 'user', 'organization mapping correction', $3)
-		returning id::text
-	`, uuid.NewString(), enrichmentReviewID, secondDecisionID).Scan(&revertID); err != nil {
-		t.Fatalf("append organization decision revert: %v", err)
+	`
+	staleTx, err := pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead})
+	if err != nil {
+		t.Fatal(err)
 	}
-	if _, err := pool.Exec(ctx, `
-		update entity_records link
-		set active = false, unlinked_at = decision.created_at
-		from match_decisions decision
-		where decision.id = $1
-			and link.match_decision_id = decision.supersedes_decision_id
-			and link.active
-	`, revertID); err != nil {
-		t.Fatalf("unlink organization source record: %v", err)
+	defer func() { _ = staleTx.Rollback(ctx) }()
+	if err := staleTx.QueryRow(ctx, `select display_name from entities where id = $1`, entityID).
+		Scan(&refreshedName); err != nil {
+		t.Fatal(err)
+	}
+
+	fallbackName := strings.Replace(canonicalName, "Organization", "ORGANIZATION", 1)
+	const appendNameClaim = `
+		insert into claims (
+			id, subject_source_record_id, kind, predicate, raw_value, normalized_value,
+			valid_from_precision, valid_to_precision, temporal_basis, evidence_locator,
+			parser_version, mapping_version, normalization_version
+		) values (
+			$1, $2, 'attribute', 'name', to_jsonb($3::text), to_jsonb($4::text),
+			'unknown', 'unknown', 'unknown', '{"pointer":"/name"}'::jsonb,
+			'parser/1', 'mapping/1', 'normalization/1'
+		)
+	`
+	if _, err := pool.Exec(ctx, appendNameClaim, uuid.NewString(),
+		identifierRecordID, fallbackName, strings.ToLower(fallbackName)); err != nil {
+		t.Fatalf("add an alternative organization name: %v", err)
+	}
+	if err := pool.QueryRow(ctx, `select display_name from entities where id = $1`, entityID).
+		Scan(&refreshedName); err != nil || refreshedName != secondName {
+		t.Fatalf("canonical name before revert = %q, err = %v, want %q", refreshedName, err, secondName)
+	}
+	_, err = staleTx.Exec(ctx, appendRevert, uuid.NewString(), enrichmentReviewID, secondDecisionID)
+	var databaseError *pgconn.PgError
+	if !errors.As(err, &databaseError) || databaseError.Code != "40001" {
+		t.Fatalf("revert from stale snapshot error = %v, want serialization failure", err)
+	}
+	if err := staleTx.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, appendRevert, uuid.NewString(), enrichmentReviewID, secondDecisionID); err != nil {
+		t.Fatalf("append organization decision revert: %v", err)
 	}
 
 	var finalName string
@@ -607,12 +668,20 @@ func TestOrganizationDecisionBuildsCanonicalNameAndRevertKeepsProvenance(t *test
 	); err != nil {
 		t.Fatalf("read organization state after unlink: %v", err)
 	}
-	if finalName != canonicalName || activeNames != 1 || historicalNames != 2 ||
+	if finalName != fallbackName || activeNames != 2 || historicalNames != 3 ||
 		activeIdentifiers != 1 || activeLinks != 0 || claims != 1 ||
 		records != 1 || artifacts != 1 || decisions != 2 {
 		t.Fatalf("post-unlink org state name=%q names=%d/%d identifiers=%d links=%d claims=%d records=%d artifacts=%d decisions=%d",
 			finalName, activeNames, historicalNames, activeIdentifiers, activeLinks,
 			claims, records, artifacts, decisions)
+	}
+	const normalizedOnly = "Alpha Organization"
+	if _, err := pool.Exec(ctx, appendNameClaim, uuid.NewString(), identifierRecordID, "\x01", normalizedOnly); err != nil {
+		t.Fatalf("insert name claim with control-only original: %v", err)
+	}
+	if err := pool.QueryRow(ctx, `select display_name from entities where id = $1`, entityID).
+		Scan(&finalName); err != nil || finalName != normalizedOnly {
+		t.Fatalf("display name with control-only original = %q, err = %v, want %q", finalName, err, normalizedOnly)
 	}
 }
 

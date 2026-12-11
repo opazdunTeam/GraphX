@@ -964,7 +964,7 @@ func seedGoldenMatchCandidate(
 	`, result.ID).Scan(&sourceRecordID, &reviewID, &nameClaimID); err != nil {
 		t.Fatalf("read golden candidate source record %q: %v", record.ID, err)
 	}
-	entityID, candidateID, decisionID := goldenEntityID(jurisdiction, record.ID), uuid.NewString(), uuid.NewString()
+	entityID, decisionID := goldenEntityID(jurisdiction, record.ID), uuid.NewString()
 	entityType := record.Type
 	if record.projectionEntityType != "" {
 		entityType = record.projectionEntityType
@@ -980,19 +980,11 @@ func seedGoldenMatchCandidate(
 		t.Fatalf("insert golden candidate entity %q: %v", record.ID, err)
 	}
 	if _, err := tx.Exec(ctx, `
-		insert into match_candidates (
-			id, match_review_id, candidate_set_version, entity_id,
-			score, recommendation, algorithm_version
-		) values ($1, $2, 1, $3, 0.5, 'review', 'golden-seed/1')
-	`, candidateID, reviewID, entityID); err != nil {
-		t.Fatalf("insert golden candidate review entry %q: %v", record.ID, err)
-	}
-	if _, err := tx.Exec(ctx, `
 		insert into match_decisions (
-			id, match_review_id, candidate_set_version, selected_candidate_id,
+			id, match_review_id, candidate_set_version,
 			resolved_entity_id, expected_lock_version, decision, actor_type
-		) values ($1, $2, 1, $3, $4, 1, 'select_candidate', 'user')
-	`, decisionID, reviewID, candidateID, entityID); err != nil {
+		) values ($1, $2, 1, $3, 1, 'none_of_above', 'user')
+	`, decisionID, reviewID, entityID); err != nil {
 		t.Fatalf("insert golden candidate decision %q: %v", record.ID, err)
 	}
 	if _, err := tx.Exec(ctx, `

@@ -28,8 +28,8 @@ const exactIdentifierCandidatesQuery = `
 	join entity_identifiers identifier
 		on identifier.identifier_type = query.type
 		and identifier.normalized_value = query.value
-		and coalesce(identifier.jurisdiction, '') = query.jurisdiction
-		and coalesce(identifier.issuer, '') = query.issuer
+		and coalesce(btrim(identifier.jurisdiction, $4), '') = query.jurisdiction
+		and coalesce(btrim(identifier.issuer, $4), '') = query.issuer
 	join entities entity on entity.id = identifier.entity_id
 	where identifier.active
 		and entity.status = 'active'
@@ -58,7 +58,7 @@ const exactNameCandidatesQuery = `
 					from entity_identifiers identifier
 					where identifier.entity_id = entity.id
 						and identifier.active
-						and identifier.jurisdiction = $3
+						and btrim(identifier.jurisdiction, $5) = $3
 				)
 			)
 		order by name.entity_id, name.normalized_name
@@ -92,7 +92,7 @@ const exactDateCandidatesQuery = `
 				from entity_identifiers identifier
 				where identifier.entity_id = entity.id
 					and identifier.active
-					and identifier.jurisdiction = $3
+					and btrim(identifier.jurisdiction, $5) = $3
 			)
 		)
 	order by link.entity_id::text
@@ -126,7 +126,7 @@ const candidateFullNameEvidenceQuery = `
 
 const candidateIdentifiersQuery = `
 	select entity_id::text, identifier_type, normalized_value,
-		coalesce(jurisdiction, ''), coalesce(issuer, '')
+		coalesce(btrim(jurisdiction, $2), ''), coalesce(btrim(issuer, $2), '')
 	from entity_identifiers
 	where active and entity_id = any($1::text[]::uuid[])
 	order by entity_id::text, identifier_type, jurisdiction nulls first,
@@ -650,6 +650,7 @@ func searchCandidates(
 			string(rawIdentifiers),
 			query.EntityType,
 			config.MaxCandidates(),
+			nameWhitespace,
 		)
 		if err != nil {
 			return nil, fmt.Errorf("query exact identifier candidates: %w", err)
@@ -681,6 +682,7 @@ func searchCandidates(
 			query.EntityType,
 			strings.TrimSpace(query.Jurisdiction),
 			config.MaxCandidates(),
+			nameWhitespace,
 		)
 		if err != nil {
 			return nil, fmt.Errorf("query exact date candidates: %w", err)
@@ -708,6 +710,7 @@ func searchCandidates(
 			query.EntityType,
 			strings.TrimSpace(query.Jurisdiction),
 			config.MaxCandidates(),
+			nameWhitespace,
 		)
 		if err != nil {
 			return nil, fmt.Errorf("query exact name candidates: %w", err)
@@ -804,7 +807,7 @@ func searchCandidates(
 			}
 		}
 
-		rows, err := db.Query(ctx, candidateIdentifiersQuery, entityIDs)
+		rows, err := db.Query(ctx, candidateIdentifiersQuery, entityIDs, nameWhitespace)
 		if err != nil {
 			return nil, fmt.Errorf("read candidate identifiers: %w", err)
 		}

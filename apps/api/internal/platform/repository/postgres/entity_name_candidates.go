@@ -51,7 +51,7 @@ const nameCandidatesQuery = nameSearchTermsSQL + `, matching_names as materializ
 					from entity_identifiers identifier
 					where identifier.entity_id = entity.id
 						and identifier.active
-						and identifier.jurisdiction = $5
+						and btrim(identifier.jurisdiction, $9) = $5
 				)
 			)
 	), top_name_matches as (
@@ -247,7 +247,7 @@ func queryNameCandidates(
 		if config.AlgorithmVersion() != matching.AlgorithmVersion1 {
 			variantScoreLimit = matching.MaximumWeakNameVariantScore
 		}
-		args = append(args, variantScoreLimit)
+		args = append(args, variantScoreLimit, nameWhitespace)
 	}
 	rows, err := db.Query(ctx, query, args...)
 	if err != nil {

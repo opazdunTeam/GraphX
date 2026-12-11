@@ -110,7 +110,7 @@ func TestSearchNameCandidatesUsesActiveTrigramIndexAndFilters(t *testing.T) {
 			id, entity_id, claim_id, identifier_type, raw_value,
 			normalized_value, jurisdiction, normalization_version
 		)
-		select $1, $2, id, 'registration', '123', '123', 'US', 'normalizer/1'
+		select $1, $2, id, 'registration', '123', '123', chr(9) || 'US' || chr(9), 'normalizer/1'
 		from claims
 		where subject_source_record_id = $3
 		order by created_at desc, id
@@ -226,6 +226,7 @@ func TestSearchNameCandidatesUsesActiveTrigramIndexAndFilters(t *testing.T) {
 		config.MaxCandidates(),
 		config.NameSimilarityThreshold(),
 		1.0,
+		nameWhitespace,
 	)
 	if err != nil {
 		t.Fatalf("EXPLAIN candidate query: %v", err)

@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 )
 
@@ -1677,66 +1678,87 @@ func TestOrganizationsRequireDecisionBeforeCommit(t *testing.T) {
 		})
 	})
 
-	t.Run("rejects organization with a decision but noncanonical display name", func(t *testing.T) {
-		withMigrationTx(t, func(ctx context.Context, tx pgx.Tx) {
-			seedIngestionChain(t, ctx, tx)
-			const entityID = "80000000-0000-4000-8000-000000000092"
-			const reviewID = "90000000-0000-4000-8000-000000000092"
-			const decisionID = "92000000-0000-4000-8000-000000000092"
-			if _, err := tx.Exec(ctx, `
+	const fallback = "Organization without a reported name"
+	for _, tt := range []struct {
+		name        string
+		decision    string
+		displayName string
+		wantError   string
+	}{
+		{"rejects noncanonical name", "none_of_above", "Resolved", "display_name must match"},
+		{"rejects a selected candidate as the creation decision", "select_candidate", fallback, "requires a none_of_above"},
+		{"accepts a canonical organization with a creation decision", "none_of_above", fallback, ""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			withMigrationTx(t, func(ctx context.Context, tx pgx.Tx) {
+				seedIngestionChain(t, ctx, tx)
+				const recordID = "60000000-0000-4000-8000-000000000093"
+				const entityID = "80000000-0000-4000-8000-000000000093"
+				const reviewID = "90000000-0000-4000-8000-000000000093"
+				const decisionID = "92000000-0000-4000-8000-000000000093"
+				if _, err := tx.Exec(ctx, `
+				insert into source_records (id, processing_run_id, local_ref, record_type, schema_version, raw_data)
+					values ($1, $2, 'creation-record', 'organization', 'fixture/1', '{}'::jsonb)
+				`, recordID, testRunID); err != nil {
+					t.Fatalf("insert source record: %v", err)
+				}
+				if _, err := tx.Exec(ctx, `
 				insert into entities (id, entity_type, display_name)
-				values ($1, 'organization', 'Resolved')
-			`, entityID); err != nil {
-				t.Fatalf("insert organization: %v", err)
-			}
-			if _, err := tx.Exec(ctx, `
+				values ($1, 'organization', $2)
+			`, entityID, tt.displayName); err != nil {
+					t.Fatalf("insert organization: %v", err)
+				}
+				if _, err := tx.Exec(ctx, `
 				insert into match_reviews (id, source_record_id) values ($1, $2)
-			`, reviewID, testRecordID); err != nil {
-				t.Fatalf("insert organization review: %v", err)
-			}
-			if _, err := tx.Exec(ctx, `
+			`, reviewID, recordID); err != nil {
+					t.Fatalf("insert organization review: %v", err)
+				}
+				var candidateID any
+				if tt.decision == "select_candidate" {
+					candidateID = "91000000-0000-4000-8000-000000000093"
+					if _, err := tx.Exec(ctx, `
+					insert into match_candidates (
+						id, match_review_id, candidate_set_version, entity_id, score, recommendation, algorithm_version
+					) values ($1, $2, 1, $3, 0.9, 'review', 'matcher/1')
+				`, candidateID, reviewID, entityID); err != nil {
+						t.Fatalf("insert organization candidate: %v", err)
+					}
+				}
+				if _, err := tx.Exec(ctx, `
 				insert into match_decisions (
-					id, match_review_id, candidate_set_version, resolved_entity_id,
+					id, match_review_id, candidate_set_version, resolved_entity_id, selected_candidate_id,
 					expected_lock_version, decision, actor_type
-				) values ($1, $2, 1, $3, 1, 'none_of_above', 'user')
-			`, decisionID, reviewID, entityID); err != nil {
-				t.Fatalf("insert organization decision: %v", err)
-			}
-			_, err := tx.Exec(ctx, "set constraints organizations_require_creation_decision immediate")
-			requireDatabaseRejection(t, err, "organization with a noncanonical display name")
+				) values ($1, $2, 1, $3, $4, 1, $5, 'user')
+			`, decisionID, reviewID, entityID, candidateID, tt.decision); err != nil {
+					t.Fatalf("insert organization decision: %v", err)
+				}
+				_, err := tx.Exec(ctx, "set constraints organizations_require_creation_decision immediate")
+				if tt.wantError != "" {
+					if err == nil || !strings.Contains(err.Error(), tt.wantError) {
+						t.Fatalf("creation error = %v, want %q", err, tt.wantError)
+					}
+				} else if err != nil {
+					t.Fatalf("validate organization creation decision: %v", err)
+				} else {
+					personReviewID := uuid.NewString()
+					if _, err := tx.Exec(ctx, `
+						insert into match_reviews (id, source_record_id) values ($1, $2)
+					`, personReviewID, testRecordID); err != nil {
+						t.Fatalf("insert person review: %v", err)
+					}
+					_, err := tx.Exec(ctx, `
+						insert into match_decisions (
+							id, match_review_id, candidate_set_version, resolved_entity_id,
+							expected_lock_version, decision, actor_type
+						) values ($1, $2, 1, $3, 1, 'none_of_above', 'user')
+					`, uuid.NewString(), personReviewID, entityID)
+					if err == nil || !strings.Contains(err.Error(), "organization resolution requires an organization source record") {
+						t.Fatalf("person resolution error = %v, want organization source record requirement", err)
+					}
+				}
+			})
 		})
-	})
-
-	t.Run("accepts canonical organization with a decision in the same transaction", func(t *testing.T) {
-		withMigrationTx(t, func(ctx context.Context, tx pgx.Tx) {
-			seedIngestionChain(t, ctx, tx)
-			const entityID = "80000000-0000-4000-8000-000000000093"
-			const reviewID = "90000000-0000-4000-8000-000000000093"
-			const decisionID = "92000000-0000-4000-8000-000000000093"
-			if _, err := tx.Exec(ctx, `
-				insert into entities (id, entity_type, display_name)
-				values ($1, 'organization', 'Organization without a reported name')
-			`, entityID); err != nil {
-				t.Fatalf("insert organization: %v", err)
-			}
-			if _, err := tx.Exec(ctx, `
-				insert into match_reviews (id, source_record_id) values ($1, $2)
-			`, reviewID, testRecordID); err != nil {
-				t.Fatalf("insert organization review: %v", err)
-			}
-			if _, err := tx.Exec(ctx, `
-				insert into match_decisions (
-					id, match_review_id, candidate_set_version, resolved_entity_id,
-					expected_lock_version, decision, actor_type
-				) values ($1, $2, 1, $3, 1, 'none_of_above', 'user')
-			`, decisionID, reviewID, entityID); err != nil {
-				t.Fatalf("insert organization decision: %v", err)
-			}
-			if _, err := tx.Exec(ctx, "set constraints organizations_require_creation_decision immediate"); err != nil {
-				t.Fatalf("validate organization creation decision: %v", err)
-			}
-		})
-	})
+	}
 }
 
 func TestEntityLinkCanBeUnlinkedAndReassigned(t *testing.T) {

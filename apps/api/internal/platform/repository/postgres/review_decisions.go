@@ -23,6 +23,11 @@ const nameWhitespace = "\t\n\v\f\r \u0085\u00a0\u1680" +
 	"\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a" +
 	"\u2028\u2029\u202f\u205f\u3000"
 
+const nameBlankCharacters = nameWhitespace +
+	"\x01\x02\x03\x04\x05\x06\x07\x08\x0e\x0f\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f" +
+	"\u007f\u0080\u0081\u0082\u0083\u0084\u0086\u0087\u0088\u0089\u008a\u008b\u008c\u008d\u008e\u008f" +
+	"\u0090\u0091\u0092\u0093\u0094\u0095\u0096\u0097\u0098\u0099\u009a\u009b\u009c\u009d\u009e\u009f"
+
 func reviewDecisionIdempotencyScope(reviewID string) string {
 	return "review-decision:" + reviewID
 }
@@ -372,7 +377,7 @@ func materializeEntityProjections(ctx context.Context, tx pgx.Tx, entityID, reco
 		)
 		select gen_random_uuid(), $1, claim.id,
 			coalesce(
-				case when length(btrim(claim.raw_value #>> '{}', $3)) > 0 then claim.raw_value #>> '{}' end,
+				case when length(btrim(claim.raw_value #>> '{}', $4)) > 0 then claim.raw_value #>> '{}' end,
 				claim.normalized_value #>> '{}'
 			),
 			claim.normalized_value #>> '{}',
@@ -380,7 +385,7 @@ func materializeEntityProjections(ctx context.Context, tx pgx.Tx, entityID, reco
 				then nullif(btrim(claim.qualifiers->>'language', $3), '') end,
 			case when jsonb_typeof(claim.qualifiers->'script') = 'string'
 				then nullif(btrim(claim.qualifiers->>'script', $3), '') end,
-			nullif(btrim(claim.qualifiers->>'variant_type'), ''),
+			nullif(btrim(claim.qualifiers->>'variant_type', $3), ''),
 			coalesce(nullif(claim.normalization_version, ''), nullif(run.normalization_version, ''))
 		from claims claim
 		join source_records record on record.id = claim.subject_source_record_id
@@ -389,10 +394,10 @@ func materializeEntityProjections(ctx context.Context, tx pgx.Tx, entityID, reco
 			and claim.kind = 'attribute'
 			and claim.predicate = 'name'
 			and jsonb_typeof(claim.normalized_value) = 'string'
-			and length(btrim(claim.normalized_value #>> '{}', $3)) > 0
+			and length(btrim(claim.normalized_value #>> '{}', $4)) > 0
 			and coalesce(jsonb_typeof(claim.raw_value), 'null') in ('string', 'null')
 			and coalesce(nullif(claim.normalization_version, ''), nullif(run.normalization_version, '')) is not null
-	`, entityID, recordID, nameWhitespace); err != nil {
+	`, entityID, recordID, nameWhitespace, nameBlankCharacters); err != nil {
 		return fmt.Errorf("materialize entity names: %w", err)
 	}
 	if _, err := tx.Exec(ctx, `
@@ -408,8 +413,8 @@ func materializeEntityProjections(ctx context.Context, tx pgx.Tx, entityID, reco
 			coalesce(nullif(claim.raw_value #>> '{}', ''), claim.normalized_value #>> '{}'),
 			coalesce(nullif(btrim(claim.normalized_value #>> '{}'), ''),
 				nullif(btrim(claim.raw_value #>> '{}'), '')),
-			nullif(btrim(claim.qualifiers->>'jurisdiction'), ''),
-			nullif(btrim(claim.qualifiers->>'issuer'), ''),
+			nullif(btrim(claim.qualifiers->>'jurisdiction', $3), ''),
+			nullif(btrim(claim.qualifiers->>'issuer', $3), ''),
 			coalesce(nullif(claim.normalization_version, ''), nullif(run.normalization_version, ''))
 		from claims claim
 		join source_records record on record.id = claim.subject_source_record_id
@@ -440,7 +445,7 @@ func materializeEntityProjections(ctx context.Context, tx pgx.Tx, entityID, reco
 				nullif(btrim(substring(claim.predicate from '^identifier:(.+)$')), '')
 			) is not null
 			and coalesce(nullif(claim.normalization_version, ''), nullif(run.normalization_version, '')) is not null
-	`, entityID, recordID); err != nil {
+	`, entityID, recordID, nameWhitespace); err != nil {
 		return fmt.Errorf("materialize entity identifiers: %w", err)
 	}
 	return nil
@@ -526,7 +531,7 @@ func (s *Store) scheduleEnrichment(
 			and length(btrim(raw_name, $2)) > 0
 		order by normalized_name, raw_name, claim_id
 		limit 1
-	`, entityID, nameWhitespace).Scan(&resolvedName)
+	`, entityID, nameBlankCharacters).Scan(&resolvedName)
 	if err == nil {
 		subject.Name = &resolvedName
 	} else if !errors.Is(err, pgx.ErrNoRows) {
