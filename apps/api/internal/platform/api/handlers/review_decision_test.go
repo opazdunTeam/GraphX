@@ -37,21 +37,45 @@ func TestBindReviewDecisionRequest(t *testing.T) {
 		wantErr       bool
 		wantDecision  string
 		wantCandidate bool
+		wantVersion   int64
 	}{
 		{
 			name:          "select candidate",
 			body:          `{"expected_version":2,"decision":"select_candidate","candidate_id":"` + candidateID + `","reason":null}`,
 			wantDecision:  "select_candidate",
 			wantCandidate: true,
+			wantVersion:   2,
 		},
 		{
 			name:         "none of above",
 			body:         `{"expected_version":1,"decision":"none_of_above","candidate_id":null,"reason":"checked"}`,
 			wantDecision: "none_of_above",
+			wantVersion:  1,
+		},
+		{
+			name:         "exact integral decimal and exponent",
+			body:         `{"expected_version":0.200e+2,"decision":"none_of_above","candidate_id":null,"reason":null}`,
+			wantDecision: "none_of_above",
+			wantVersion:  20,
+		},
+		{
+			name:    "fraction rounded by JCS is not an integer",
+			body:    `{"expected_version":1.00000000000000001,"decision":"none_of_above","candidate_id":null,"reason":null}`,
+			wantErr: true,
+		},
+		{
+			name:    "exponent cannot bypass safe integer limit",
+			body:    `{"expected_version":9.007199254740992e15,"decision":"none_of_above","candidate_id":null,"reason":null}`,
+			wantErr: true,
 		},
 		{
 			name:    "selected candidate is required",
 			body:    `{"expected_version":1,"decision":"select_candidate","candidate_id":null,"reason":null}`,
+			wantErr: true,
+		},
+		{
+			name:    "candidate UUID must use the hyphenated representation",
+			body:    `{"expected_version":1,"decision":"select_candidate","candidate_id":"` + strings.ReplaceAll(candidateID, "-", "") + `","reason":null}`,
 			wantErr: true,
 		},
 		{
@@ -67,6 +91,11 @@ func TestBindReviewDecisionRequest(t *testing.T) {
 		{
 			name:    "reason must not be blank",
 			body:    `{"expected_version":1,"decision":"none_of_above","candidate_id":null,"reason":"  "}`,
+			wantErr: true,
+		},
+		{
+			name:    "reason cannot contain a NUL",
+			body:    `{"expected_version":1,"decision":"none_of_above","candidate_id":null,"reason":"a\u0000b"}`,
 			wantErr: true,
 		},
 	}
@@ -85,7 +114,8 @@ func TestBindReviewDecisionRequest(t *testing.T) {
 			if err != nil {
 				return
 			}
-			if got.Decision != tt.wantDecision || (got.CandidateID != nil) != tt.wantCandidate {
+			if got.Decision != tt.wantDecision || (got.CandidateID != nil) != tt.wantCandidate ||
+				got.ExpectedVersion != tt.wantVersion {
 				t.Fatalf("decoded decision = %#v", got)
 			}
 			if len(got.RequestHash) != 64 {

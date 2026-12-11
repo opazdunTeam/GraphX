@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -111,7 +112,7 @@ func bindReviewDecisionRequest(c *gin.Context) (reviewDecisionRequest, error) {
 	}
 
 	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(canonicalBody, &fields); err != nil || fields == nil {
+	if err := json.Unmarshal(rawBody, &fields); err != nil || fields == nil {
 		return reviewDecisionRequest{}, errors.New("request body must be an object")
 	}
 	for key := range fields {
@@ -141,8 +142,9 @@ func bindReviewDecisionRequest(c *gin.Context) (reviewDecisionRequest, error) {
 	if err := ensureJSONDocumentEnded(decoder); err != nil {
 		return reviewDecisionRequest{}, err
 	}
-	if decoded.ExpectedVersion < 1 {
-		return reviewDecisionRequest{}, errors.New("expected_version must be positive")
+	if decoded.ExpectedVersion < 1 || decoded.ExpectedVersion > 1<<53-1 ||
+		!isExactReviewVersion(string(fields["expected_version"]), decoded.ExpectedVersion) {
+		return reviewDecisionRequest{}, errors.New("expected_version must be a positive safe integer")
 	}
 	if decoded.Decision != "select_candidate" && decoded.Decision != "none_of_above" {
 		return reviewDecisionRequest{}, errors.New("decision is not supported")
@@ -159,7 +161,7 @@ func bindReviewDecisionRequest(c *gin.Context) (reviewDecisionRequest, error) {
 			return reviewDecisionRequest{}, errors.New("candidate_id must be a UUID or null")
 		}
 		parsed, err := uuid.Parse(id)
-		if err != nil {
+		if err != nil || !strings.EqualFold(id, parsed.String()) {
 			return reviewDecisionRequest{}, errors.New("candidate_id must be a UUID")
 		}
 		if decoded.Decision == "none_of_above" {
@@ -175,8 +177,8 @@ func bindReviewDecisionRequest(c *gin.Context) (reviewDecisionRequest, error) {
 		if err := json.Unmarshal(decoded.Reason, &value); err != nil {
 			return reviewDecisionRequest{}, errors.New("reason must be a string or null")
 		}
-		if strings.TrimSpace(value) == "" || utf8.RuneCountInString(value) > 2000 {
-			return reviewDecisionRequest{}, errors.New("reason must contain between 1 and 2000 characters")
+		if strings.TrimSpace(value) == "" || utf8.RuneCountInString(value) > 2000 || strings.ContainsRune(value, 0) {
+			return reviewDecisionRequest{}, errors.New("reason must contain between 1 and 2000 characters and no NUL")
 		}
 		reason = &value
 	}
@@ -189,4 +191,23 @@ func bindReviewDecisionRequest(c *gin.Context) (reviewDecisionRequest, error) {
 		Reason:          reason,
 		RequestHash:     fmt.Sprintf("%x", hash),
 	}, nil
+}
+
+func isExactReviewVersion(raw string, version int64) bool {
+	mantissa := raw
+	var exponent int
+	if split := strings.IndexAny(raw, "eE"); split >= 0 {
+		mantissa = raw[:split]
+		var err error
+		exponent, err = strconv.Atoi(raw[split+1:])
+		if err != nil {
+			return false
+		}
+	}
+	whole, fraction, _ := strings.Cut(mantissa, ".")
+	digits := strings.TrimLeft(whole+fraction, "0")
+	significant := strings.TrimRight(digits, "0")
+	want := strconv.FormatInt(version, 10)
+	wantSignificant := strings.TrimRight(want, "0")
+	return significant == wantSignificant && exponent == len(fraction)-len(digits)+len(want)
 }

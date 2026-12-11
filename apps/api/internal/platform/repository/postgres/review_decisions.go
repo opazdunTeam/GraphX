@@ -19,6 +19,10 @@ import (
 const reviewDecisionIdempotencyTTL = 24 * time.Hour
 const reviewDecisionTransactionTimeout = 30 * time.Second
 
+const nameWhitespace = "\t\n\v\f\r \u0085\u00a0\u1680" +
+	"\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a" +
+	"\u2028\u2029\u202f\u205f\u3000"
+
 func reviewDecisionIdempotencyScope(reviewID string) string {
 	return "review-decision:" + reviewID
 }
@@ -122,7 +126,8 @@ func (s *Store) DecideReview(
 		}
 	}
 	if command.Reason != nil &&
-		(strings.TrimSpace(*command.Reason) == "" || len([]rune(*command.Reason)) > 2000) {
+		(strings.TrimSpace(*command.Reason) == "" || len([]rune(*command.Reason)) > 2000 ||
+			strings.ContainsRune(*command.Reason, 0)) {
 		return nil, investigations.ErrDecisionInvalid
 	}
 
@@ -133,6 +138,11 @@ func (s *Store) DecideReview(
 		return nil, fmt.Errorf("begin review decision transaction: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+
+	review, err := lockReviewForDecision(ctx, tx, command.ReviewID)
+	if err != nil {
+		return nil, err
+	}
 
 	if _, err := tx.Exec(ctx, `
 		insert into api_idempotency_keys (
@@ -185,10 +195,6 @@ func (s *Store) DecideReview(
 		return nil, investigations.ErrIdempotencyProgress
 	}
 
-	review, err := lockReviewForDecision(ctx, tx, command.ReviewID)
-	if err != nil {
-		return nil, err
-	}
 	if review.LockVersion != command.ExpectedVersion {
 		return nil, investigations.ErrReviewVersionStale
 	}
@@ -297,6 +303,8 @@ type reviewDecisionContext struct {
 	SourceRecordID      string
 	InvestigationID     string
 	RecordType          string
+	SubjectType         string
+	JobPurpose          string
 	SourceCode          string
 	DisplayName         string
 	Status              string
@@ -314,14 +322,19 @@ func lockReviewForDecision(
 	var review reviewDecisionContext
 	err := tx.QueryRow(ctx, `
 		select review.source_record_id::text, job.investigation_id::text,
-			record.record_type, source.code,
+			record.record_type, investigation.subject_type, job.purpose, source.code,
 			coalesce((
-				select coalesce(claim.raw_value #>> '{}', claim.normalized_value #>> '{}')
+				select coalesce(
+					case when length(btrim(claim.raw_value #>> '{}', $2)) > 0 then claim.raw_value #>> '{}' end,
+					claim.normalized_value #>> '{}'
+				)
 				from claims claim
 				where claim.subject_source_record_id = record.id
 					and claim.kind = 'attribute' and claim.predicate = 'name'
 					and coalesce(jsonb_typeof(claim.raw_value), 'null') in ('string', 'null')
 					and coalesce(jsonb_typeof(claim.normalized_value), 'null') in ('string', 'null')
+					and (length(btrim(claim.raw_value #>> '{}', $2)) > 0
+						or length(btrim(claim.normalized_value #>> '{}', $2)) > 0)
 				order by claim.id
 				limit 1
 			), record.raw_data->>'name', '') as display_name,
@@ -336,8 +349,9 @@ func lockReviewForDecision(
 		join investigations investigation on investigation.id = job.investigation_id
 		where review.id = $1
 		for update of review, investigation
-	`, reviewID).Scan(
-		&review.SourceRecordID, &review.InvestigationID, &review.RecordType, &review.SourceCode,
+	`, reviewID, nameWhitespace).Scan(
+		&review.SourceRecordID, &review.InvestigationID, &review.RecordType, &review.SubjectType,
+		&review.JobPurpose, &review.SourceCode,
 		&review.DisplayName, &review.Status, &review.InvestigationStatus,
 		&review.CandidateSetVersion, &review.LockVersion, &review.AlgorithmVersion,
 	)
@@ -357,11 +371,16 @@ func materializeEntityProjections(ctx context.Context, tx pgx.Tx, entityID, reco
 			script, variant_type, normalization_version
 		)
 		select gen_random_uuid(), $1, claim.id,
-			coalesce(nullif(claim.raw_value #>> '{}', ''), claim.normalized_value #>> '{}'),
+			coalesce(
+				case when length(btrim(claim.raw_value #>> '{}', $3)) > 0 then claim.raw_value #>> '{}' end,
+				claim.normalized_value #>> '{}'
+			),
 			claim.normalized_value #>> '{}',
-			nullif(claim.qualifiers->>'language', ''),
-			nullif(claim.qualifiers->>'script', ''),
-			nullif(claim.qualifiers->>'variant_type', ''),
+			case when jsonb_typeof(claim.qualifiers->'language') = 'string'
+				then nullif(btrim(claim.qualifiers->>'language', $3), '') end,
+			case when jsonb_typeof(claim.qualifiers->'script') = 'string'
+				then nullif(btrim(claim.qualifiers->>'script', $3), '') end,
+			nullif(btrim(claim.qualifiers->>'variant_type'), ''),
 			coalesce(nullif(claim.normalization_version, ''), nullif(run.normalization_version, ''))
 		from claims claim
 		join source_records record on record.id = claim.subject_source_record_id
@@ -370,11 +389,10 @@ func materializeEntityProjections(ctx context.Context, tx pgx.Tx, entityID, reco
 			and claim.kind = 'attribute'
 			and claim.predicate = 'name'
 			and jsonb_typeof(claim.normalized_value) = 'string'
-			and length(btrim(claim.normalized_value #>> '{}')) > 0
+			and length(btrim(claim.normalized_value #>> '{}', $3)) > 0
 			and coalesce(jsonb_typeof(claim.raw_value), 'null') in ('string', 'null')
-			and length(btrim(coalesce(claim.raw_value #>> '{}', claim.normalized_value #>> '{}'))) > 0
 			and coalesce(nullif(claim.normalization_version, ''), nullif(run.normalization_version, '')) is not null
-	`, entityID, recordID); err != nil {
+	`, entityID, recordID, nameWhitespace); err != nil {
 		return fmt.Errorf("materialize entity names: %w", err)
 	}
 	if _, err := tx.Exec(ctx, `
@@ -435,30 +453,15 @@ func ensureInvestigationMembership(
 	entityID string,
 ) (bool, error) {
 	isRoot := false
-	if review.SourceRecordID == "" {
-		return false, errors.New("source record id is required for investigation membership")
-	}
-	if err := tx.QueryRow(ctx, `
-		select not exists (
-			select 1 from investigation_entities
-			where investigation_id = $1 and inclusion_reason = 'root'
-		)
-	`, review.InvestigationID).Scan(&isRoot); err != nil {
-		return false, fmt.Errorf("check investigation root entity: %w", err)
-	}
-	if isRoot {
-		var purpose string
+	if review.JobPurpose == "subject_discovery" && review.RecordType == review.SubjectType {
 		if err := tx.QueryRow(ctx, `
-			select job.purpose
-			from source_records record
-			join processing_runs run on run.id = record.processing_run_id
-			join source_job_results result on result.id = run.source_job_result_id
-			join source_jobs job on job.id = result.source_job_id
-			where record.id = $1
-		`, review.SourceRecordID).Scan(&purpose); err != nil {
-			return false, fmt.Errorf("read source record purpose: %w", err)
+			select not exists (
+				select 1 from investigation_entities
+				where investigation_id = $1 and inclusion_reason = 'root'
+			)
+		`, review.InvestigationID).Scan(&isRoot); err != nil {
+			return false, fmt.Errorf("check investigation root entity: %w", err)
 		}
-		isRoot = purpose == "subject_discovery"
 	}
 	reason := "resolution"
 	if isRoot {
@@ -486,18 +489,22 @@ func (s *Store) scheduleEnrichment(
 
 	var entityType string
 	var limitsJSON, normalizedSubjectJSON []byte
+	var originalName *string
 	if err := tx.QueryRow(ctx, `
 		select entity.entity_type, investigation.limits,
-			coalesce(investigation.normalized_subject, '{}'::jsonb)
+			coalesce(investigation.normalized_subject, '{}'::jsonb),
+			case when jsonb_typeof(investigation.raw_subject->'name') = 'string'
+				and char_length(investigation.raw_subject->>'name') between 1 and 500
+				and length(btrim(investigation.raw_subject->>'name', $3)) > 0
+				then investigation.raw_subject->>'name' end
 		from entities entity
 		join investigations investigation on investigation.id = $2
 		where entity.id = $1
-	`, entityID, review.InvestigationID).Scan(&entityType, &limitsJSON, &normalizedSubjectJSON); err != nil {
+	`, entityID, review.InvestigationID, nameWhitespace).Scan(&entityType, &limitsJSON, &normalizedSubjectJSON, &originalName); err != nil {
 		return false, fmt.Errorf("load resolved entity for enrichment: %w", err)
 	}
 	var originalSubject struct {
 		Type        string            `json:"type"`
-		Name        *string           `json:"name"`
 		Identifiers map[string]string `json:"identifiers"`
 	}
 	if err := json.Unmarshal(normalizedSubjectJSON, &originalSubject); err != nil {
@@ -508,17 +515,18 @@ func (s *Store) scheduleEnrichment(
 	}
 	subject := investigations.Subject{
 		Type:        entityType,
-		Name:        originalSubject.Name,
+		Name:        originalName,
 		Identifiers: originalSubject.Identifiers,
 	}
 	var resolvedName string
 	err := tx.QueryRow(ctx, `
 		select raw_name
 		from entity_names
-		where entity_id = $1 and active
+		where entity_id = $1 and active and char_length(raw_name) <= 500
+			and length(btrim(raw_name, $2)) > 0
 		order by normalized_name, raw_name, claim_id
 		limit 1
-	`, entityID).Scan(&resolvedName)
+	`, entityID, nameWhitespace).Scan(&resolvedName)
 	if err == nil {
 		subject.Name = &resolvedName
 	} else if !errors.Is(err, pgx.ErrNoRows) {
@@ -577,6 +585,8 @@ func (s *Store) scheduleEnrichment(
 		where original.investigation_id = $1
 			and original.purpose = 'subject_discovery'
 			and source.enabled
+			-- The ICIJ adapter currently accepts subject_discovery only.
+			and source.code <> 'icij'
 		order by source.code
 	`, review.InvestigationID)
 	if err != nil {
@@ -665,12 +675,17 @@ func buildReviewDecisionResponse(
 				record.raw_data,
 				source.code as source_code,
 				coalesce((
-					select coalesce(claim.raw_value #>> '{}', claim.normalized_value #>> '{}')
+					select coalesce(
+						case when length(btrim(claim.raw_value #>> '{}', $4)) > 0 then claim.raw_value #>> '{}' end,
+						claim.normalized_value #>> '{}'
+					)
 					from claims claim
 					where claim.subject_source_record_id = record.id
 						and claim.kind = 'attribute' and claim.predicate = 'name'
 						and coalesce(jsonb_typeof(claim.raw_value), 'null') in ('string', 'null')
 						and coalesce(jsonb_typeof(claim.normalized_value), 'null') in ('string', 'null')
+						and (length(btrim(claim.raw_value #>> '{}', $4)) > 0
+							or length(btrim(claim.normalized_value #>> '{}', $4)) > 0)
 					order by claim.id
 					limit 1
 				), record.raw_data->>'name') as display_name,
@@ -724,8 +739,9 @@ func buildReviewDecisionResponse(
 					) order by candidate.candidate_rank, candidate.entity_id
 				) as candidates
 			from match_candidates candidate
+			join review_data review on review.id = candidate.match_review_id
+				and review.candidate_set_version = candidate.candidate_set_version
 			join entities entity on entity.id = candidate.entity_id
-			where candidate.match_review_id = $1
 			group by candidate.match_review_id
 		)
 		select jsonb_build_object(
@@ -781,7 +797,7 @@ func buildReviewDecisionResponse(
 		)
 		from review_data review
 		left join candidate_data on candidate_data.match_review_id = review.id
-	`, reviewID, entityID, enrichmentScheduled).Scan(&body)
+	`, reviewID, entityID, enrichmentScheduled, nameWhitespace).Scan(&body)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, investigations.ErrReviewNotFound
 	}

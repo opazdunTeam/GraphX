@@ -1225,6 +1225,7 @@ components:
         expected_version:
           type: integer
           minimum: 1
+          maximum: 9007199254740991
         decision:
           type: string
           enum: [select_candidate, none_of_above]
@@ -1233,7 +1234,9 @@ components:
           format: uuid
         reason:
           type: [string, "null"]
+          minLength: 1
           maxLength: 2000
+          pattern: '^[^\x00]*[^\x00\x09-\x0D\x20\x85\xA0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000][^\x00]*$'
       oneOf:
         - required: [decision, candidate_id]
           properties:

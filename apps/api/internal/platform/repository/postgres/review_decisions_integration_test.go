@@ -41,9 +41,35 @@ func TestDecideReviewNoneOfAboveIsAtomicAndIdempotent(t *testing.T) {
 	store := newReviewDecisionTestStore(t, pool)
 
 	investigationID, jobID := uuid.NewString(), uuid.NewString()
-	seedDecisionTestInvestigation(t, ctx, pool, investigationID, "Review decision")
+	originalName := strings.Repeat("ß", 251)
+	seedDecisionTestInvestigation(t, ctx, pool, investigationID, originalName)
 	seedSourceResultJob(t, ctx, pool, jobID, investigationID, jobID)
-	result := testSourceResultCommand(jobID, investigationID, 1, uuid.NewString())
+	var icijEnabled bool
+	if err := pool.QueryRow(ctx, `select enabled from sources where code = 'icij'`).Scan(&icijEnabled); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `update sources set enabled = true where code = 'icij'`); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if _, err := pool.Exec(cleanupCtx, `update sources set enabled = $1 where code = 'icij'`, icijEnabled); err != nil {
+			t.Errorf("restore ICIJ source: %v", err)
+		}
+	})
+	if _, err := pool.Exec(ctx, `
+		insert into source_jobs (
+			id, investigation_id, source_id, operation, purpose, request_hash, idempotency_key
+		)
+		select $1, $2, id, 'search_subject', 'subject_discovery', $3, $1::uuid::text
+		from sources where code = 'icij'
+	`, uuid.NewString(), investigationID, strings.Repeat("e", 64)); err != nil {
+		t.Fatalf("seed ICIJ discovery job: %v", err)
+	}
+	longName := strings.Repeat("Ж", 501)
+	result := testSourceResultWithNameAndIdentifier(jobID, investigationID, longName, "", "")
+	result.Claims[0].Qualifiers = map[string]any{"language": "\u00a0", "script": "\t", "variant_type": " "}
 	if _, err := store.ApplySourceResult(ctx, "review-decision-test", result); err != nil {
 		t.Fatalf("ApplySourceResult() error = %v", err)
 	}
@@ -65,9 +91,18 @@ func TestDecideReviewNoneOfAboveIsAtomicAndIdempotent(t *testing.T) {
 		ExpectedVersion: 1,
 		Decision:        "none_of_above",
 	}
-	body, err := store.DecideReview(ctx, command)
-	if err != nil {
-		t.Fatalf("DecideReview() error = %v", err)
+	if _, err := pool.Exec(ctx, `
+		insert into api_idempotency_keys (
+			scope, idempotency_key, request_hash, response_status, response_body, created_at, expires_at
+		) values ($1, $2, $3, 200, '{}'::jsonb, now() - interval '2 days', now() - interval '1 day')
+	`, reviewDecisionIdempotencyScope(reviewID), command.IdempotencyKey, strings.Repeat("d", 64)); err != nil {
+		t.Fatalf("seed expired idempotency key: %v", err)
+	}
+	outcomes := decideReviewConcurrently(ctx, store, command, command)
+	first, replay := <-outcomes, <-outcomes
+	body := first.body
+	if first.err != nil || replay.err != nil || !bytes.Equal(body, replay.body) {
+		t.Fatalf("concurrent renewal did not return one consistent response: %v, %v", first.err, replay.err)
 	}
 	var contractResponse generated.ReviewDecisionResult
 	if err := json.Unmarshal(body, &contractResponse); err != nil {
@@ -76,6 +111,11 @@ func TestDecideReviewNoneOfAboveIsAtomicAndIdempotent(t *testing.T) {
 	replayed, err := store.DecideReview(ctx, command)
 	if err != nil || !bytes.Equal(body, replayed) {
 		t.Fatalf("idempotent replay differs: error %v, first %s, replay %s", err, body, replayed)
+	}
+	conflicting := command
+	conflicting.RequestHash = strings.Repeat("b", 64)
+	if _, err := store.DecideReview(ctx, conflicting); !errors.Is(err, investigations.ErrIdempotencyConflict) {
+		t.Fatalf("same key with a different request hash: %v", err)
 	}
 	var response struct {
 		Review struct {
@@ -99,21 +139,26 @@ func TestDecideReviewNoneOfAboveIsAtomicAndIdempotent(t *testing.T) {
 	}
 
 	var decisionCount, activeLinks, names, enrichmentJobs, outbox int
-	var membershipReason, investigationStage string
+	var membershipReason, investigationStage, enrichmentName string
 	if err := pool.QueryRow(ctx, `
 		select
 			(select count(*) from match_decisions where match_review_id = $1),
 			(select count(*) from entity_records where source_record_id = $2 and active),
-			(select count(*) from entity_names where entity_id = $3 and active),
+			(select count(*) from entity_names where entity_id = $3 and active
+				and language is null and script is null and variant_type is null),
 			(select count(*) from source_jobs where investigation_id = $4 and purpose = 'enrichment'),
 			(select count(*) from outbox_messages message
+			 join source_jobs job on job.id = message.aggregate_id
+			 where job.investigation_id = $4 and job.purpose = 'enrichment'),
+			(select message.payload #>> '{payload,query,name}' from outbox_messages message
 			 join source_jobs job on job.id = message.aggregate_id
 			 where job.investigation_id = $4 and job.purpose = 'enrichment'),
 			(select inclusion_reason from investigation_entities
 			 where investigation_id = $4 and entity_id = $3),
 			(select stage from investigations where id = $4)
 	`, reviewID, mustSourceRecordID(t, ctx, pool, reviewID), response.ResolvedEntityID, investigationID).
-		Scan(&decisionCount, &activeLinks, &names, &enrichmentJobs, &outbox, &membershipReason, &investigationStage); err != nil {
+		Scan(&decisionCount, &activeLinks, &names, &enrichmentJobs, &outbox, &enrichmentName,
+			&membershipReason, &investigationStage); err != nil {
 		t.Fatalf("read committed decision state: %v", err)
 	}
 	if decisionCount != 1 || activeLinks != 1 || names != 1 ||
@@ -121,6 +166,11 @@ func TestDecideReviewNoneOfAboveIsAtomicAndIdempotent(t *testing.T) {
 		investigationStage != "enrichment" {
 		t.Fatalf("decision state decisions=%d links=%d names=%d jobs=%d outbox=%d membership=%q stage=%q",
 			decisionCount, activeLinks, names, enrichmentJobs, outbox, membershipReason, investigationStage)
+	}
+
+	if enrichmentName != originalName || contractResponse.Review.SourceRecord.DisplayName == nil ||
+		*contractResponse.Review.SourceRecord.DisplayName != longName {
+		t.Fatal("expected the original query in enrichment and the full source name in the review")
 	}
 
 	stale := command
@@ -210,11 +260,12 @@ func TestDecideReviewSelectCandidateLinksExistingEntity(t *testing.T) {
 	seedDecisionTestInvestigation(t, ctx, pool, investigationID, "Select review candidate")
 	seedSourceResultJob(t, ctx, pool, jobID, investigationID, jobID)
 	result := testSourceResultWithNameAndIdentifier(jobID, investigationID, "Candidate Person", "", "")
+	result.Claims[0].RawValue = "\t"
 	if _, err := store.ApplySourceResult(ctx, "review-select-test", result); err != nil {
 		t.Fatalf("ApplySourceResult() error = %v", err)
 	}
 
-	var reviewID, candidateID string
+	var reviewID, oldCandidateID string
 	if err := pool.QueryRow(ctx, `
 		select review.id, candidate.id
 		from match_reviews review
@@ -222,24 +273,71 @@ func TestDecideReviewSelectCandidateLinksExistingEntity(t *testing.T) {
 		join processing_runs run on run.id = record.processing_run_id
 		join match_candidates candidate on candidate.match_review_id = review.id
 		where run.source_job_result_id = $1 and candidate.entity_id = $2
-	`, result.ID, entityID).Scan(&reviewID, &candidateID); err != nil {
+	`, result.ID, entityID).Scan(&reviewID, &oldCandidateID); err != nil {
 		t.Fatalf("read review candidate: %v", err)
 	}
-	body, err := store.DecideReview(ctx, investigations.ReviewDecisionCommand{
+	if _, err := pool.Exec(ctx, `
+		update match_reviews set candidate_set_version = 2, lock_version = 2 where id = $1
+	`, reviewID); err != nil {
+		t.Fatalf("refresh review: %v", err)
+	}
+	candidateID := uuid.NewString()
+	if _, err := pool.Exec(ctx, `
+		insert into match_candidates (
+			id, match_review_id, candidate_set_version, entity_id, candidate_rank,
+			score, features, conflicts, recommendation, algorithm_version
+		)
+		select $1, match_review_id, 2, entity_id, candidate_rank,
+			score, features, conflicts, recommendation, algorithm_version
+		from match_candidates where id = $2
+	`, candidateID, oldCandidateID); err != nil {
+		t.Fatalf("insert refreshed candidate: %v", err)
+	}
+	command := investigations.ReviewDecisionCommand{
 		ReviewID:        reviewID,
 		IdempotencyKey:  uuid.NewString(),
 		RequestHash:     strings.Repeat("c", 64),
 		ExpectedVersion: 1,
 		Decision:        "select_candidate",
-		CandidateID:     &candidateID,
-	})
-	if err != nil {
-		t.Fatalf("DecideReview() error = %v", err)
+		CandidateID:     &oldCandidateID,
+	}
+	if _, err := store.DecideReview(ctx, command); !errors.Is(err, investigations.ErrReviewVersionStale) {
+		t.Fatalf("stale candidate set: %v", err)
+	}
+	command.ExpectedVersion = 2
+	if _, err := store.DecideReview(ctx, command); !errors.Is(err, investigations.ErrDecisionInvalid) {
+		t.Fatalf("historical candidate with current lock version: %v", err)
+	}
+	command.CandidateID = &candidateID
+	second := command
+	second.IdempotencyKey = uuid.NewString()
+	outcomes := decideReviewConcurrently(ctx, store, command, second)
+	var body []byte
+	var staleCount int
+	for range 2 {
+		result := <-outcomes
+		switch {
+		case result.err == nil:
+			body = result.body
+		case errors.Is(result.err, investigations.ErrReviewVersionStale):
+			staleCount++
+		default:
+			t.Fatalf("concurrent decision: %v", result.err)
+		}
+	}
+	if staleCount != 1 || body == nil {
+		t.Fatalf("expected one successful decision and one stale request, got %d stale requests", staleCount)
 	}
 	var response struct {
 		ResolvedEntityID string `json:"resolved_entity_id"`
 		Review           struct {
-			Status string `json:"status"`
+			Status       string `json:"status"`
+			SourceRecord struct {
+				DisplayName string `json:"display_name"`
+			} `json:"source_record"`
+			Candidates []struct {
+				ID string `json:"id"`
+			} `json:"candidates"`
 		} `json:"review"`
 	}
 	if err := json.Unmarshal(body, &response); err != nil {
@@ -248,16 +346,51 @@ func TestDecideReviewSelectCandidateLinksExistingEntity(t *testing.T) {
 	if response.ResolvedEntityID != entityID || response.Review.Status != "decided" {
 		t.Fatalf("decision response = %#v", response)
 	}
-	var linkMethod string
+	if len(response.Review.Candidates) != 1 || response.Review.Candidates[0].ID != candidateID {
+		t.Fatalf("response candidates = %#v, want the current candidate only", response.Review.Candidates)
+	}
+	if response.Review.SourceRecord.DisplayName != "candidate person" {
+		t.Fatalf("display name = %q, want normalized fallback", response.Review.SourceRecord.DisplayName)
+	}
+	var linkMethod, projectedName, originalValue string
 	if err := pool.QueryRow(ctx, `
-		select link_method from entity_records
-		where source_record_id = $1 and active
-	`, mustSourceRecordID(t, ctx, pool, reviewID)).Scan(&linkMethod); err != nil {
+		select link.link_method, name.raw_name, claim.raw_value #>> '{}'
+		from entity_records link
+		join claims claim on claim.subject_source_record_id = link.source_record_id
+		join entity_names name on name.entity_id = link.entity_id and name.claim_id = claim.id
+		where link.source_record_id = $1 and link.active and name.active
+	`, mustSourceRecordID(t, ctx, pool, reviewID)).Scan(&linkMethod, &projectedName, &originalValue); err != nil {
 		t.Fatal(err)
 	}
 	if linkMethod != "manual" {
 		t.Fatalf("link method = %q, want manual", linkMethod)
 	}
+	if projectedName != "candidate person" || originalValue != "\t" {
+		t.Fatalf("name projection = %q, original claim = %q", projectedName, originalValue)
+	}
+}
+
+type reviewDecisionOutcome struct {
+	body []byte
+	err  error
+}
+
+func decideReviewConcurrently(
+	ctx context.Context,
+	store *Store,
+	first, second investigations.ReviewDecisionCommand,
+) <-chan reviewDecisionOutcome {
+	start := make(chan struct{})
+	outcomes := make(chan reviewDecisionOutcome, 2)
+	for _, command := range []investigations.ReviewDecisionCommand{first, second} {
+		go func() {
+			<-start
+			body, err := store.DecideReview(ctx, command)
+			outcomes <- reviewDecisionOutcome{body: body, err: err}
+		}()
+	}
+	close(start)
+	return outcomes
 }
 
 func TestOrganizationDecisionBuildsCanonicalNameAndRevertKeepsProvenance(t *testing.T) {
@@ -308,13 +441,17 @@ func TestOrganizationDecisionBuildsCanonicalNameAndRevertKeepsProvenance(t *test
 		t.Fatalf("DecideReview(none_of_above) error = %v", err)
 	}
 	var decisionResponse struct {
-		ResolvedEntityID string `json:"resolved_entity_id"`
+		ResolvedEntityID    string `json:"resolved_entity_id"`
+		EnrichmentScheduled bool   `json:"enrichment_scheduled"`
 	}
 	if err := json.Unmarshal(decisionBody, &decisionResponse); err != nil {
 		t.Fatalf("decode organization decision response: %v", err)
 	}
 	if decisionResponse.ResolvedEntityID == "" {
 		t.Fatal("none_of_above did not create an organization")
+	}
+	if decisionResponse.EnrichmentScheduled {
+		t.Fatal("an organization cannot become the root of a person investigation")
 	}
 	entityID := decisionResponse.ResolvedEntityID
 
@@ -684,10 +821,10 @@ func newReviewDecisionTestStore(t *testing.T, pool *pgxpool.Pool) *Store {
 func seedDecisionTestInvestigation(t *testing.T, ctx context.Context, db DBTX, investigationID, name string) {
 	t.Helper()
 	if _, err := db.Exec(ctx, `
-		insert into investigations (id, subject_type, subject_query, status, stage, limits)
-		values ($1, 'person', jsonb_build_object('name', $2::text),
+		insert into investigations (id, subject_type, subject_query, normalized_subject, status, stage, limits)
+		values ($1, 'person', jsonb_build_object('name', $2::text), jsonb_build_object('name', $3::text),
 			'created', 'subject_discovery', '{"entity_limit":50}'::jsonb)
-	`, investigationID, name); err != nil {
+	`, investigationID, name, investigations.NormalizeSubjectName(name)); err != nil {
 		t.Fatalf("insert decision test investigation: %v", err)
 	}
 	if _, err := db.Exec(ctx, `
