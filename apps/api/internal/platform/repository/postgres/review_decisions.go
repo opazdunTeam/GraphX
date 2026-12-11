@@ -327,12 +327,14 @@ func lockReviewForDecision(
 	var review reviewDecisionContext
 	err := tx.QueryRow(ctx, `
 		select review.source_record_id::text, job.investigation_id::text,
-			record.record_type, investigation.subject_type, job.purpose, source.code,
+			coalesce(confirmation.entity_type, record.record_type), investigation.subject_type, job.purpose, source.code,
 			coalesce(`+reviewSourceNameSQL+`, '') as display_name,
 			review.status, investigation.status, review.candidate_set_version,
 			review.lock_version, review.algorithm_version
 		from match_reviews review
 		join source_records record on record.id = review.source_record_id
+		left join icij_officer_type_confirmations confirmation
+			on confirmation.source_record_id = record.id and confirmation.entity_type = 'person'
 		join processing_runs run on run.id = record.processing_run_id
 		join source_job_results result on result.id = run.source_job_result_id
 		join source_jobs job on job.id = result.source_job_id

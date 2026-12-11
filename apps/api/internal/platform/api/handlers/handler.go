@@ -33,6 +33,7 @@ type Handler struct {
 	sources              sourceCatalogReader
 	status               investigations.StatusReader
 	sourceRecords        investigations.SourceRecordReader
+	officerTypeConfirmer investigations.OfficerTypeConfirmer
 	reviewDecisions      investigations.ReviewDecisionStore
 	reviews              investigations.ReviewReader
 	evidence             evidence.Reader
@@ -84,6 +85,11 @@ func (h *Handler) WithEntities(reader evidence.EntityReader) *Handler {
 
 func (h *Handler) WithSourceRecords(reader investigations.SourceRecordReader) *Handler {
 	h.sourceRecords = reader
+	return h
+}
+
+func (h *Handler) WithOfficerTypeConfirmation(confirmer investigations.OfficerTypeConfirmer) *Handler {
+	h.officerTypeConfirmer = confirmer
 	return h
 }
 

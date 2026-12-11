@@ -106,6 +106,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/investigations/{investigation_id}/records/{record_id}/officer-type": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Подтвердить тип записи ICIJ Officer вручную
+         * @description Повтор команды с тем же типом и обоснованием безопасен. Для персоны создаётся ручная проверка.
+         */
+        put: operations["confirmOfficerType"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/investigations/{investigation_id}/cancel": {
         parameters: {
             query?: never;
@@ -476,6 +496,8 @@ export interface components {
             /** Format: uuid */
             next_cursor: string | null;
         };
+        /** @enum {string} */
+        OfficerEntityType: "person" | "organization";
         InvestigationSourceRecord: {
             /** Format: uuid */
             id: string;
@@ -486,6 +508,7 @@ export interface components {
             display_name: string | null;
             /** @description Отображаемый идентификатор. Длинные значения сокращаются с многоточием. */
             external_id_preview: string | null;
+            confirmed_officer_type?: components["schemas"]["OfficerEntityType"];
             /**
              * Format: uuid
              * @description Утверждение об отображаемом имени или первое утверждение об атрибуте
@@ -569,6 +592,9 @@ export interface components {
             record_type: string;
             display_name: string | null;
             external_id: string | null;
+            /** @enum {string} */
+            confirmed_officer_type?: "person";
+            officer_type_reason?: string;
             attributes: components["schemas"]["ReviewAttribute"][];
         };
         ReviewAttribute: {
@@ -912,6 +938,10 @@ export interface components {
             temporal: components["schemas"]["TemporalSpan"];
         };
         SourceRecordDetails: {
+            /** @description Исходные поля строки для ICIJ Officer */
+            raw_data?: {
+                [key: string]: unknown;
+            };
             /** Format: uuid */
             id: string;
             source_code: string;
@@ -1170,6 +1200,48 @@ export interface operations {
             };
             400: components["responses"]["ProblemResponse"];
             404: components["responses"]["ProblemResponse"];
+            500: components["responses"]["ProblemResponse"];
+        };
+    };
+    confirmOfficerType: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Диагностический идентификатор клиента. Если значение отсутствует или не проходит безопасную проверку, API создаёт новый идентификатор и возвращает его в одноимённом заголовке ответа. */
+                "X-Request-ID"?: components["parameters"]["RequestID"];
+            };
+            path: {
+                investigation_id: components["parameters"]["InvestigationID"];
+                record_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                /**
+                 * @example {
+                 *       "entity_type": "person",
+                 *       "reason": "Биография в публикации об этой записи ICIJ подтверждает, что это человек."
+                 *     }
+                 */
+                "application/json": {
+                    entity_type: components["schemas"]["OfficerEntityType"];
+                    /** @description Сведения, подтверждающие тип, и их источник. Требуется символ вне Unicode White_Space. Нулевой символ запрещён. */
+                    reason: string;
+                };
+            };
+        };
+        responses: {
+            /** @description Тип подтверждён */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            400: components["responses"]["ProblemResponse"];
+            404: components["responses"]["ProblemResponse"];
+            409: components["responses"]["ProblemResponse"];
             500: components["responses"]["ProblemResponse"];
         };
     };

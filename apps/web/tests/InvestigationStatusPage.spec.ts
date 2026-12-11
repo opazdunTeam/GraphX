@@ -186,6 +186,7 @@ describe('Статус расследования', () => {
             source_code: 'icij',
             record_type: 'Officer',
             external_id: '99000001',
+            raw_data: { node_id: '99000001', name: 'Оригинальное имя' },
           },
           evidence_locator: { csv_row: 2 },
           artifact: { id: nextId },
@@ -211,17 +212,60 @@ describe('Статус расследования', () => {
       'Демонстрационная запись',
     )
     expect(wrapper.get('.record-list').text()).toContain(
-      'Сопоставление этого типа записей пока недоступно.',
+      'Тип Officer не установлен.',
     )
+    expect(wrapper.find('.officer-type-form').exists()).toBe(false)
     await wrapper.get('.record-evidence button').trigger('click')
     await flushPromises()
     expect(wrapper.get('.record-evidence').text()).toContain('Оригинальное имя')
     expect(wrapper.get('.record-evidence').text()).toContain('csv_row')
     expect(wrapper.get('.record-evidence').text()).toContain('Открыть оригинал')
+    expect(wrapper.get('.record-evidence').text()).toContain('Поля строки CSV')
+    expect(wrapper.get('.record-evidence').text()).toContain(
+      'International Consortium of Investigative Journalists',
+    )
+    expect(
+      wrapper.get<HTMLSelectElement>('.officer-type-form select').element.value,
+    ).toBe('')
+    expect(
+      wrapper.get('.officer-type-form button').attributes('disabled'),
+    ).toBeDefined()
     await wrapper.get('.source-results-body > button').trigger('click')
     await flushPromises()
     expect(request.mock.calls[3]?.[0]).toBe(`${recordsPath}&cursor=${nextId}`)
     expect(wrapper.findAll('.record-row')).toHaveLength(2)
+
+    request
+      .mockResolvedValueOnce(new Response(null, { status: 204 }))
+      .mockResolvedValueOnce(
+        Response.json({
+          items: [
+            { ...record, confirmed_officer_type: 'person', review_id: id },
+          ],
+          next_cursor: nextId,
+        }),
+      )
+      .mockResolvedValueOnce(
+        Response.json({
+          items: [{ ...record, id, display_name: 'Вторая запись' }],
+          next_cursor: null,
+        }),
+      )
+    await wrapper.get('.officer-type-form select').setValue('person')
+    await wrapper
+      .get('.officer-type-form textarea')
+      .setValue('Сведения из биографии.')
+    await wrapper.get('.officer-type-form').trigger('submit')
+    await flushPromises()
+    expect(request.mock.calls[4]?.[0]).toBe(
+      `/api/v1/investigations/${id}/records/${nextId}/officer-type`,
+    )
+    expect(request.mock.calls[6]?.[0]).toBe(`${recordsPath}&cursor=${nextId}`)
+    expect(wrapper.findAll('.record-row')).toHaveLength(2)
+    expect(wrapper.get('.record-list').text()).toContain('Вторая запись')
+    expect(
+      wrapper.get('.record-list a[href^="/reviews/"]').attributes('href'),
+    ).toBe(`/reviews/${id}`)
   })
 
   it('обновляет действие у записи после решения в другой вкладке', async () => {

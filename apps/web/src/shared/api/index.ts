@@ -12,6 +12,7 @@ export {
   createInvestigation,
   getInvestigationStatus,
   listInvestigationSourceRecords,
+  confirmOfficerType,
   listSources,
 } from './investigations'
 export { createUuid, isUuid } from './uuid'

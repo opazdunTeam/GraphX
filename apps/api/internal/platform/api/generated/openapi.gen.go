@@ -368,6 +368,24 @@ func (e NamedSubjectInputType) Valid() bool {
 	}
 }
 
+// Defines values for OfficerEntityType.
+const (
+	OfficerEntityTypeOrganization OfficerEntityType = "organization"
+	OfficerEntityTypePerson       OfficerEntityType = "person"
+)
+
+// Valid indicates whether the value is a known member of the OfficerEntityType enum.
+func (e OfficerEntityType) Valid() bool {
+	switch e {
+	case OfficerEntityTypeOrganization:
+		return true
+	case OfficerEntityTypePerson:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for ReviewDecisionDecision.
 const (
 	ReviewDecisionDecisionNoneOfAbove     ReviewDecisionDecision = "none_of_above"
@@ -539,6 +557,21 @@ func (e SourceHealthState) Valid() bool {
 	case SourceHealthStateUnavailable:
 		return true
 	case SourceHealthStateUnknown:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for SourceRecordReviewConfirmedOfficerType.
+const (
+	SourceRecordReviewConfirmedOfficerTypePerson SourceRecordReviewConfirmedOfficerType = "person"
+)
+
+// Valid indicates whether the value is a known member of the SourceRecordReviewConfirmedOfficerType enum.
+func (e SourceRecordReviewConfirmedOfficerType) Valid() bool {
+	switch e {
+	case SourceRecordReviewConfirmedOfficerTypePerson:
 		return true
 	default:
 		return false
@@ -882,8 +915,9 @@ type InvestigationLimits struct {
 
 // InvestigationSourceRecord defines model for InvestigationSourceRecord.
 type InvestigationSourceRecord struct {
-	DisplayName *string             `json:"display_name"`
-	EntityId    *openapi_types.UUID `json:"entity_id"`
+	ConfirmedOfficerType *OfficerEntityType  `json:"confirmed_officer_type,omitempty"`
+	DisplayName          *string             `json:"display_name"`
+	EntityId             *openapi_types.UUID `json:"entity_id"`
 
 	// EvidenceClaimId Утверждение об отображаемом имени или первое утверждение об атрибуте
 	EvidenceClaimId *openapi_types.UUID `json:"evidence_claim_id"`
@@ -1019,6 +1053,9 @@ type NamedSubjectInput struct {
 
 // NamedSubjectInputType defines model for NamedSubjectInput.Type.
 type NamedSubjectInputType string
+
+// OfficerEntityType defines model for OfficerEntityType.
+type OfficerEntityType string
 
 // Problem defines model for Problem.
 type Problem struct {
@@ -1218,19 +1255,27 @@ type SourceHealthState string
 type SourceRecordDetails struct {
 	ExternalId *string            `json:"external_id"`
 	Id         openapi_types.UUID `json:"id"`
-	RecordType string             `json:"record_type"`
-	SourceCode string             `json:"source_code"`
+
+	// RawData Исходные поля строки для ICIJ Officer
+	RawData    *map[string]interface{} `json:"raw_data,omitempty"`
+	RecordType string                  `json:"record_type"`
+	SourceCode string                  `json:"source_code"`
 }
 
 // SourceRecordReview defines model for SourceRecordReview.
 type SourceRecordReview struct {
-	Attributes  []ReviewAttribute  `json:"attributes"`
-	DisplayName *string            `json:"display_name"`
-	ExternalId  *string            `json:"external_id"`
-	Id          openapi_types.UUID `json:"id"`
-	RecordType  string             `json:"record_type"`
-	SourceCode  string             `json:"source_code"`
+	Attributes           []ReviewAttribute                       `json:"attributes"`
+	ConfirmedOfficerType *SourceRecordReviewConfirmedOfficerType `json:"confirmed_officer_type,omitempty"`
+	DisplayName          *string                                 `json:"display_name"`
+	ExternalId           *string                                 `json:"external_id"`
+	Id                   openapi_types.UUID                      `json:"id"`
+	OfficerTypeReason    *string                                 `json:"officer_type_reason,omitempty"`
+	RecordType           string                                  `json:"record_type"`
+	SourceCode           string                                  `json:"source_code"`
 }
+
+// SourceRecordReviewConfirmedOfficerType defines model for SourceRecordReview.ConfirmedOfficerType.
+type SourceRecordReviewConfirmedOfficerType string
 
 // SourceRecordSummary defines model for SourceRecordSummary.
 type SourceRecordSummary struct {
@@ -1414,6 +1459,20 @@ type ListInvestigationSourceRecordsParams struct {
 	XRequestID *RequestID `json:"X-Request-ID,omitempty"`
 }
 
+// ConfirmOfficerTypeJSONBody defines parameters for ConfirmOfficerType.
+type ConfirmOfficerTypeJSONBody struct {
+	EntityType OfficerEntityType `json:"entity_type"`
+
+	// Reason Сведения, подтверждающие тип, и их источник. Требуется символ вне Unicode White_Space. Нулевой символ запрещён.
+	Reason string `json:"reason"`
+}
+
+// ConfirmOfficerTypeParams defines parameters for ConfirmOfficerType.
+type ConfirmOfficerTypeParams struct {
+	// XRequestID Диагностический идентификатор клиента. Если значение отсутствует или не проходит безопасную проверку, API создаёт новый идентификатор и возвращает его в одноимённом заголовке ответа.
+	XRequestID *RequestID `json:"X-Request-ID,omitempty"`
+}
+
 // ListInvestigationReviewsParams defines parameters for ListInvestigationReviews.
 type ListInvestigationReviewsParams struct {
 	// Cursor Непрозрачный указатель на следующую страницу
@@ -1478,6 +1537,9 @@ type ExpandEntityJSONRequestBody = ExpandEntityRequest
 
 // CreateInvestigationJSONRequestBody defines body for CreateInvestigation for application/json ContentType.
 type CreateInvestigationJSONRequestBody = CreateInvestigationRequest
+
+// ConfirmOfficerTypeJSONRequestBody defines body for ConfirmOfficerType for application/json ContentType.
+type ConfirmOfficerTypeJSONRequestBody ConfirmOfficerTypeJSONBody
 
 // DecideReviewJSONRequestBody defines body for DecideReview for application/json ContentType.
 type DecideReviewJSONRequestBody = ReviewDecisionRequest
@@ -2207,6 +2269,9 @@ type ServerInterface interface {
 	// ListInvestigationSourceRecords Получить найденные записи источника
 	// (GET /investigations/{investigation_id}/records)
 	ListInvestigationSourceRecords(c *gin.Context, investigationId InvestigationID, params ListInvestigationSourceRecordsParams)
+	// ConfirmOfficerType Подтвердить тип записи ICIJ Officer вручную
+	// (PUT /investigations/{investigation_id}/records/{record_id}/officer-type)
+	ConfirmOfficerType(c *gin.Context, investigationId InvestigationID, recordId openapi_types.UUID, params ConfirmOfficerTypeParams)
 	// ListInvestigationReviews Получить проверки совпадений расследования
 	// (GET /investigations/{investigation_id}/reviews)
 	ListInvestigationReviews(c *gin.Context, investigationId InvestigationID, params ListInvestigationReviewsParams)
@@ -2837,6 +2902,64 @@ func (siw *ServerInterfaceWrapper) ListInvestigationSourceRecords(c *gin.Context
 	siw.Handler.ListInvestigationSourceRecords(c, investigationId, params)
 }
 
+// ConfirmOfficerType operation middleware
+func (siw *ServerInterfaceWrapper) ConfirmOfficerType(c *gin.Context) {
+
+	var err error
+	_ = err
+
+	// ------------- Path parameter "investigation_id" -------------
+	var investigationId InvestigationID
+
+	err = runtime.BindStyledParameterWithOptions("simple", "investigation_id", c.Param("investigation_id"), &investigationId, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true, Type: "string", Format: "uuid", ValueIsUnescaped: true})
+	if err != nil {
+		siw.ErrorHandler(c, fmt.Errorf("Invalid format for parameter investigation_id: %w", err), http.StatusBadRequest)
+		return
+	}
+
+	// ------------- Path parameter "record_id" -------------
+	var recordId openapi_types.UUID
+
+	err = runtime.BindStyledParameterWithOptions("simple", "record_id", c.Param("record_id"), &recordId, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true, Type: "string", Format: "uuid", ValueIsUnescaped: true})
+	if err != nil {
+		siw.ErrorHandler(c, fmt.Errorf("Invalid format for parameter record_id: %w", err), http.StatusBadRequest)
+		return
+	}
+
+	// Parameter object where we will unmarshal all parameters from the context
+	var params ConfirmOfficerTypeParams
+
+	headers := c.Request.Header
+
+	// ------------- Optional header parameter "X-Request-ID" -------------
+	if valueList, found := headers[http.CanonicalHeaderKey("X-Request-ID")]; found {
+		var XRequestID RequestID
+		n := len(valueList)
+		if n != 1 {
+			siw.ErrorHandler(c, fmt.Errorf("Expected one value for X-Request-ID, got %d", n), http.StatusBadRequest)
+			return
+		}
+
+		err = runtime.BindStyledParameterWithOptions("simple", "X-Request-ID", valueList[0], &XRequestID, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""})
+		if err != nil {
+			siw.ErrorHandler(c, fmt.Errorf("Invalid format for parameter X-Request-ID: %w", err), http.StatusBadRequest)
+			return
+		}
+
+		params.XRequestID = &XRequestID
+
+	}
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		middleware(c)
+		if c.IsAborted() {
+			return
+		}
+	}
+
+	siw.Handler.ConfirmOfficerType(c, investigationId, recordId, params)
+}
+
 // ListInvestigationReviews operation middleware
 func (siw *ServerInterfaceWrapper) ListInvestigationReviews(c *gin.Context) {
 
@@ -3319,6 +3442,7 @@ func RegisterHandlersWithOptions(router gin.IRouter, si ServerInterface, options
 	router.GET(options.BaseURL+"/investigations/:investigation_id", wrapper.GetInvestigation)
 	router.GET(options.BaseURL+"/investigations/:investigation_id/status", wrapper.GetInvestigationStatus)
 	router.GET(options.BaseURL+"/investigations/:investigation_id/records", wrapper.ListInvestigationSourceRecords)
+	router.PUT(options.BaseURL+"/investigations/:investigation_id/records/:record_id/officer-type", wrapper.ConfirmOfficerType)
 	router.POST(options.BaseURL+"/investigations/:investigation_id/cancel", wrapper.CancelInvestigation)
 	router.GET(options.BaseURL+"/sources", wrapper.ListSources)
 	router.GET(options.BaseURL+"/investigations/:investigation_id/reviews", wrapper.ListInvestigationReviews)

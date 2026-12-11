@@ -147,7 +147,9 @@ export function useReviewDetail(id: Readonly<Ref<string>>) {
           current.candidates.some(
             ({ id, entity }) =>
               id === chosen &&
-              entity.type === current.source_record.record_type,
+              entity.type ===
+                (current.source_record.confirmed_officer_type ??
+                  current.source_record.record_type),
           )
         ) {
           body = { ...base, decision: 'select_candidate', candidate_id: chosen }

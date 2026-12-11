@@ -13,13 +13,14 @@ import sys
 from collections.abc import Callable
 from contextlib import ExitStack
 from copy import copy
+from csv import DictReader
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import monotonic, sleep
 from typing import Any
-from urllib.error import URLError
+from urllib.error import HTTPError, URLError
 from urllib.request import ProxyHandler, Request, build_opener
 from uuid import UUID, uuid4
 from zipfile import ZipFile, ZipInfo
@@ -366,7 +367,12 @@ class Stack:
         )
 
     def http(
-        self, path: str, *, data: dict[str, Any] | None = None, expected_status: int = 200
+        self,
+        path: str,
+        *,
+        data: dict[str, Any] | None = None,
+        expected_status: int = 200,
+        method: str | None = None,
     ) -> tuple[Any, bytes]:
         headers = {}
         body = None
@@ -374,7 +380,9 @@ class Stack:
             body = json.dumps(data).encode()
             headers = {"Content-Type": "application/json", "Idempotency-Key": str(uuid4())}
         assert path.startswith("/api/v1/"), path
-        with HTTP.open(Request(self.api + path, body, headers), timeout=15) as response:
+        with HTTP.open(
+            Request(self.api + path, body, headers, method=method), timeout=15
+        ) as response:
             assert response.status == expected_status, response.status
             return response.headers, response.read()
 
@@ -781,6 +789,8 @@ async def check_slice(stack: Stack, browser: str, *, include_icij: bool) -> None
             names = (
                 "99000003,İpek Graphx-fixture,,,Synthetic Fixture,,\n"
                 "99000004,Ipek Graphx-fixture,,,Synthetic Fixture,,\n"
+                "99000005,Ada Fixture,,,Synthetic Fixture,,Synthetic biography documents a person\n"
+                "99000006,Ada Fixture,,,Synthetic Fixture,,Synthetic register documents a company\n"
             ).encode()
             with ZipFile(archive, "w") as zipped:
                 zipped.writestr(ZipInfo(CSV_NAME), fixture.read_bytes().rstrip() + b"\n" + names)
@@ -793,7 +803,7 @@ async def check_slice(stack: Stack, browser: str, *, include_icij: bool) -> None
             stack.sql("update sources set enabled = true where code = 'icij';")
             stack.start_process("worker", production_worker=True)
             await wait_for_broker_consumer(connection, "source.collect.q")
-            await check_icij(stack, browser, command_tap, result_tap, original_zip)
+            await check_icij(stack, browser, command_tap, result_tap, events, original_zip)
             await check_icij_failure(
                 stack,
                 store,
@@ -806,12 +816,17 @@ async def check_slice(stack: Stack, browser: str, *, include_icij: bool) -> None
 
 
 async def check_icij(
-    stack: Stack, browser: str, commands: AbstractQueue, results: AbstractQueue, original: bytes
+    stack: Stack,
+    browser: str,
+    commands: AbstractQueue,
+    results: AbstractQueue,
+    events: AbstractExchange,
+    original: bytes,
 ) -> None:
-    print("ICIJ: browser to ZIP evidence and not_found", flush=True)
+    print("ICIJ: browser to ZIP evidence, Officer type confirmation and manual review", flush=True)
     browser_run = asyncio.create_task(asyncio.to_thread(stack.browser, browser, "icij"))
     _, command = await receive(commands)
-    _, result = await receive(results)
+    original_delivery, result = await receive(results)
     investigation = await browser_run
     job = check_lineage(command, result, investigation)
     assert command["payload"]["source"] == "icij"
@@ -826,21 +841,28 @@ async def check_icij(
         "claims": 2,
         "outbox": 1,
     }
-    evidence_ids = stack.sql(f"""
-        select claim.id, record.external_id from source_job_results result
+    record_ids = stack.sql(f"""
+        select claim.id, record.external_id, record.id from source_job_results result
         join processing_runs run on run.source_job_result_id = result.id
         join source_records record on record.processing_run_id = run.id
         join claims claim on claim.subject_source_record_id = record.id
         where result.source_job_id = '{job}' order by record.external_id;
     """)
-    for row, line in enumerate(evidence_ids.splitlines(), start=2):
-        claim_id, external_id = line.split("|")
+    before: dict[str, dict[str, Any]] = {}
+    officer_ids: dict[str, str] = {}
+    with ZipFile(io.BytesIO(original)) as archive:
+        rows = list(DictReader(io.StringIO(archive.read(CSV_NAME).decode())))
+    for row, line in enumerate(record_ids.splitlines(), start=6):
+        claim_id, external_id, record_id = line.split("|")
+        officer_ids[external_id] = str(UUID(record_id))
         _, body = stack.http(f"/api/v1/claims/{UUID(claim_id)}/evidence")
         evidence = json_object(body)
+        before[claim_id] = evidence
         assert evidence["source_record"]["source_code"] == "icij"
         assert evidence["source_record"]["record_type"] == "Officer"
         assert evidence["source_record"]["external_id"] == external_id == str(99000000 + row - 1)
-        assert evidence["claim"]["normalized_value"] == "élia graphx-fixture"
+        assert evidence["source_record"]["raw_data"] == rows[row - 2]
+        assert evidence["claim"]["normalized_value"] == "ada fixture"
         assert evidence["claim"]["qualifiers"]["icij_name_search"] == {
             "version": "icij-name-search/1.2.0",
             "methods": ["exact"],
@@ -856,6 +878,58 @@ async def check_icij(
         artifact = evidence["artifact"]
         assert artifact["source_uri"] == ARCHIVE_URL
         stack.download(artifact["content_url"], original, artifact, "application/zip")
+
+    assert stack.status(investigation)["pending_review_count"] == 0
+    await asyncio.to_thread(stack.browser, browser, "icij-confirmation", investigation)
+    assert stack.status(investigation)["pending_review_count"] == 1
+    review = stack.review(investigation)
+    assert review["status"] == "open" and review["decision"] is None
+    assert review["source_record"]["id"] == officer_ids["99000005"]
+    assert review["source_record"]["record_type"] == "Officer"
+    assert review["source_record"]["confirmed_officer_type"] == "person"
+    person_reason = "Синтетическая биография подтверждает персону."
+    assert review["source_record"]["officer_type_reason"] == person_reason
+    assert any(candidate["recommendation"] == "review" for candidate in review["candidates"])
+    assert all(candidate["recommendation"] != "auto_link" for candidate in review["candidates"])
+    _, body = stack.http(f"/api/v1/investigations/{investigation}/records?source_code=icij")
+    company = next(
+        item for item in json_object(body)["items"] if item["id"] == officer_ids["99000006"]
+    )
+    assert company["confirmed_officer_type"] == "organization"
+    assert company["review_id"] is None and company["entity_id"] is None
+    assert (
+        stack.sql(f"""
+        select reason from icij_officer_type_confirmations
+        where source_record_id = '{officer_ids["99000006"]}';
+    """)
+        == "Синтетический реестр подтверждает организацию."
+    )
+
+    person_path = (
+        f"/api/v1/investigations/{investigation}/records/{officer_ids['99000005']}/officer-type"
+    )
+    stack.http(
+        person_path,
+        data={"entity_type": "person", "reason": person_reason},
+        method="PUT",
+        expected_status=204,
+    )
+    await publish(events, original_delivery)
+    replayed_delivery, _ = await receive(results)
+    assert replayed_delivery.body == original_delivery.body
+    stack.committed(result, duplicate=True)
+    assert stack.review(investigation) == review
+    assert stack.counts(job)["records"] == stack.counts(job)["claims"] == 2
+    for claim_id, evidence in before.items():
+        _, body = stack.http(f"/api/v1/claims/{UUID(claim_id)}/evidence")
+        assert json_object(body) == evidence
+
+    await asyncio.to_thread(stack.browser, browser, "icij-decision", investigation)
+    review = stack.review(investigation)
+    assert review["status"] == "decided" and review["decision"]["decision"] == "select_candidate"
+    status = stack.status(investigation)
+    assert status["pending_review_count"] == 0
+    assert status["root_entity_id"] == review["decision"]["entity_id"]
 
     investigation = stack.create(["icij"], name="Graphx-fixture Absent")
     _, command = await receive(commands)
@@ -886,6 +960,39 @@ async def check_icij(
     """)
         == "99000003|exact\n99000004|spelling_variant"
     )
+    _, body = stack.http(f"/api/v1/investigations/{investigation}/records?source_code=icij")
+    pending = json_object(body)["items"]
+    assert len(pending) == 2 and all("confirmed_officer_type" not in row for row in pending)
+    record = next(row for row in pending if row["external_id_preview"] == "99000003")
+    path = f"/api/v1/investigations/{investigation}/records/{UUID(record['id'])}/officer-type"
+    classification = {"entity_type": "person", "reason": "Synthetic biography confirms the type."}
+
+    def confirm(path: str, data: dict[str, Any]) -> int:
+        try:
+            stack.http(path, data=data, method="PUT", expected_status=204)
+        except HTTPError as error:
+            with error:
+                return error.code
+        return 204
+
+    assert confirm(path.replace(investigation, str(uuid4())), classification) == 404
+    assert confirm(path, {**classification, "reason": "   "}) == 400
+    assert stack.status(investigation)["pending_review_count"] == 0
+    assert await asyncio.gather(
+        asyncio.to_thread(confirm, path, classification),
+        asyncio.to_thread(confirm, path, classification),
+    ) == [204, 204]
+    assert confirm(path, {**classification, "entity_type": "organization"}) == 409
+    assert stack.status(investigation)["pending_review_count"] == 1
+    stack.sql(f"""
+        update investigations set status = 'cancelled', completed_at = now()
+        where id = '{investigation}';
+    """)
+    assert stack.status(investigation)["status"] == "cancelled"
+    assert confirm(path, classification) == 204
+    other = next(row for row in pending if row["external_id_preview"] == "99000004")
+    other_path = f"/api/v1/investigations/{investigation}/records/{UUID(other['id'])}/officer-type"
+    assert confirm(other_path, classification) == 409
 
 
 async def check_icij_failure(

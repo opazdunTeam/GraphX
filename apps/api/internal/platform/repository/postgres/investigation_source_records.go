@@ -28,7 +28,7 @@ const investigationSourceRecordsSQL = `
 	       left(coalesce(evidence.name, ` + reviewRawDataNameSQL + `), 500),
 	       case when length(record.external_id) > 500
 	           then left(record.external_id, 499) || '…' else record.external_id end,
-	       evidence.id, review.id, link.entity_id
+	       evidence.id, review.id, link.entity_id, confirmation.entity_type
 	from (select 1 from jobs limit 1) source
 	left join page record on true
 	left join lateral (
@@ -53,6 +53,7 @@ const investigationSourceRecordsSQL = `
 		limit 1
 	) review on true
 	left join entity_records link on link.source_record_id = record.id and link.active
+	left join icij_officer_type_confirmations confirmation on confirmation.source_record_id = record.id
 	order by record.id
 `
 
@@ -75,7 +76,7 @@ func listInvestigationSourceRecords(ctx context.Context, db DBTX, id uuid.UUID, 
 		var recordID *uuid.UUID
 		var recordType, purpose *string
 		if err := rows.Scan(&recordID, &recordType, &purpose, &record.Name, &record.ExternalIDPreview,
-			&record.EvidenceClaimID, &record.ReviewID, &record.EntityID); err != nil {
+			&record.EvidenceClaimID, &record.ReviewID, &record.EntityID, &record.ConfirmedOfficerType); err != nil {
 			return nil, fmt.Errorf("scan investigation source record: %w", err)
 		}
 		if recordID != nil {

@@ -183,6 +183,52 @@ paths:
           $ref: "#/components/responses/ProblemResponse"
         "500":
           $ref: "#/components/responses/ProblemResponse"
+  /investigations/{investigation_id}/records/{record_id}/officer-type:
+    put:
+      operationId: confirmOfficerType
+      summary: Подтвердить тип записи ICIJ Officer вручную
+      description: Повтор команды с тем же типом и обоснованием безопасен. Для персоны создаётся ручная проверка.
+      tags: [investigations]
+      parameters:
+        - $ref: "#/components/parameters/InvestigationID"
+        - $ref: "#/components/parameters/RequestID"
+        - name: record_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [entity_type, reason]
+              properties:
+                entity_type:
+                  $ref: "#/components/schemas/OfficerEntityType"
+                reason:
+                  type: string
+                  minLength: 1
+                  maxLength: 1000
+                  pattern: '^[^\u0000]*[^\u0000\u0009-\u000D\u0020\u0085\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000][^\u0000]*$'
+                  description: Сведения, подтверждающие тип, и их источник. Требуется символ вне Unicode White_Space. Нулевой символ запрещён.
+            example:
+              entity_type: person
+              reason: Биография в публикации об этой записи ICIJ подтверждает, что это человек.
+      responses:
+        "204":
+          description: Тип подтверждён
+        "400":
+          $ref: "#/components/responses/ProblemResponse"
+        "404":
+          $ref: "#/components/responses/ProblemResponse"
+        "409":
+          $ref: "#/components/responses/ProblemResponse"
+        "500":
+          $ref: "#/components/responses/ProblemResponse"
   /investigations/{investigation_id}/cancel:
     post:
       operationId: cancelInvestigation
@@ -968,6 +1014,9 @@ components:
         next_cursor:
           type: [string, "null"]
           format: uuid
+    OfficerEntityType:
+      type: string
+      enum: [person, organization]
     InvestigationSourceRecord:
       type: object
       additionalProperties: false
@@ -992,6 +1041,8 @@ components:
           type: [string, "null"]
           maxLength: 500
           description: Отображаемый идентификатор. Длинные значения сокращаются с многоточием.
+        confirmed_officer_type:
+          $ref: "#/components/schemas/OfficerEntityType"
         evidence_claim_id:
           type: [string, "null"]
           format: uuid
@@ -1181,6 +1232,12 @@ components:
           type: [string, "null"]
         external_id:
           type: [string, "null"]
+        confirmed_officer_type:
+          type: string
+          enum: [person]
+        officer_type_reason:
+          type: string
+          maxLength: 1000
         attributes:
           type: array
           items:
@@ -2105,6 +2162,10 @@ components:
       additionalProperties: false
       required: [id, source_code, record_type, external_id]
       properties:
+        raw_data:
+          type: object
+          additionalProperties: true
+          description: Исходные поля строки для ICIJ Officer
         id:
           type: string
           format: uuid

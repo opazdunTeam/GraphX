@@ -105,12 +105,16 @@ const reviewDetailSQL = `
 		with review_data as (
 			select review.*,
 				record.record_type,
+				confirmation.entity_type as confirmed_officer_type,
+				confirmation.reason as officer_type_reason,
 				record.external_id,
 				source.code as source_code,
 				` + reviewDisplayNameSQL + ` as display_name,
 				job.investigation_id
 			from match_reviews review
 			join source_records record on record.id = review.source_record_id
+			left join icij_officer_type_confirmations confirmation
+				on confirmation.source_record_id = record.id and confirmation.entity_type = 'person'
 			join processing_runs run on run.id = record.processing_run_id
 			join source_job_results result on result.id = run.source_job_result_id
 			join source_jobs job on job.id = result.source_job_id
@@ -221,7 +225,11 @@ const reviewDetailSQL = `
 						where claim.subject_source_record_id = review.source_record_id
 							and claim.kind = 'attribute'
 					), '[]'::jsonb)
-				),
+				) || case when review.confirmed_officer_type is null then '{}'::jsonb
+					else jsonb_build_object(
+						'confirmed_officer_type', review.confirmed_officer_type,
+						'officer_type_reason', review.officer_type_reason
+					) end,
 				'status', review.status,
 				'lock_version', review.lock_version,
 				'algorithm_version', review.algorithm_version,

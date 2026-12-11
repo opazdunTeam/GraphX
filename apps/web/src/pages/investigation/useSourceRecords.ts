@@ -34,27 +34,42 @@ export function useSourceRecords(
       load = undefined
       if (!open) return
 
+      let refreshQueued = false
       load = async (append = false) => {
-        if (lifetime.signal.aborted || loading.value) return
+        if (lifetime.signal.aborted) return
+        if (loading.value) {
+          if (!append) refreshQueued = true
+          return
+        }
         const previous = append ? page.value : undefined
         if (append && !previous?.next_cursor) return
         loading.value = true
         error.value = undefined
         const requestRevision = revision()
+        const pageCount = append ? 1 : Math.max(loadedPages.value, 1)
+        const items = [...(previous?.items ?? [])]
+        const signal = AbortSignal.any([
+          lifetime.signal,
+          AbortSignal.timeout(15_000),
+        ])
+        let cursor = previous?.next_cursor ?? undefined
+        let fetched = 0
         try {
-          const next = await listInvestigationSourceRecords(
-            id,
-            code,
-            AbortSignal.any([lifetime.signal, AbortSignal.timeout(15_000)]),
-            previous?.next_cursor ?? undefined,
-          )
+          do {
+            const next = await listInvestigationSourceRecords(
+              id,
+              code,
+              signal,
+              cursor,
+            )
+            items.push(...next.items)
+            cursor = next.next_cursor ?? undefined
+            fetched++
+          } while (cursor && fetched < pageCount)
           if (lifetime.signal.aborted) return
-          page.value = {
-            items: [...(previous?.items ?? []), ...next.items],
-            next_cursor: next.next_cursor,
-          }
+          page.value = { items, next_cursor: cursor ?? null }
           if (!append) revisionAtLoad.value = requestRevision
-          loadedPages.value = append ? loadedPages.value + 1 : 1
+          loadedPages.value = append ? loadedPages.value + fetched : fetched
         } catch (cause) {
           if (!lifetime.signal.aborted) {
             error.value = {
@@ -64,7 +79,13 @@ export function useSourceRecords(
             }
           }
         } finally {
-          if (!lifetime.signal.aborted) loading.value = false
+          if (!lifetime.signal.aborted) {
+            loading.value = false
+            if (refreshQueued) {
+              refreshQueued = false
+              void load?.()
+            }
+          }
         }
       }
 

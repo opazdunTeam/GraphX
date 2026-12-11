@@ -1,5 +1,6 @@
 import { apiClient } from './client'
 import { ApiError } from './errors'
+import type { components } from './generated/openapi'
 import type {
   CreateInvestigationRequest,
   InvestigationAccepted,
@@ -195,6 +196,9 @@ export async function listInvestigationSourceRecords(
         isUuid(record?.id) &&
         record.source_code === sourceCode &&
         typeof record.record_type === 'string' &&
+        (record.confirmed_officer_type === undefined ||
+          record.confirmed_officer_type === 'person' ||
+          record.confirmed_officer_type === 'organization') &&
         ['subject_discovery', 'enrichment', 'branch_expansion'].includes(
           record.purpose,
         ) &&
@@ -214,6 +218,24 @@ export async function listInvestigationSourceRecords(
     })
   }
   return page
+}
+
+export async function confirmOfficerType(
+  investigationId: string,
+  recordId: string,
+  entityType: components['schemas']['OfficerEntityType'],
+  reason: string,
+  signal: AbortSignal,
+) {
+  await apiClient.request<void>(
+    `/investigations/${encodeURIComponent(investigationId)}/records/${encodeURIComponent(recordId)}/officer-type`,
+    {
+      expectedStatus: 204,
+      method: 'PUT',
+      json: { entity_type: entityType, reason },
+      signal,
+    },
+  )
 }
 
 export async function listSources(signal: AbortSignal): Promise<SourceCatalog> {

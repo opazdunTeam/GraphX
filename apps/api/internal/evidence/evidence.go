@@ -48,6 +48,7 @@ type SourceRecord struct {
 	SourceCode string
 	RecordType string
 	ExternalID *string
+	RawData    *map[string]any
 }
 
 type Processing struct {

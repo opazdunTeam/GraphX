@@ -121,6 +121,7 @@ async function inspectBrowser(browser, origin, portFile) {
     ) {
       return await verifyEntityFlow(evaluate, downloads)
     }
+    if (scenario === 'icij-decision') return await verifyIcijDecision(evaluate)
     return await verifyPage(evaluate)
   } finally {
     await browserPage.send('Browser.close').catch(() => {})
@@ -263,21 +264,175 @@ async function verifyEntityFlow(evaluate, downloads) {
   return match[1]
 }
 
+async function verifyIcijDecision(evaluate) {
+  const statusPath = await evaluate(() => location.pathname)
+  await waitFor('pending ICIJ review', () =>
+    evaluate(() => {
+      const link = document.querySelector('.state-actions a[href$="/reviews"]')
+      if (!link?.innerText.includes('1 открыто')) return false
+      link.click()
+      return true
+    }),
+  )
+  await waitFor('ICIJ review link', () =>
+    evaluate(() => {
+      const link = document.querySelector('a[href^="/reviews/"]')
+      if (!link) return false
+      link.click()
+      return true
+    }),
+  )
+  await waitFor('ICIJ candidate explainability', () =>
+    evaluate(
+      () =>
+        document.body.innerText.includes('Совпадение нормализованного имени') &&
+        document.body.innerText.includes('Тип подтверждён вручную · персона'),
+    ),
+  )
+  const reviewPath = await evaluate(() => location.pathname)
+  const pendingReview = await fetch(api + '/api/v1' + reviewPath, {
+    signal: AbortSignal.timeout(15_000),
+  })
+  assert.equal(pendingReview.status, 200)
+  const { candidates } = await pendingReview.json()
+  const selectedCandidateId = await evaluate(() => {
+    const candidate = document.querySelector(
+      '.candidate input[name="candidate"]:enabled',
+    )
+    if (!candidate) return null
+    candidate.click()
+    return candidate.value
+  })
+  assert.ok(selectedCandidateId)
+  const selectedEntityId = candidates.find(
+    (candidate) => candidate.id === selectedCandidateId,
+  )?.entity.id
+  assert.ok(selectedEntityId)
+  await waitFor('save ICIJ review decision', () =>
+    evaluate(() => {
+      const button = document.querySelector('button[type="submit"]:enabled')
+      if (!button) return false
+      button.click()
+      return true
+    }),
+  )
+  await waitFor('return to status after decision', () =>
+    evaluate(
+      (path) =>
+        location.pathname === path &&
+        document.querySelector('#page-title')?.innerText ===
+          'Статус расследования',
+      statusPath,
+    ),
+  )
+  await waitFor('resolved entity link', () =>
+    evaluate(() => {
+      const link = [...document.querySelectorAll('a')].find(
+        (item) => item.innerText.trim() === 'Открыть сущность',
+      )
+      if (!link) return false
+      link.click()
+      return true
+    }),
+  )
+  await waitFor('resolved entity card', () =>
+    evaluate(
+      () =>
+        location.pathname.includes('/entities/') &&
+        document.querySelector('#page-title')?.innerText === 'Ada Fixture',
+    ),
+  )
+  const persistedReview = await fetch(api + '/api/v1' + reviewPath, {
+    signal: AbortSignal.timeout(15_000),
+  })
+  assert.equal(persistedReview.status, 200)
+  const { decision } = await persistedReview.json()
+  assert.equal(decision.candidate_id, selectedCandidateId)
+  assert.equal(decision.entity_id, selectedEntityId)
+  assert.equal(
+    await evaluate(() => location.pathname),
+    `/investigations/${statusPath.split('/')[2]}/entities/${selectedEntityId}`,
+  )
+  return statusPath.split('/')[2]
+}
+
+async function confirmOfficerType(evaluate, externalId, type, note, reason) {
+  const clickInRecord = async (label) =>
+    waitFor(label + ' for ' + externalId, () =>
+      evaluate(
+        (id, text) => {
+          const row = [...document.querySelectorAll('.record-row')].find(
+            (item) => item.innerText.includes(id),
+          )
+          const button = [...(row?.querySelectorAll('button') ?? [])].find(
+            (item) => item.innerText.trim() === text && !item.disabled,
+          )
+          if (!button) return false
+          button.click()
+          return true
+        },
+        externalId,
+        label,
+      ),
+    )
+  await clickInRecord('Доказательство')
+  await waitFor('original ICIJ row and attribution', () =>
+    evaluate(
+      (id, expectedNote) => {
+        const row = [...document.querySelectorAll('.record-row')].find((item) =>
+          item.innerText.includes(id),
+        )
+        const evidence = row?.querySelector('.evidence-details')
+        return (
+          evidence?.innerText.includes('Поля строки CSV') &&
+          evidence.innerText.includes(expectedNote) &&
+          evidence.innerText.includes('nodes-officers.csv') &&
+          evidence.innerText.includes(
+            'International Consortium of Investigative Journalists',
+          ) &&
+          evidence.querySelector('a[href="https://offshoreleaks.icij.org/"]') &&
+          evidence.querySelector('select')?.value === ''
+        )
+      },
+      externalId,
+      note,
+    ),
+  )
+  await evaluate(
+    (id, entityType, explanation) => {
+      const row = [...document.querySelectorAll('.record-row')].find((item) =>
+        item.innerText.includes(id),
+      )
+      const typeInput = row.querySelector('select')
+      typeInput.value = entityType
+      typeInput.dispatchEvent(new Event('change', { bubbles: true }))
+      const reasonInput = row.querySelector('textarea')
+      reasonInput.value = explanation
+      reasonInput.dispatchEvent(new Event('input', { bubbles: true }))
+    },
+    externalId,
+    type,
+    reason,
+  )
+  await clickInRecord('Подтвердить тип')
+}
+
 async function verifyPage(evaluate) {
   if (scenario === 'success' || scenario === 'icij') {
     const source = scenario === 'icij' ? 'icij' : 'fixture'
-    const subject = scenario === 'icij' ? 'Élia Graphx-fixture' : 'Ada Fixture'
-    await submitInvestigation(evaluate, source, subject)
+    await submitInvestigation(evaluate, source, 'Ada Fixture')
   }
 
   const expectedSources = {
     icij: { icij: 'Сбор завершён' },
+    'icij-confirmation': { icij: 'Сбор завершён' },
     success: { fixture: 'Сбор завершён' },
     not_found: { fixture: 'Ничего не найдено' },
     partial: { fixture: 'Сбор завершён', 'fixture-e2e-failure': 'Ошибка' },
     cancelled: { fixture: 'Отменён' },
   }[scenario]
-  const hasResult = ['icij', 'success', 'partial'].includes(scenario)
+  const isIcij = ['icij', 'icij-confirmation'].includes(scenario)
+  const hasResult = isIcij || ['success', 'partial'].includes(scenario)
   const headings = { partial: '2 из 2 известных', cancelled: 'Отменено' }
   await waitFor('Vue status for ' + scenario, () =>
     evaluate(
@@ -313,8 +468,8 @@ async function verifyPage(evaluate) {
       headings[scenario],
     ),
   )
-  if (scenario === 'success' || scenario === 'icij') {
-    const expected = scenario === 'icij' ? 2 : 1
+  if (scenario === 'success' || isIcij) {
+    const expected = isIcij ? 2 : 1
     await evaluate(() =>
       document.querySelector('.source-results-heading button').click(),
     )
@@ -329,26 +484,63 @@ async function verifyPage(evaluate) {
       reviews: document.querySelectorAll('.record-list a[href^="/reviews/"]')
         .length,
     }))
-    if (scenario === 'icij') {
-      assert.match(
-        recordState.text,
-        /Сопоставление этого типа записей пока недоступно/,
-      )
+    if (isIcij) {
+      assert.match(recordState.text, /Тип Officer не установлен/)
       assert.equal(recordState.reviews, 0)
+      assert.equal(
+        await evaluate(
+          () => document.querySelectorAll('.record-row select').length,
+        ),
+        0,
+      )
+      if (scenario === 'icij-confirmation') {
+        await confirmOfficerType(
+          evaluate,
+          '99000006',
+          'organization',
+          'Synthetic register documents a company',
+          'Синтетический реестр подтверждает организацию.',
+        )
+        await waitFor('incompatible Officer type', () =>
+          evaluate(() =>
+            document
+              .querySelector('.record-list')
+              ?.innerText.includes(
+                'Подтверждена организация. Сопоставление с персоной недоступно.',
+              ),
+          ),
+        )
+        await confirmOfficerType(
+          evaluate,
+          '99000005',
+          'person',
+          'Synthetic biography documents a person',
+          'Синтетическая биография подтверждает персону.',
+        )
+        await waitFor('review available after confirmation', () =>
+          evaluate(
+            () =>
+              document.querySelectorAll('.record-list a[href^="/reviews/"]')
+                .length === 1,
+          ),
+        )
+      }
     } else {
       assert.match(recordState.text, /Ada Fixture/)
       assert.equal(recordState.reviews, 1)
     }
-    await evaluate(() =>
-      document.querySelector('.record-evidence button').click(),
-    )
-    await waitFor('source record evidence and original action', () =>
-      evaluate(() =>
-        document
-          .querySelector('.record-evidence .evidence-details')
-          ?.innerText.includes('Открыть оригинал'),
-      ),
-    )
+    if (scenario === 'success') {
+      await evaluate(() =>
+        document.querySelector('.record-evidence button').click(),
+      )
+      await waitFor('source record evidence and original action', () =>
+        evaluate(() =>
+          document
+            .querySelector('.record-evidence .evidence-details')
+            ?.innerText.includes('Открыть оригинал'),
+        ),
+      )
+    }
   }
   const path = await evaluate(() => location.pathname)
   const match = /^\/investigations\/([^/]+)\/status$/.exec(path)

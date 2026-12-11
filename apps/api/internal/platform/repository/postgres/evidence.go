@@ -32,7 +32,7 @@ func (s *EvidenceStore) ReadClaimEvidence(ctx context.Context, claimID uuid.UUID
 	}
 
 	var result evidence.ClaimEvidence
-	var rawValue, normalizedValue, qualifiers, locator []byte
+	var rawValue, normalizedValue, qualifiers, locator, rawData []byte
 	var validFrom, validTo, snapshotAt *time.Time
 	var claimKind, validFromPrecision, validToPrecision, temporalBasis string
 
@@ -43,6 +43,8 @@ func (s *EvidenceStore) ReadClaimEvidence(ctx context.Context, claimID uuid.UUID
 			c.valid_from, c.valid_to, c.valid_from_precision, c.valid_to_precision,
 			c.temporal_basis, c.snapshot_at, c.evidence_locator, c.evidence_excerpt,
 			subject.id, sources.code, subject.record_type, subject.external_id,
+			case when sources.code = 'icij' and subject.record_type = 'Officer'
+				and subject.schema_version = 'icij-officer/1' then subject.raw_data end,
 			run.id, run.schema_version, artifact.adapter_version, run.parser_version,
 			run.mapping_version, run.normalization_version,
 			artifact.id, artifact.kind, artifact.media_type, artifact.object_key,
@@ -64,6 +66,7 @@ func (s *EvidenceStore) ReadClaimEvidence(ctx context.Context, claimID uuid.UUID
 		&validFrom, &validTo, &validFromPrecision, &validToPrecision,
 		&temporalBasis, &snapshotAt, &locator, &result.Excerpt,
 		&result.SourceRecord.ID, &result.SourceRecord.SourceCode, &result.SourceRecord.RecordType, &result.SourceRecord.ExternalID,
+		&rawData,
 		&result.Processing.ID, &result.Processing.SchemaVersion, &result.Processing.AdapterVersion, &result.Processing.ParserVersion,
 		&result.Processing.MappingVersion, &result.Processing.NormalizationVersion,
 		&result.Artifact.ID, &result.Artifact.Kind, &result.Artifact.MediaType, &result.Artifact.ObjectKey,
@@ -98,6 +101,11 @@ func (s *EvidenceStore) ReadClaimEvidence(ctx context.Context, claimID uuid.UUID
 	}
 	if err := decodeEvidenceJSON(locator, &result.Locator); err != nil {
 		return evidence.ClaimEvidence{}, fmt.Errorf("decode claim evidence locator: %w", err)
+	}
+	if len(rawData) > 0 {
+		if err := decodeEvidenceJSON(rawData, &result.SourceRecord.RawData); err != nil {
+			return evidence.ClaimEvidence{}, fmt.Errorf("decode Officer row: %w", err)
+		}
 	}
 	return result, nil
 }

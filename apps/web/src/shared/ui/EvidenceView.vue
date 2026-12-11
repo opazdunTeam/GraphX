@@ -144,7 +144,17 @@ async function download() {
           </div>
           <div>
             <dt>Источник</dt>
-            <dd>{{ evidence.source_record.source_code }}</dd>
+            <dd v-if="evidence.source_record.source_code === 'icij'">
+              <a
+                href="https://offshoreleaks.icij.org/"
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                ICIJ Offshore Leaks Database
+              </a>
+              · International Consortium of Investigative Journalists
+            </dd>
+            <dd v-else>{{ evidence.source_record.source_code }}</dd>
           </div>
           <div>
             <dt>Исходная запись</dt>
@@ -161,6 +171,12 @@ async function download() {
               {{ display(evidence.evidence_locator) }}
             </dd>
           </div>
+          <div v-if="evidence.source_record.raw_data">
+            <dt>Поля строки CSV</dt>
+            <dd class="evidence-value">
+              {{ display(evidence.source_record.raw_data) }}
+            </dd>
+          </div>
           <div v-if="evidence.evidence_excerpt">
             <dt>Фрагмент</dt>
             <dd class="evidence-value">{{ evidence.evidence_excerpt }}</dd>
@@ -174,6 +190,7 @@ async function download() {
         >
           {{ downloading ? 'Загружаем оригинал…' : 'Открыть оригинал' }}
         </button>
+        <slot v-if="evidence.source_record.raw_data" />
         <p v-if="downloadError" role="alert">{{ downloadError }}</p>
       </template>
     </div>

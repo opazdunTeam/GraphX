@@ -6,12 +6,14 @@ import type { InvestigationSourceRecordPage } from '@/shared/api'
 import { EmptyState, ErrorState, EvidenceView, LoadingState } from '@/shared/ui'
 
 import { useSourceRecords } from './useSourceRecords'
+import OfficerTypeForm from './OfficerTypeForm.vue'
 
 const props = defineProps<{
   investigationId: string
   sourceCode: string
   recordCount?: number
   revision: string
+  canConfirmOfficerType: boolean
 }>()
 const resultsId = useId()
 const records = ref<HTMLUListElement>()
@@ -23,7 +25,7 @@ const { expanded, page, loading, error, hasUpdates, load } = useSourceRecords(
   () => props.revision,
 )
 
-async function loadFromControl(append = false) {
+async function loadFromControl(append = false, recordId?: string) {
   if (loading.value) return
   const control = document.activeElement
   const firstNewIndex = page.value?.items.length ?? 0
@@ -34,7 +36,11 @@ async function loadFromControl(append = false) {
     document.activeElement === control ||
     (document.activeElement === document.body && !control.isConnected)
   ) {
-    const index = append ? firstNewIndex : 0
+    const index = recordId
+      ? (page.value?.items.findIndex((record) => record.id === recordId) ?? -1)
+      : append
+        ? firstNewIndex
+        : 0
     const target = error.value
       ? resultsBody.value?.querySelector<HTMLButtonElement>(
           '.error-state button',
@@ -62,8 +68,35 @@ const recordTypeLabels: ReadonlyMap<string, string> = new Map([
   ['organization', 'Запись об организации'],
 ])
 
-function matchingNote(recordType: string) {
-  return recordType === 'person' || recordType === 'organization'
+type SourceRecord = InvestigationSourceRecordPage['items'][number]
+
+function isOfficer(record: SourceRecord) {
+  return record.source_code === 'icij' && record.record_type === 'Officer'
+}
+
+function canConfirm(record: SourceRecord) {
+  return (
+    isOfficer(record) &&
+    record.purpose === 'subject_discovery' &&
+    props.canConfirmOfficerType &&
+    !record.confirmed_officer_type &&
+    !record.review_id &&
+    !record.entity_id
+  )
+}
+
+function matchingNote(record: SourceRecord) {
+  if (isOfficer(record)) {
+    if (record.confirmed_officer_type === 'organization')
+      return 'Подтверждена организация. Сопоставление с персоной недоступно.'
+    if (!canConfirm(record))
+      return 'Тип Officer не установлен. Подтверждение доступно в активном расследовании по персоне.'
+    if (!record.evidence_claim_id)
+      return 'Тип Officer не установлен. Доказательство для подтверждения недоступно.'
+    return 'Тип Officer не установлен. Откройте доказательство для подтверждения типа.'
+  }
+  return record.record_type === 'person' ||
+    record.record_type === 'organization'
     ? 'Проверка совпадения отсутствует.'
     : 'Сопоставление этого типа записей пока недоступно.'
 }
@@ -121,7 +154,7 @@ function found(count: number) {
               </code>
             </p>
             <p v-if="!record.review_id && !record.entity_id" class="match-note">
-              {{ matchingNote(record.record_type) }}
+              {{ matchingNote(record) }}
             </p>
           </div>
           <div class="record-actions">
@@ -151,7 +184,14 @@ function found(count: number) {
             class="record-evidence"
             :claim-id="record.evidence_claim_id"
             :evidence-url="`/api/v1/claims/${record.evidence_claim_id}/evidence`"
-          />
+          >
+            <OfficerTypeForm
+              v-if="canConfirm(record)"
+              :investigation-id="investigationId"
+              :record-id="record.id"
+              @confirmed="loading ? load() : loadFromControl(false, record.id)"
+            />
+          </EvidenceView>
           <p v-else class="record-evidence match-note">
             Доказательство недоступно.
           </p>

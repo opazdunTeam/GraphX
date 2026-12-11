@@ -150,6 +150,7 @@ func (h *Handler) GetClaimEvidence(
 			SourceCode: snapshot.SourceRecord.SourceCode,
 			RecordType: snapshot.SourceRecord.RecordType,
 			ExternalId: snapshot.SourceRecord.ExternalID,
+			RawData:    snapshot.SourceRecord.RawData,
 		},
 		Processing: generated.ProcessingDetails{
 			Id:                   openapi_types.UUID(snapshot.Processing.ID),

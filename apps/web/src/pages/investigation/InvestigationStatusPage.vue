@@ -292,6 +292,7 @@ const statusLabel = computed(() => {
               :source-code="source.source_code"
               :record-count="source.record_count"
               :revision="sourceRevision(source.record_count)"
+              :can-confirm-officer-type="snapshot.status === 'running'"
             />
           </li>
         </ul>

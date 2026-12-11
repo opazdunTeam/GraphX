@@ -54,7 +54,8 @@ const outcomeLabels = {
 }
 
 function canSelectType(type: string) {
-  return type === review.value?.source_record.record_type
+  const record = review.value?.source_record
+  return type === (record?.confirmed_officer_type ?? record?.record_type)
 }
 
 type ReviewAttribute = MatchReview['source_record']['attributes'][number]
@@ -158,6 +159,12 @@ async function save() {
             <dt>Идентификатор записи в источнике</dt>
             <dd class="technical-value">
               {{ review.source_record.external_id ?? 'Нет данных' }}
+            </dd>
+          </div>
+          <div v-if="review.source_record.confirmed_officer_type">
+            <dt>Тип подтверждён вручную · персона</dt>
+            <dd class="attribute-value">
+              {{ review.source_record.officer_type_reason }}
             </dd>
           </div>
         </dl>

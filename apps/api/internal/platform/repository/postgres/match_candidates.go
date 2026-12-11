@@ -137,10 +137,11 @@ const candidateDatesQuery = `
 	select link.entity_id::text, coalesce(claim.predicate, ''), coalesce(claim.normalized_value #>> '{}', ''),
 		case when $2::boolean and claim.predicate = 'date_of_birth' and jsonb_typeof(claim.raw_value) = 'string'
 			then claim.raw_value #>> '{}' else '' end,
-		record.record_type = entity.entity_type
+		coalesce(confirmation.entity_type, record.record_type) = entity.entity_type
 	from entity_records link
 	join entities entity on entity.id = link.entity_id
 	join source_records record on record.id = link.source_record_id
+	left join icij_officer_type_confirmations confirmation on confirmation.source_record_id = record.id
 	left join claims claim on claim.subject_source_record_id = link.source_record_id
 		and claim.kind = 'attribute'
 		and claim.predicate in ('date_of_birth', 'registration_date')
@@ -149,7 +150,7 @@ const candidateDatesQuery = `
 	where link.active
 		and entity.status = 'active'
 		and link.entity_id = any($1::text[]::uuid[])
-		and (claim.id is not null or ($2::boolean and record.record_type <> entity.entity_type))
+		and (claim.id is not null or ($2::boolean and coalesce(confirmation.entity_type, record.record_type) <> entity.entity_type))
 	order by link.entity_id::text, claim.predicate, claim.normalized_value #>> '{}'
 `
 
@@ -279,7 +280,11 @@ func loadMatchingQuery(
 ) (matching.Query, matchingNameInputs, bool, error) {
 	var entityType string
 	if err := db.QueryRow(ctx, `
-		select record_type from source_records where id = $1
+		select coalesce(confirmation.entity_type, record.record_type)
+		from source_records record
+		left join icij_officer_type_confirmations confirmation
+			on confirmation.source_record_id = record.id and confirmation.entity_type = 'person'
+		where record.id = $1
 	`, sourceRecordID).Scan(&entityType); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return matching.Query{}, matchingNameInputs{}, false, fmt.Errorf("source record %s does not exist", sourceRecordID)
