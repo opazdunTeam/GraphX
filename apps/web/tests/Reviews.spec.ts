@@ -1,0 +1,455 @@
+import { flushPromises, mount } from '@vue/test-utils'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+
+import App from '@/App.vue'
+import { router } from '@/app/router'
+import type {
+  InvestigationStatus,
+  MatchReview,
+  ReviewDecisionResult,
+  ReviewPage,
+} from '@/shared/api'
+
+const request = vi.hoisted(() => {
+  const mock = vi.fn<typeof fetch>()
+  vi.stubGlobal('fetch', mock)
+  return mock
+})
+
+const investigationId = '10000000-0000-4000-8000-000000000035'
+const reviewId = '20000000-0000-4000-8000-000000000035'
+const candidateId = '30000000-0000-4000-8000-000000000035'
+const recordId = '40000000-0000-4000-8000-000000000035'
+const entityId = '50000000-0000-4000-8000-000000000035'
+const claimId = '60000000-0000-4000-8000-000000000035'
+const timestamp = '2026-11-28T08:30:00Z'
+const statusPath = `/investigations/${investigationId}/status`
+const listPath = `/investigations/${investigationId}/reviews`
+const detailPath = `/reviews/${reviewId}`
+
+const record = {
+  id: recordId,
+  record_type: 'person',
+  display_name: 'Первоначальное Имя',
+  source_code: 'fixture',
+  external_id: '0012',
+}
+const detail: MatchReview = {
+  id: reviewId,
+  investigation_id: investigationId,
+  lock_version: 7,
+  status: 'open',
+  created_at: timestamp,
+  updated_at: timestamp,
+  algorithm_version: 'entity-resolution/4',
+  source_record: {
+    ...record,
+    attributes: [
+      {
+        predicate: 'identifier',
+        raw_value: 'GB00012',
+        display_value: 'GB00012',
+        normalized_value: '12',
+        value: '12',
+        identifier_type: 'registry',
+        jurisdiction: 'GB',
+        claim_id: claimId,
+        evidence_url: `/api/v1/claims/${claimId}/evidence`,
+      },
+      {
+        predicate: 'identifier:account',
+        raw_value: '\u0085',
+        normalized_value: '0007',
+        value: '0007',
+        identifier_type: 'account',
+        claim_id: '60000000-0000-4000-8000-000000000037',
+        evidence_url:
+          '/api/v1/claims/60000000-0000-4000-8000-000000000037/evidence',
+      },
+      {
+        predicate: 'identifier:tax',
+        raw_value: 9007199254740992,
+        normalized_value: null,
+        value: 9007199254740992,
+        display_value: '9007199254740993',
+        identifier_type: 'tax',
+        claim_id: '60000000-0000-4000-8000-000000000036',
+        evidence_url:
+          '/api/v1/claims/60000000-0000-4000-8000-000000000036/evidence',
+      },
+    ],
+  },
+  decision: null,
+  candidates: [
+    {
+      id: candidateId,
+      entity: {
+        id: entityId,
+        type: 'person',
+        display_name: 'Возможный кандидат',
+        status: 'active',
+      },
+      recommendation: 'reject',
+      score: 0.79,
+      features: [
+        {
+          code: 'exact_name',
+          label: 'Совпадение имени',
+          strength: 'weak',
+          outcome: 'match',
+          explanation: 'Сравнение после нормализации',
+        },
+      ],
+      conflicts: [
+        {
+          code: 'conflicting_date_of_birth',
+          blocking: true,
+          explanation: 'Разные даты рождения',
+        },
+      ],
+    },
+  ],
+}
+
+function status(
+  stage: InvestigationStatus['stage'],
+  pending_review_count: number,
+) {
+  return Response.json({
+    id: investigationId,
+    stage,
+    status: 'running',
+    state_version: 1,
+    progress: { active_jobs: 0, known_jobs: 0, terminal_jobs: 0 },
+    partial_result: { succeeded_jobs: 0, sources_with_results: 0 },
+    sources: [],
+    pending_review_count,
+    requires_action: pending_review_count !== 0,
+    reviews_url: pending_review_count ? `/api/v1${listPath}` : null,
+    source_actions: [],
+    updated_at: timestamp,
+  } satisfies InvestigationStatus)
+}
+
+function problem(code: string, status = 409) {
+  return Response.json(
+    {
+      type: 'about:blank',
+      title: 'Conflict',
+      detail: 'Conflict',
+      status,
+      code,
+    },
+    { status, headers: { 'Content-Type': 'application/problem+json' } },
+  )
+}
+
+function decisionResult(candidate: string | null, version = 8) {
+  return Response.json({
+    review: {
+      ...detail,
+      status: 'decided',
+      lock_version: version,
+      decision: {
+        id: recordId,
+        entity_id: entityId,
+        created_at: timestamp,
+        reason: null,
+        ...(candidate === null
+          ? ({ decision: 'none_of_above', candidate_id: null } as const)
+          : ({
+              decision: 'select_candidate',
+              candidate_id: candidate,
+            } as const)),
+      },
+    },
+    resolved_entity_id: entityId,
+    enrichment_scheduled: true,
+  } satisfies ReviewDecisionResult)
+}
+
+function decisionRequest(call: number) {
+  const [url, options] = request.mock.calls[call]!
+  expect(url).toBe(`/api/v1${detailPath}/decision`)
+  expect(options?.method).toBe('POST')
+  const key = new Headers(options?.headers).get('Idempotency-Key')
+  expect(key).toMatch(/^[\da-f-]{36}$/)
+  return { key, body: JSON.parse(String(options?.body)) }
+}
+
+describe('review flow', () => {
+  let wrapper: ReturnType<typeof mount>
+
+  beforeEach(() => {
+    request.mockReset()
+    vi.spyOn(document, 'hidden', 'get').mockReturnValue(false)
+  })
+
+  afterEach(() => {
+    wrapper?.unmount()
+    vi.useRealTimers()
+    vi.restoreAllMocks()
+  })
+
+  async function open(path: string) {
+    await router.push(path)
+    wrapper = mount(App, { global: { plugins: [router] } })
+    await flushPromises()
+  }
+
+  it('navigates from status to summaries, paginates, loads detail and leaves it open', async () => {
+    const summary: ReviewPage['items'][number] = {
+      id: reviewId,
+      investigation_id: investigationId,
+      status: 'open',
+      lock_version: 7,
+      candidate_count: 2,
+      source_record: record,
+      created_at: timestamp,
+      updated_at: timestamp,
+    }
+    request
+      .mockResolvedValueOnce(status('subject_resolution', 1))
+      .mockResolvedValueOnce(
+        Response.json({
+          items: [summary],
+          next_cursor: 'cursor+1',
+        } satisfies ReviewPage),
+      )
+      .mockResolvedValueOnce(
+        Response.json({
+          items: [{ ...summary, id: recordId }],
+          next_cursor: null,
+        } satisfies ReviewPage),
+      )
+      .mockResolvedValueOnce(
+        Response.json({
+          ...detail,
+          candidates: [
+            detail.candidates[0],
+            {
+              ...detail.candidates[0],
+              id: entityId,
+              entity: { ...detail.candidates[0]!.entity, type: 'organization' },
+            },
+          ],
+        }),
+      )
+      .mockResolvedValueOnce(status('subject_resolution', 1))
+    await open(statusPath)
+    expect(wrapper.text()).toContain('1 открыто')
+    await wrapper.get(`a[href="${listPath}"]`).trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain(record.display_name)
+    expect(wrapper.text()).not.toContain('GB00012')
+    await wrapper.get('button').trigger('click')
+    await flushPromises()
+    expect(request.mock.calls[2]?.[0]).toBe(
+      `/api/v1${listPath}?cursor=cursor%2B1`,
+    )
+    await wrapper.get(`a[href="${detailPath}"]`).trigger('click')
+    await flushPromises()
+    expect(request.mock.calls[3]?.[0]).toBe(`/api/v1${detailPath}`)
+    for (const value of [
+      'GB00012',
+      '0007',
+      'Нормализованное значение',
+      '9007199254740993',
+      'Юрисдикция: GB',
+      'fixture',
+      '0012',
+      'Совпадение имени',
+      'Разные даты рождения',
+      'Блокирует автоматический выбор',
+      '0.79',
+      'не является вероятностью',
+    ]) {
+      expect(wrapper.text()).toContain(value)
+    }
+    expect(
+      wrapper.find(`a[href="/api/v1/claims/${claimId}/evidence"]`).exists(),
+    ).toBe(true)
+    expect(
+      wrapper.get(`input[value="${entityId}"]`).attributes('disabled'),
+    ).toBeDefined()
+    expect(
+      wrapper.get('button[type="submit"]').attributes('disabled'),
+    ).toBeDefined()
+    await wrapper.get(`a[href="${statusPath}"]`).trigger('click')
+    await flushPromises()
+    expect(router.currentRoute.value.path).toBe(statusPath)
+    expect(
+      request.mock.calls.every(([, options]) => options?.method !== 'POST'),
+    ).toBe(true)
+  })
+
+  it('reuses the key after a network failure and resumes status polling after success', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    request
+      .mockResolvedValueOnce(
+        Response.json({
+          ...detail,
+          candidates: [],
+          lock_version: Number.MAX_SAFE_INTEGER,
+        }),
+      )
+      .mockRejectedValueOnce(new TypeError('network'))
+      .mockResolvedValueOnce(
+        Response.json({
+          review: {
+            ...detail,
+            status: 'decided',
+            decision: null,
+            investigation_id: entityId,
+          },
+        }),
+      )
+      .mockResolvedValueOnce(decisionResult(null, Number.MAX_SAFE_INTEGER))
+      .mockResolvedValueOnce(decisionResult(null, Number.MAX_SAFE_INTEGER + 1))
+      .mockResolvedValueOnce(status('enrichment', 0))
+      .mockResolvedValueOnce(status('enrichment', 0))
+    await open(detailPath)
+    expect(wrapper.text()).toContain('Кандидатов нет')
+    await wrapper.get('input[value="none_of_above"]').setValue()
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(wrapper.text()).toContain(
+      'Не удалось подтвердить сохранение решения',
+    )
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(decisionRequest(1)).toEqual(decisionRequest(2))
+    expect(router.currentRoute.value.path).toBe(detailPath)
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(decisionRequest(1)).toEqual(decisionRequest(3))
+    expect(router.currentRoute.value.path).toBe(detailPath)
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(decisionRequest(1)).toEqual(decisionRequest(4))
+    expect(decisionRequest(1).body).toEqual({
+      expected_version: Number.MAX_SAFE_INTEGER,
+      decision: 'none_of_above',
+      candidate_id: null,
+      reason: null,
+    })
+    expect(router.currentRoute.value.path).toBe(statusPath)
+    expect(wrapper.text()).toContain('Сбор дополнительных данных')
+    await vi.advanceTimersByTimeAsync(3000)
+    expect(request.mock.calls.slice(5).map(([url]) => url)).toEqual(
+      Array(2).fill(`/api/v1${statusPath}`),
+    )
+  })
+
+  it('clears the selection on 409 and sends only a new explicit choice using the fresh version', async () => {
+    const nextCandidate = { ...detail.candidates[0]!, id: entityId }
+    request
+      .mockResolvedValueOnce(Response.json(detail))
+      .mockResolvedValueOnce(problem('STALE_REVIEW_VERSION'))
+      .mockResolvedValueOnce(
+        Response.json({
+          ...detail,
+          lock_version: 8,
+          candidates: [nextCandidate],
+        }),
+      )
+      .mockResolvedValueOnce(decisionResult(entityId, 9))
+      .mockResolvedValueOnce(status('enrichment', 0))
+    await open(detailPath)
+    await wrapper.get(`input[value="${candidateId}"]`).setValue()
+    await Promise.all([
+      wrapper.get('form').trigger('submit'),
+      wrapper.get('form').trigger('submit'),
+    ])
+    await flushPromises()
+    expect(request).toHaveBeenCalledTimes(3)
+    expect(decisionRequest(1).body).toEqual({
+      expected_version: 7,
+      decision: 'select_candidate',
+      candidate_id: candidateId,
+      reason: null,
+    })
+    expect(
+      wrapper.get('button[type="submit"]').attributes('disabled'),
+    ).toBeDefined()
+    expect(wrapper.find(`input[value="${candidateId}"]`).exists()).toBe(false)
+    await wrapper.get(`input[value="${entityId}"]`).setValue()
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(decisionRequest(3).body).toEqual({
+      expected_version: 8,
+      decision: 'select_candidate',
+      candidate_id: entityId,
+      reason: null,
+    })
+    expect(decisionRequest(3).key).not.toBe(decisionRequest(1).key)
+  })
+
+  it('displays the server decision when another tab resolved the review', async () => {
+    const decided = await decisionResult(candidateId).json()
+    request
+      .mockResolvedValueOnce(Response.json(detail))
+      .mockResolvedValueOnce(problem('REVIEW_ALREADY_DECIDED'))
+      .mockResolvedValueOnce(Response.json(decided.review))
+    await open(detailPath)
+    await wrapper.get('input[value="none_of_above"]').setValue()
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(wrapper.text()).toContain('Выбран кандидат «Возможный кандидат»')
+    expect(wrapper.find('button[type="submit"]').exists()).toBe(false)
+  })
+
+  it('can retry loading a malformed successful detail response', async () => {
+    request
+      .mockResolvedValueOnce(Response.json({}))
+      .mockResolvedValueOnce(
+        Response.json({
+          ...detail,
+          candidates: [
+            {
+              ...detail.candidates[0],
+              conflicts: [{ code: 'conflicting_entity_type' }],
+            },
+          ],
+        }),
+      )
+      .mockResolvedValueOnce(Response.json(detail))
+    await open(detailPath)
+    expect(wrapper.get('[role="alert"]').text()).toContain(
+      'Не удалось загрузить проверку',
+    )
+    await wrapper.get('button').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[role="alert"]').text()).toContain(
+      'Не удалось загрузить проверку',
+    )
+    await wrapper.get('button').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain(record.display_name)
+    expect(wrapper.find('[role="alert"]').exists()).toBe(false)
+  })
+
+  it('requires a fresh read and a new choice after a rejected decision', async () => {
+    request
+      .mockResolvedValueOnce(Response.json(detail))
+      .mockResolvedValueOnce(problem('INVALID_DECISION', 400))
+      .mockRejectedValueOnce(new TypeError('network'))
+      .mockResolvedValueOnce(Response.json(detail))
+    await open(detailPath)
+    await wrapper.get(`input[value="${candidateId}"]`).setValue()
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(wrapper.text()).toContain('Сервер отклонил выбор')
+    expect(
+      wrapper.get('button[type="submit"]').attributes('disabled'),
+    ).toBeDefined()
+    await wrapper.get('[role="alert"] button').trigger('click')
+    await flushPromises()
+    expect(
+      wrapper.get('button[type="submit"]').attributes('disabled'),
+    ).toBeDefined()
+    expect(
+      request.mock.calls.filter(([, options]) => options?.method === 'POST'),
+    ).toHaveLength(1)
+  })
+})

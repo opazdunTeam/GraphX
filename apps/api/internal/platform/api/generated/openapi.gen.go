@@ -1017,12 +1017,21 @@ type RevertReviewDecisionRequest struct {
 
 // ReviewAttribute defines model for ReviewAttribute.
 type ReviewAttribute struct {
-	ClaimId         openapi_types.UUID `json:"claim_id"`
-	EvidenceUrl     string             `json:"evidence_url"`
-	NormalizedValue interface{}        `json:"normalized_value"`
-	Predicate       string             `json:"predicate"`
-	RawValue        interface{}        `json:"raw_value"`
-	Value           interface{}        `json:"value"`
+	ClaimId openapi_types.UUID `json:"claim_id"`
+
+	// DisplayValue Текст исходного или доступного нормализованного значения без округления чисел клиентом
+	DisplayValue *string `json:"display_value,omitempty"`
+	EvidenceUrl  string  `json:"evidence_url"`
+
+	// IdentifierType Тип идентификатора из сохранённого атрибута
+	IdentifierType *string `json:"identifier_type,omitempty"`
+
+	// Jurisdiction Юрисдикция из квалификатора исходного атрибута
+	Jurisdiction    *string     `json:"jurisdiction,omitempty"`
+	NormalizedValue interface{} `json:"normalized_value"`
+	Predicate       string      `json:"predicate"`
+	RawValue        interface{} `json:"raw_value"`
+	Value           interface{} `json:"value"`
 }
 
 // ReviewDecision defines model for ReviewDecision.

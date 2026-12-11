@@ -97,6 +97,17 @@ function formatDateTime(value: string) {
       @retry="refresh"
     />
     <template v-if="snapshot">
+      <div class="state-actions">
+        <RouterLink
+          class="secondary-action"
+          :to="{
+            name: 'investigation-reviews',
+            params: { id: investigationId },
+          }"
+        >
+          Проверки совпадений ({{ snapshot.pending_review_count }} открыто)
+        </RouterLink>
+      </div>
       <div class="status-overview">
         <section class="panel progress-panel" aria-labelledby="progress-title">
           <div class="panel-heading">

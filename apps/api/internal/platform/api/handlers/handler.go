@@ -33,6 +33,7 @@ type Handler struct {
 	sources              sourceCatalogReader
 	status               investigations.StatusReader
 	reviewDecisions      investigations.ReviewDecisionStore
+	reviews              investigations.ReviewReader
 	evidence             evidence.Reader
 	artifacts            artifactContentReader
 	artifactReadTimeout  time.Duration
@@ -66,6 +67,11 @@ func New(
 
 func (h *Handler) WithReviewDecisions(store investigations.ReviewDecisionStore) *Handler {
 	h.reviewDecisions = store
+	return h
+}
+
+func (h *Handler) WithReviews(reader investigations.ReviewReader) *Handler {
+	h.reviews = reader
 	return h
 }
 

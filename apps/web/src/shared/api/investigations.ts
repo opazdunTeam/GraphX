@@ -140,6 +140,7 @@ export async function getInvestigationStatus(
     status.id.toLowerCase() !== id.toLowerCase() ||
     !investigationStates.has(status.status) ||
     !investigationStages.has(status.stage) ||
+    !isCount(status.pending_review_count) ||
     !status.progress ||
     !isCount(status.progress.terminal_jobs) ||
     !isCount(status.progress.known_jobs) ||

@@ -290,10 +290,27 @@ func TestDecideReviewSelectCandidateLinksExistingEntity(t *testing.T) {
 			score, features, conflicts, recommendation, algorithm_version
 		)
 		select $1, match_review_id, 2, entity_id, candidate_rank,
-			score, features, conflicts, recommendation, algorithm_version
+			score, features, '["conflicting_identifier:registry:GB:", "conflicting_identifier:tax:FR:"]', recommendation, algorithm_version
 		from match_candidates where id = $2
 	`, candidateID, oldCandidateID); err != nil {
 		t.Fatalf("insert refreshed candidate: %v", err)
+	}
+	reviewBody, err := store.ReadReview(ctx, uuid.MustParse(reviewID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var review generated.MatchReview
+	if err := json.Unmarshal(reviewBody, &review); err != nil {
+		t.Fatal(err)
+	}
+	if review.LockVersion != 2 || len(review.Candidates) != 1 || review.Candidates[0].Id.String() != candidateID ||
+		len(review.Candidates[0].Features) == 0 {
+		t.Fatalf("read must expose current candidates and their features: %s", reviewBody)
+	}
+	conflicts := review.Candidates[0].Conflicts
+	if len(conflicts) != 2 || !conflicts[0].Blocking || !conflicts[1].Blocking ||
+		!strings.Contains(conflicts[0].Explanation, "registry:GB:") || !strings.Contains(conflicts[1].Explanation, "tax:FR:") {
+		t.Fatalf("read must distinguish blocking conflicts by identifier namespace: %#v", conflicts)
 	}
 	command := investigations.ReviewDecisionCommand{
 		ReviewID:        reviewID,
@@ -330,6 +347,16 @@ func TestDecideReviewSelectCandidateLinksExistingEntity(t *testing.T) {
 	if staleCount != 1 || body == nil {
 		t.Fatalf("expected one successful decision and one stale request, got %d stale requests", staleCount)
 	}
+	var decisionJSON struct {
+		Review json.RawMessage `json:"review"`
+	}
+	if err := json.Unmarshal(body, &decisionJSON); err != nil {
+		t.Fatal(err)
+	}
+	persistedReview, err := store.ReadReview(ctx, uuid.MustParse(reviewID))
+	if err != nil || !bytes.Equal(persistedReview, decisionJSON.Review) {
+		t.Fatalf("review after POST differs from the current GET: %v", err)
+	}
 	var response struct {
 		ResolvedEntityID string `json:"resolved_entity_id"`
 		Review           struct {
@@ -351,8 +378,8 @@ func TestDecideReviewSelectCandidateLinksExistingEntity(t *testing.T) {
 	if len(response.Review.Candidates) != 1 || response.Review.Candidates[0].ID != candidateID {
 		t.Fatalf("response candidates = %#v, want the current candidate only", response.Review.Candidates)
 	}
-	if response.Review.SourceRecord.DisplayName != "candidate person" {
-		t.Fatalf("display name = %q, want normalized fallback", response.Review.SourceRecord.DisplayName)
+	if response.Review.SourceRecord.DisplayName != "Candidate Person" {
+		t.Fatalf("display name = %q, want the original source name", response.Review.SourceRecord.DisplayName)
 	}
 	var linkMethod, projectedName, originalValue string
 	if err := pool.QueryRow(ctx, `

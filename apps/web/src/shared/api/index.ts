@@ -14,13 +14,23 @@ export {
   listSources,
 } from './investigations'
 export { createUuid } from './uuid'
+export {
+  decideReview,
+  getReview,
+  listReviews,
+  reviewEvidenceUrl,
+} from './reviews'
 export type {
   CreateInvestigationRequest,
   InvestigationAccepted,
   InvestigationLimits,
   InvestigationStatus,
   InvestigationStatusSnapshot,
+  MatchReview,
   Problem,
+  ReviewDecisionRequest,
+  ReviewDecisionResult,
+  ReviewPage,
   SourceCatalog,
   SubjectInput,
 } from './types'

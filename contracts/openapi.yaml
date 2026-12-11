@@ -221,6 +221,8 @@ paths:
           $ref: "#/components/responses/ProblemResponse"
         "404":
           $ref: "#/components/responses/ProblemResponse"
+        "500":
+          $ref: "#/components/responses/ProblemResponse"
   /reviews/{review_id}:
     get:
       operationId: getReview
@@ -239,7 +241,11 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/MatchReview"
+        "400":
+          $ref: "#/components/responses/ProblemResponse"
         "404":
+          $ref: "#/components/responses/ProblemResponse"
+        "500":
           $ref: "#/components/responses/ProblemResponse"
   /reviews/{review_id}/decision:
     post:
@@ -1091,6 +1097,15 @@ components:
         raw_value: {}
         normalized_value: {}
         value: {}
+        display_value:
+          type: [string, "null"]
+          description: Текст исходного или доступного нормализованного значения без округления чисел клиентом
+        identifier_type:
+          type: [string, "null"]
+          description: Тип идентификатора из сохранённого атрибута
+        jurisdiction:
+          type: [string, "null"]
+          description: Юрисдикция из квалификатора исходного атрибута
         claim_id:
           type: string
           format: uuid

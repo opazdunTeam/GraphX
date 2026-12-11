@@ -1,0 +1,31 @@
+{
+  "id": "20000000-0000-4000-8000-000000000035",
+  "investigation_id": "10000000-0000-4000-8000-000000000035",
+  "source_record": {
+    "id": "40000000-0000-4000-8000-000000000035",
+    "source_code": "fixture",
+    "record_type": "person",
+    "display_name": "Алекс Примеров",
+    "external_id": "record-35",
+    "attributes": [
+      {
+        "predicate": "identifier",
+        "value": "12",
+        "raw_value": "0012",
+        "normalized_value": "12",
+        "display_value": "0012",
+        "identifier_type": "registry",
+        "jurisdiction": "GB",
+        "claim_id": "60000000-0000-4000-8000-000000000035",
+        "evidence_url": "/api/v1/claims/60000000-0000-4000-8000-000000000035/evidence"
+      }
+    ]
+  },
+  "status": "open",
+  "lock_version": 1,
+  "algorithm_version": "entity-resolution/4",
+  "candidates": [],
+  "decision": null,
+  "created_at": "2026-11-28T08:30:00Z",
+  "updated_at": "2026-11-28T08:30:00Z"
+}

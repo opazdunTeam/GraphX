@@ -328,21 +328,7 @@ func lockReviewForDecision(
 	err := tx.QueryRow(ctx, `
 		select review.source_record_id::text, job.investigation_id::text,
 			record.record_type, investigation.subject_type, job.purpose, source.code,
-			coalesce((
-				select coalesce(
-					case when length(btrim(claim.raw_value #>> '{}', $2)) > 0 then claim.raw_value #>> '{}' end,
-					claim.normalized_value #>> '{}'
-				)
-				from claims claim
-				where claim.subject_source_record_id = record.id
-					and claim.kind = 'attribute' and claim.predicate = 'name'
-					and coalesce(jsonb_typeof(claim.raw_value), 'null') in ('string', 'null')
-					and coalesce(jsonb_typeof(claim.normalized_value), 'null') in ('string', 'null')
-					and (length(btrim(claim.raw_value #>> '{}', $2)) > 0
-						or length(btrim(claim.normalized_value #>> '{}', $2)) > 0)
-				order by claim.id
-				limit 1
-			), record.raw_data->>'name', '') as display_name,
+			coalesce(`+reviewSourceNameSQL+`, '') as display_name,
 			review.status, investigation.status, review.candidate_set_version,
 			review.lock_version, review.algorithm_version
 		from match_reviews review
@@ -354,7 +340,7 @@ func lockReviewForDecision(
 		join investigations investigation on investigation.id = job.investigation_id
 		where review.id = $1
 		for update of review, investigation
-	`, reviewID, nameWhitespace).Scan(
+	`, reviewID, nameBlankCharacters).Scan(
 		&review.SourceRecordID, &review.InvestigationID, &review.RecordType, &review.SubjectType,
 		&review.JobPurpose, &review.SourceCode,
 		&review.DisplayName, &review.Status, &review.InvestigationStatus,
@@ -671,143 +657,12 @@ func buildReviewDecisionResponse(
 	reviewID, entityID string,
 	enrichmentScheduled bool,
 ) ([]byte, error) {
-	var body []byte
-	err := tx.QueryRow(ctx, `
-		with review_data as (
-			select review.*,
-				record.record_type,
-				record.external_id,
-				record.raw_data,
-				source.code as source_code,
-				coalesce((
-					select coalesce(
-						case when length(btrim(claim.raw_value #>> '{}', $4)) > 0 then claim.raw_value #>> '{}' end,
-						claim.normalized_value #>> '{}'
-					)
-					from claims claim
-					where claim.subject_source_record_id = record.id
-						and claim.kind = 'attribute' and claim.predicate = 'name'
-						and coalesce(jsonb_typeof(claim.raw_value), 'null') in ('string', 'null')
-						and coalesce(jsonb_typeof(claim.normalized_value), 'null') in ('string', 'null')
-						and (length(btrim(claim.raw_value #>> '{}', $4)) > 0
-							or length(btrim(claim.normalized_value #>> '{}', $4)) > 0)
-					order by claim.id
-					limit 1
-				), record.raw_data->>'name') as display_name,
-				job.investigation_id
-			from match_reviews review
-			join source_records record on record.id = review.source_record_id
-			join processing_runs run on run.id = record.processing_run_id
-			join source_job_results result on result.id = run.source_job_result_id
-			join source_jobs job on job.id = result.source_job_id
-			join sources source on source.id = job.source_id
-			where review.id = $1
-		),
-		candidate_data as (
-			select candidate.match_review_id,
-				jsonb_agg(
-					jsonb_build_object(
-						'id', candidate.id,
-						'entity', jsonb_build_object(
-							'id', entity.id,
-							'type', entity.entity_type,
-							'display_name', entity.display_name,
-							'status', entity.status
-						),
-						'score', candidate.score,
-						'recommendation', candidate.recommendation,
-						'features', coalesce((
-							select jsonb_agg(jsonb_build_object(
-								'code', feature.value->>'name',
-								'label', case feature.value->>'name'
-									when 'exact_identifier' then 'Совпадение идентификатора'
-									when 'exact_name' then 'Совпадение нормализованного имени'
-									when 'exact_full_name_and_date_of_birth' then 'Совпадение полного имени и даты рождения'
-									when 'trigram_name_similarity' then 'Похожее имя'
-									when 'weak_name_variant_similarity' then 'Похожий вариант имени'
-									else feature.value->>'name'
-								end,
-								'strength', coalesce(feature.value->>'strength', 'weak'),
-								'outcome', 'match',
-								'explanation', coalesce(feature.value->>'name', 'Признак совпадения')
-							) order by feature.ordinality)
-							from jsonb_array_elements(candidate.features) with ordinality feature(value, ordinality)
-						), '[]'::jsonb),
-						'conflicts', coalesce((
-							select jsonb_agg(jsonb_build_object(
-								'code', conflict.value,
-								'blocking', true,
-								'explanation', 'Блокирующее противоречие: ' || conflict.value
-							) order by conflict.ordinality)
-							from jsonb_array_elements_text(candidate.conflicts) with ordinality conflict(value, ordinality)
-						), '[]'::jsonb)
-					) order by candidate.candidate_rank, candidate.entity_id
-				) as candidates
-			from match_candidates candidate
-			join review_data review on review.id = candidate.match_review_id
-				and review.candidate_set_version = candidate.candidate_set_version
-			join entities entity on entity.id = candidate.entity_id
-			group by candidate.match_review_id
-		)
+	return queryReviewJSON(ctx, tx, `
 		select jsonb_build_object(
-			'review', jsonb_build_object(
-				'id', review.id,
-				'investigation_id', review.investigation_id,
-				'source_record', jsonb_build_object(
-					'id', review.source_record_id,
-					'source_code', review.source_code,
-					'record_type', review.record_type,
-					'display_name', review.display_name,
-					'external_id', review.external_id,
-					'attributes', coalesce((
-						select jsonb_agg(jsonb_build_object(
-							'predicate', claim.predicate,
-							'value', coalesce(claim.normalized_value, claim.raw_value),
-							'raw_value', claim.raw_value,
-							'normalized_value', claim.normalized_value,
-							'claim_id', claim.id,
-							'evidence_url', '/api/v1/claims/' || claim.id::text || '/evidence'
-						) order by claim.id)
-						from claims claim
-						where claim.subject_source_record_id = review.source_record_id
-							and claim.kind = 'attribute'
-					), '[]'::jsonb)
-				),
-				'status', review.status,
-				'lock_version', review.lock_version,
-				'algorithm_version', review.algorithm_version,
-				'candidates', coalesce(candidate_data.candidates, '[]'::jsonb),
-				'decision', (
-					select jsonb_build_object(
-						'id', decision.id,
-						'decision', decision.decision,
-						'candidate_id', decision.selected_candidate_id,
-						'entity_id', decision.resolved_entity_id,
-						'reason', decision.reason,
-						'created_at', decision.created_at
-					)
-					from match_decisions decision
-					where decision.match_review_id = review.id
-						and decision.decision <> 'revert'
-						and not exists (
-							select 1 from match_decisions child
-							where child.supersedes_decision_id = decision.id
-						)
-				),
-				'created_at', review.created_at,
-				'updated_at', coalesce(review.resolved_at, review.created_at)
-			),
-			'resolved_entity_id', $2::uuid,
-			'enrichment_scheduled', $3::boolean
+			'review', detail.review,
+			'resolved_entity_id', $3::uuid,
+			'enrichment_scheduled', $4::boolean
 		)
-		from review_data review
-		left join candidate_data on candidate_data.match_review_id = review.id
-	`, reviewID, entityID, enrichmentScheduled, nameWhitespace).Scan(&body)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, investigations.ErrReviewNotFound
-	}
-	if err != nil {
-		return nil, fmt.Errorf("build review decision response: %w", err)
-	}
-	return body, nil
+		from (`+reviewDetailSQL+`) as detail(review)
+	`, reviewID, nameBlankCharacters, entityID, enrichmentScheduled)
 }

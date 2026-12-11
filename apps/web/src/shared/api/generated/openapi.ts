@@ -527,6 +527,12 @@ export interface components {
             raw_value: unknown;
             normalized_value: unknown;
             value: unknown;
+            /** @description Текст исходного или доступного нормализованного значения без округления чисел клиентом */
+            display_value?: string | null;
+            /** @description Тип идентификатора из сохранённого атрибута */
+            identifier_type?: string | null;
+            /** @description Юрисдикция из квалификатора исходного атрибута */
+            jurisdiction?: string | null;
             /** Format: uuid */
             claim_id: string;
             /** Format: uri-reference */
@@ -1173,6 +1179,7 @@ export interface operations {
             };
             400: components["responses"]["ProblemResponse"];
             404: components["responses"]["ProblemResponse"];
+            500: components["responses"]["ProblemResponse"];
         };
     };
     getReview: {
@@ -1199,7 +1206,9 @@ export interface operations {
                     "application/json": components["schemas"]["MatchReview"];
                 };
             };
+            400: components["responses"]["ProblemResponse"];
             404: components["responses"]["ProblemResponse"];
+            500: components["responses"]["ProblemResponse"];
         };
     };
     decideReview: {

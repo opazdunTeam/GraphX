@@ -70,6 +70,7 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("initialize investigation creator: %w", err)
 	}
+	reviewStore := postgres.NewStore(pool).WithEnrichmentFactory(outboxFactory)
 	handler := handlers.New(
 		pool,
 		cfg.Postgres.HealthTimeout,
@@ -80,7 +81,7 @@ func run() error {
 		artifactReader,
 		investigationCreator,
 	).WithArtifactTimeouts(cfg.ObjectStore.ReadTimeout, cfg.HTTP.WriteTimeout).
-		WithReviewDecisions(postgres.NewStore(pool).WithEnrichmentFactory(outboxFactory))
+		WithReviewDecisions(reviewStore).WithReviews(reviewStore)
 	server := router.NewServer(cfg, logger, handler)
 
 	errCh := make(chan error, 1)
