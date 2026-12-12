@@ -154,7 +154,7 @@ const statusLabel = computed(() => {
       @retry="refresh"
     />
     <template v-if="snapshot">
-      <div v-if="resolvedEntityId || reviewAction" class="state-actions">
+      <div class="state-actions">
         <RouterLink
           v-if="resolvedEntityId"
           class="primary-action"
@@ -164,6 +164,7 @@ const statusLabel = computed(() => {
               id: investigationId,
               entityId: resolvedEntityId,
             },
+            query: route.query,
             state: { resolvedEntityId },
           }"
         >
@@ -178,6 +179,17 @@ const statusLabel = computed(() => {
           }"
         >
           {{ reviewAction }}
+        </RouterLink>
+        <RouterLink
+          class="secondary-action"
+          :to="{
+            name: 'investigation-graph',
+            params: { id: investigationId },
+            query: route.query,
+            state: resolvedEntityId ? { resolvedEntityId } : undefined,
+          }"
+        >
+          Граф
         </RouterLink>
       </div>
       <div class="status-overview">

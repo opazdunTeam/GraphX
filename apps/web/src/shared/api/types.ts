@@ -45,6 +45,18 @@ export type ReviewDecisionRequest =
   components['schemas']['ReviewDecisionRequest']
 export type ReviewDecisionResult = components['schemas']['ReviewDecisionResult']
 export type EntityDetails = components['schemas']['EntityDetails']
+// The generator emits the anyOf support clauses as alternatives to the required fields.
+type DerivedGraphEdge = Extract<
+  components['schemas']['DerivedGraphEdge'],
+  { key: string }
+>
+export type InvestigationGraph = Omit<
+  components['schemas']['InvestigationGraph'],
+  'derived_edges'
+> & {
+  derived_edges: DerivedGraphEdge[]
+}
+export type RelationshipDetails = components['schemas']['RelationshipDetails']
 export type ClaimEvidence = components['schemas']['ClaimEvidence']
 export type InvestigationSourceRecordPage =
   components['schemas']['InvestigationSourceRecordPage']

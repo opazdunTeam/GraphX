@@ -1,6 +1,7 @@
 import { createRouter, createWebHistory } from 'vue-router'
 
 import EntityPage from '@/pages/entity/EntityPage.vue'
+import InvestigationGraphPage from '@/pages/graph/InvestigationGraphPage.vue'
 import HomePage from '@/pages/home/HomePage.vue'
 import InvestigationStatusPage from '@/pages/investigation/InvestigationStatusPage.vue'
 import ReviewDetailPage from '@/pages/reviews/ReviewDetailPage.vue'
@@ -23,6 +24,11 @@ export const router = createRouter({
       path: '/investigations/:id/reviews',
       name: 'investigation-reviews',
       component: ReviewListPage,
+    },
+    {
+      path: '/investigations/:id/graph',
+      name: 'investigation-graph',
+      component: InvestigationGraphPage,
     },
     {
       path: '/investigations/:id/entities/:entityId',

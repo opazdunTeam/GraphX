@@ -2,7 +2,7 @@
 import { computed } from 'vue'
 import { RouterLink, useRoute, useRouter } from 'vue-router'
 
-import type { EntityDetails } from '@/shared/api'
+import { hasEvidenceLink, isUuid, type EntityDetails } from '@/shared/api'
 import { ErrorState, EvidenceView, LoadingState } from '@/shared/ui'
 
 import { useEntity } from './useEntity'
@@ -12,6 +12,12 @@ const { options } = useRouter()
 const entityId = computed(() => String(route.params.entityId))
 const investigationId = computed(() => String(route.params.id))
 const { entity, loading, error, reload } = useEntity(entityId)
+
+function investigationState() {
+  const resolvedEntityId = options.history.state.resolvedEntityId
+  return isUuid(resolvedEntityId) ? { resolvedEntityId } : undefined
+}
+
 const sourceNames = computed(
   () =>
     entity.value?.attributes.filter(({ predicate }) => predicate === 'name') ??
@@ -22,6 +28,46 @@ const otherAttributes = computed(
     entity.value?.attributes.filter(({ predicate }) => predicate !== 'name') ??
     [],
 )
+const graphEvidence = computed(() => {
+  const current = entity.value
+  const snapshot = options.history.state.graphNodeEvidence
+  if (
+    !current ||
+    !snapshot ||
+    typeof snapshot !== 'object' ||
+    Array.isArray(snapshot) ||
+    snapshot.entityId !== current.id ||
+    snapshot.investigationId !== investigationId.value ||
+    !Array.isArray(snapshot.claims)
+  )
+    return []
+
+  const shown = new Set(
+    [...current.names, ...current.identifiers, ...current.attributes].map(
+      ({ claim_id }) => claim_id,
+    ),
+  )
+  return snapshot.claims.flatMap((claim) => {
+    if (
+      !claim ||
+      typeof claim !== 'object' ||
+      Array.isArray(claim) ||
+      typeof claim.claim_id !== 'string' ||
+      typeof claim.evidence_url !== 'string' ||
+      typeof claim.source_code !== 'string' ||
+      shown.has(claim.claim_id) ||
+      !hasEvidenceLink(claim.claim_id, claim.evidence_url)
+    )
+      return []
+    return [
+      {
+        id: claim.claim_id,
+        url: claim.evidence_url,
+        source: claim.source_code,
+      },
+    ]
+  })
+})
 
 const attributeLabels: ReadonlyMap<string, string> = new Map([
   ['jurisdiction', 'Юрисдикция'],
@@ -64,19 +110,34 @@ function displayDate(
           {{ entity?.display_name ?? 'Карточка сущности' }}
         </h1>
       </div>
-      <RouterLink
-        class="secondary-action"
-        :to="{
-          name: 'investigation-status',
-          params: { id: investigationId },
-          state:
-            options.history.state.resolvedEntityId === entityId
-              ? { resolvedEntityId: entityId }
-              : undefined,
-        }"
-      >
-        К статусу расследования
-      </RouterLink>
+      <nav class="state-actions" aria-label="Расследование">
+        <RouterLink
+          class="secondary-action"
+          :to="{
+            name: 'investigation-graph',
+            params: { id: investigationId },
+            query: {
+              ...route.query,
+              selected: route.query.selected ?? `node:${entityId}`,
+              entity: entityId,
+            },
+            state: investigationState(),
+          }"
+        >
+          Граф
+        </RouterLink>
+        <RouterLink
+          class="secondary-action"
+          :to="{
+            name: 'investigation-status',
+            params: { id: investigationId },
+            query: route.query,
+            state: investigationState(),
+          }"
+        >
+          К статусу расследования
+        </RouterLink>
+      </nav>
     </header>
     <LoadingState v-if="loading" label="Загружаем карточку сущности…" />
     <ErrorState
@@ -87,6 +148,19 @@ function displayDate(
       @retry="reload"
     />
     <template v-if="entity">
+      <section
+        v-if="graphEvidence.length"
+        class="panel entity-section"
+        aria-labelledby="graph-node-evidence"
+      >
+        <h2 id="graph-node-evidence">Доказательства узла графа</h2>
+        <ul class="entity-values">
+          <li v-for="claim in graphEvidence" :key="claim.id">
+            <p>Источник: {{ claim.source }}</p>
+            <EvidenceView :claim-id="claim.id" :evidence-url="claim.url" />
+          </li>
+        </ul>
+      </section>
       <section class="panel entity-section" aria-labelledby="entity-names">
         <h2 id="entity-names">Имена и варианты из источников</h2>
         <p v-if="!entity.names.length && !sourceNames.length">
