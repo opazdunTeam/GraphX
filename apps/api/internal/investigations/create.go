@@ -125,6 +125,23 @@ func (c *Creator) Create(ctx context.Context, command CreateCommand) (Accepted, 
 		return Accepted{}, err
 	}
 
+	if normalizedSubject.Type != "organization" {
+		compatible := make([]Source, 0, len(sources))
+		for _, source := range sources {
+			if source.Code != KASESourceCode {
+				compatible = append(compatible, source)
+				continue
+			}
+			if len(command.Limits.Sources) > 0 {
+				return Accepted{}, &SourceSelectionError{Unsupported: []string{source.Code}}
+			}
+		}
+		if len(compatible) == 0 {
+			return Accepted{}, &SourceSelectionError{Unsupported: []string{KASESourceCode}}
+		}
+		sources = compatible
+	}
+
 	command.Subject.Type = normalizedSubject.Type
 	command.Subject.Identifiers = normalizedSubject.Identifiers
 	investigationID, err := uuid.NewRandom()
@@ -213,12 +230,13 @@ func normalizedRawSubject(raw []byte) []byte {
 }
 
 type SourceSelectionError struct {
-	Unknown  []string
-	Disabled []string
+	Unknown     []string
+	Disabled    []string
+	Unsupported []string
 }
 
 func (e *SourceSelectionError) Error() string {
-	return "selected sources are unknown or disabled"
+	return "selected sources are unavailable for the investigation"
 }
 
 type IdempotencyConflictError struct {

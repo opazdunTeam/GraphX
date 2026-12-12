@@ -166,8 +166,11 @@ services:
       S3_REQUIRE_VERSIONING: "true"
       SOURCE_ICIJ_ENABLED: "true"
       ICIJ_SNAPSHOT_DIRECTORY: /var/lib/graphx/icij
+      SOURCE_KASE_ENABLED: ${SOURCE_KASE_ENABLED:-false}
+      KASE_DOCUMENT_DIRECTORY: /var/lib/graphx/kase
     volumes:
       - icij:/var/lib/graphx/icij:ro
+      - ./.data/kase:/var/lib/graphx/kase:ro
       - worker-replay:/var/lib/graphx/worker-replay
     depends_on:
       icij-snapshot:

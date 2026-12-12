@@ -22,6 +22,7 @@ from graphx_workers.runtime.terminal import TerminalMessageFactory
 from graphx_workers.sources.fixture import FixtureAdapter
 from graphx_workers.sources.icij.adapter import ICIJAdapter
 from graphx_workers.sources.icij.snapshot import SnapshotStore
+from graphx_workers.sources.kase.adapter import KASEAdapter
 
 
 def build_parser(kind: WorkerKind) -> argparse.ArgumentParser:
@@ -99,6 +100,9 @@ async def run_source_worker(
         if settings.source_icij_enabled:
             snapshots = SnapshotStore(settings.icij_snapshot_directory, settings.artifact_max_bytes)
             registrations += (AdapterRegistration(adapter=ICIJAdapter(snapshots)),)
+        if settings.source_kase_enabled:
+            kase = KASEAdapter(settings.kase_document_directory, settings.artifact_max_bytes)
+            registrations += (AdapterRegistration(adapter=kase),)
     processor = SourceCommandProcessor(
         registry,
         TerminalMessageFactory(registry),

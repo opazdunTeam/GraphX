@@ -44,6 +44,8 @@ class WorkerSettings(BaseSettings):
     playwright_enabled: bool = False
     source_icij_enabled: bool = False
     icij_snapshot_directory: Path = Path(".data/icij")
+    source_kase_enabled: bool = False
+    kase_document_directory: Path = Path(".data/kase")
 
     rabbitmq_url: str | None = None
     rabbitmq_prefetch_source: PositiveInt = 4
@@ -238,6 +240,8 @@ class WorkerSettings(BaseSettings):
             )
         if self.source_icij_enabled and "application/zip" not in allowed_media_types:
             raise ValueError("ARTIFACT_ALLOWED_MEDIA_TYPES must include application/zip for ICIJ")
+        if self.source_kase_enabled and "application/pdf" not in allowed_media_types:
+            raise ValueError("ARTIFACT_ALLOWED_MEDIA_TYPES must include application/pdf for KASE")
 
     def allowed_artifact_media_types(self) -> frozenset[str]:
         return frozenset(

@@ -34,6 +34,7 @@ from aio_pika.abc import (
     AbstractQueue,
 )
 from botocore.config import Config  # type: ignore[import-untyped]
+from kase_fixture import write_kase_fixture
 
 from graphx_workers.config import WorkerKind, WorkerSettings
 from graphx_workers.runtime.application import run_source_worker
@@ -49,6 +50,7 @@ from graphx_workers.sdk import AdapterContext, CollectRequest, CollectResult
 from graphx_workers.sources.fixture import FixtureAdapter
 from graphx_workers.sources.fixture.client import FixtureCase, FixtureClient, FixtureResponse
 from graphx_workers.sources.icij.snapshot import ARCHIVE_URL, CSV_NAME, SnapshotStore
+from graphx_workers.sources.kase.adapter import ANNUAL, NOTICE
 
 ROOT = Path(__file__).resolve().parents[2]
 API = ROOT / "apps/api"
@@ -580,7 +582,14 @@ def check_lineage(command: dict[str, Any], result: dict[str, Any], investigation
     return str(UUID(command["payload"]["job_id"]))
 
 
-async def check_slice(stack: Stack, browser: str, *, include_icij: bool) -> None:
+async def check_slice(
+    stack: Stack,
+    browser: str,
+    *,
+    include_icij: bool,
+    kase_documents: Path | None = None,
+    synthetic_kase: bool = False,
+) -> None:
     async with await aio_pika.connect(stack.env["RABBITMQ_URL"], timeout=10) as connection:
         channel = await connection.channel(publisher_confirms=True, on_return_raises=True)
         commands = await channel.declare_exchange(COMMANDS_EXCHANGE, "topic", durable=True)
@@ -593,7 +602,15 @@ async def check_slice(stack: Stack, browser: str, *, include_icij: bool) -> None
 
         stack.start_process("consumer")
         await wait_for_broker_consumer(connection, "core.events.q")
-        stack.start_process("worker")
+        if kase_documents is not None:
+            assert stack.sql("select mode, enabled from sources where code = 'kase';") == "file|f"
+            stack.sql("update sources set enabled = true where code = 'kase';")
+            stack.env.update(
+                SOURCE_KASE_ENABLED="true", KASE_DOCUMENT_DIRECTORY=str(kase_documents)
+            )
+            if not synthetic_kase:
+                stack.env["SOURCE_RESULT_INLINE_MAX_BYTES"] = "65536"
+        stack.start_process("worker", production_worker=kase_documents is not None)
         await wait_for_broker_consumer(connection, "source.collect.q")
         stack.start_process("publisher")
         wait_for(
@@ -606,6 +623,12 @@ async def check_slice(stack: Stack, browser: str, *, include_icij: bool) -> None
                 or None
             ),
         )
+
+        if kase_documents is not None:
+            await check_kase(
+                stack, browser, command_tap, result_tap, kase_documents, synthetic_kase
+            )
+            return
 
         print("success: browser → outbox → worker → ingestion → evidence", flush=True)
         investigation = await asyncio.to_thread(stack.browser, browser, "success")
@@ -813,6 +836,127 @@ async def check_slice(stack: Stack, browser: str, *, include_icij: bool) -> None
                 events,
                 await channel.get_queue("core.events.dlq", ensure=True),
             )
+
+
+async def check_kase(
+    stack: Stack,
+    browser: str,
+    commands: AbstractQueue,
+    results: AbstractQueue,
+    directory: Path,
+    synthetic: bool,
+) -> None:
+    print("KASE: organization form, discovery, decision, enrichment and PDF evidence", flush=True)
+    with_error = {
+        "subject": {"type": "person", "name": "KZAP"},
+        "limits": {"sources": ["kase"]},
+    }
+    try:
+        stack.http("/api/v1/investigations", data=with_error, expected_status=202)
+    except HTTPError as error:
+        with error:
+            assert error.code == 400
+            assert json_object(error.read())["code"] == "SOURCE_NOT_AVAILABLE"
+    else:
+        raise AssertionError("KASE accepted a person investigation")
+    investigation = await asyncio.to_thread(stack.browser, browser, "kase")
+    _, discovery = await receive(commands)
+    _, result = await receive(results)
+    discovery_job = check_lineage(discovery, result, investigation)
+    assert discovery["payload"]["purpose"] == "subject_discovery"
+    assert discovery["payload"]["source"] == "kase"
+    assert discovery["payload"]["query"]["type"] == "organization"
+    assert result["type"] == COMPLETED_ROUTING_KEY, result["payload"].get("error", {}).get("code")
+    assert result["payload"]["outcome"] == "succeeded"
+    assert bool(result["payload"]["manifest"]) == synthetic
+    stack.committed(result, applied=True, status="succeeded")
+    assert stack.counts(discovery_job)["records"] == 1
+    review = await asyncio.to_thread(stack.review, investigation)
+    entity_id = await asyncio.to_thread(stack.seed_candidate, investigation)
+    _, enrichment = await receive(commands)
+    _, result = await receive(results)
+    job = check_lineage(enrichment, result, investigation)
+    assert enrichment["payload"]["purpose"] == "enrichment"
+    assert enrichment["payload"]["source"] == "kase"
+    assert enrichment["payload"]["query"] == discovery["payload"]["query"]
+    assert enrichment["causation_id"] == enrichment["root_command_id"]
+    assert result["type"] == COMPLETED_ROUTING_KEY, result["payload"].get("error", {}).get("code")
+    assert result["payload"]["outcome"] == "succeeded"
+    assert bool(result["payload"]["manifest"]) == synthetic
+    stack.committed(result, applied=True, status="succeeded")
+    _, resolution = stack.http(f"/api/v1/reviews/{UUID(review['id'])}")
+    assert json_object(resolution)["decision"]["entity_id"] == entity_id
+
+    rows = json.loads(
+        stack.sql(f"""
+        select json_agg(json_build_object(
+            'id', claim.id, 'predicate', claim.predicate, 'kind', claim.kind,
+            'basis', claim.temporal_basis, 'event_date', claim.qualifiers ->> 'event_date',
+            'from', claim.valid_from, 'to', claim.valid_to,
+            'from_precision', claim.valid_from_precision, 'to_precision', claim.valid_to_precision,
+            'snapshot_date', (claim.snapshot_at at time zone 'UTC')::date,
+            'object_type', target.record_type
+        ))
+        from source_job_results result
+        join processing_runs run on run.source_job_result_id = result.id
+        join source_records record on record.processing_run_id = run.id
+        join claims claim on claim.subject_source_record_id = record.id
+        left join source_records target on target.id = claim.object_source_record_id
+        where result.source_job_id = '{job}' and claim.predicate <> 'name';
+    """)
+    )
+    expected = {
+        "role_termination": ("event", "explicit", "2024-04-03", None, "organization", NOTICE),
+        "expected_organization_role": ("attribute", "unknown", None, None, None, NOTICE),
+        "organization_role": (
+            "relationship",
+            "snapshot",
+            None,
+            "2021-12-31",
+            "organization",
+            ANNUAL,
+        ),
+    }
+    if synthetic:
+        expected["role_appointment"] = (
+            "event",
+            "explicit",
+            "2024-04-04",
+            None,
+            "organization",
+            NOTICE,
+        )
+    assert len(rows) == len(expected)
+    for row in rows:
+        kind, basis, event_date, snapshot_date, object_type, document = expected.pop(
+            row["predicate"]
+        )
+        assert (
+            row["kind"],
+            row["basis"],
+            row["event_date"],
+            row["snapshot_date"],
+            row["object_type"],
+        ) == (kind, basis, event_date, snapshot_date, object_type)
+        assert row["from"] is row["to"] is None
+        assert row["from_precision"] == row["to_precision"] == "unknown"
+        _, body = stack.http(f"/api/v1/claims/{UUID(row['id'])}/evidence")
+        evidence = json_object(body)
+        locator = evidence["evidence_locator"]
+        assert locator["page_number"] == document.page and locator["fragment"]
+        artifact = evidence["artifact"]
+        assert artifact["kind"] == "document" and artifact["source_uri"] == document.uri
+        if document is NOTICE:
+            assert datetime.fromisoformat(artifact["published_at"]) == NOTICE.published_at
+        else:
+            assert artifact.get("published_at") is None
+        stack.download(
+            artifact["content_url"],
+            (directory / document.filename).read_bytes(),
+            artifact,
+            "application/pdf",
+        )
+    assert not expected
 
 
 async def check_icij(
@@ -1087,15 +1231,34 @@ def main() -> None:
     parser.add_argument(
         "--icij", action="store_true", help="also run the offline ICIJ vertical slice"
     )
+    parser.add_argument("--kase", action="store_true", help="run the KASE vertical slice")
+    parser.add_argument("--kase-documents", type=Path, help="directory with the public KZAP PDFs")
     args = parser.parse_args()
+    if (args.kase_documents and not args.kase) or (args.kase and args.icij):
+        parser.error("--kase-documents requires --kase, and --kase runs separately from --icij")
     browser = shutil.which(args.browser)
     if browser is None:
         parser.error("the Chromium executable was not found")
     with TemporaryDirectory(prefix="graphx-fixture-e2e-") as temporary, ExitStack() as cleanup:
         stack = Stack(Path(temporary), cleanup)
         try:
+            kase_documents = None
+            synthetic_kase = args.kase and args.kase_documents is None
+            if synthetic_kase:
+                kase_documents = stack.directory / "kase"
+                write_kase_fixture(kase_documents)
+            elif args.kase_documents is not None:
+                kase_documents = args.kase_documents.resolve()
             stack.start()
-            asyncio.run(check_slice(stack, browser, include_icij=args.icij))
+            asyncio.run(
+                check_slice(
+                    stack,
+                    browser,
+                    include_icij=args.icij,
+                    kase_documents=kase_documents,
+                    synthetic_kase=synthetic_kase,
+                )
+            )
         except Exception:
             for path in sorted(stack.directory.glob("*.log")):
                 print(f"{path.name} (last 20 lines)", file=sys.stderr)

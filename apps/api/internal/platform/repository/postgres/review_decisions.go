@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"strings"
 	"time"
 
@@ -506,11 +507,13 @@ func (s *Store) scheduleEnrichment(
 	if originalSubject.Type != "" && originalSubject.Type != entityType {
 		return false, errors.New("investigation subject type does not match resolved entity")
 	}
-	subject := investigations.Subject{
+	originalQuery := investigations.Subject{
 		Type:        entityType,
 		Name:        originalName,
 		Identifiers: originalSubject.Identifiers,
 	}
+	subject := originalQuery
+	subject.Identifiers = maps.Clone(originalQuery.Identifiers)
 	var resolvedName string
 	err := tx.QueryRow(ctx, `
 		select raw_name
@@ -603,6 +606,10 @@ func (s *Store) scheduleEnrichment(
 
 	now := time.Now().UTC()
 	for _, source := range sources {
+		query := subject
+		if source.code == investigations.KASESourceCode && review.SourceCode == source.code {
+			query = originalQuery
+		}
 		jobID, outboxID := uuid.NewString(), uuid.NewString()
 		message, err := s.enrichmentFactory.PrepareEnrichment(investigations.EnrichmentCommand{
 			InvestigationID: review.InvestigationID,
@@ -611,7 +618,7 @@ func (s *Store) scheduleEnrichment(
 			RootCommandID:   decisionID,
 			CausationID:     decisionID,
 			SourceCode:      source.code,
-			Subject:         subject,
+			Subject:         query,
 			Limits: investigations.Limits{
 				EntityLimit: limits.EntityLimit,
 			},

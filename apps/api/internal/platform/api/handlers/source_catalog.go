@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/opazdunTeam/GraphX/apps/api/internal/investigations"
 	"github.com/opazdunTeam/GraphX/apps/api/internal/platform/api/generated"
 	"github.com/opazdunTeam/GraphX/apps/api/internal/platform/api/utils"
 )
@@ -22,10 +23,16 @@ func (h *Handler) ListSources(c *gin.Context, _ generated.ListSourcesParams) {
 
 	items := make([]generated.SourceCatalogItem, 0, len(sources))
 	for _, source := range sources {
+		types := []generated.EntityType{generated.EntityTypePerson}
+		roles := []generated.SourceCatalogItemRoles{generated.SourceCatalogItemRolesDiscovery}
+		if source.Code == investigations.KASESourceCode {
+			types = []generated.EntityType{generated.EntityTypeOrganization}
+			roles = append(roles, generated.SourceCatalogItemRolesEnrichment)
+		}
 		items = append(items, generated.SourceCatalogItem{
 			Code: source.Code, Name: source.Name, Mode: generated.SourceCatalogItemMode(source.Mode), Enabled: source.Enabled,
-			EntityTypes: []generated.EntityType{generated.EntityTypePerson},
-			Roles:       []generated.SourceCatalogItemRoles{generated.SourceCatalogItemRolesDiscovery},
+			EntityTypes: types,
+			Roles:       roles,
 			Health:      generated.SourceHealth{State: generated.SourceHealthStateUnknown},
 		})
 	}

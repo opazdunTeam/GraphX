@@ -53,6 +53,8 @@ def test_source_adapters_depend_only_on_public_sdk_and_their_own_package() -> No
             for module in modules:
                 if module.split(".", maxsplit=1)[0] in sys.stdlib_module_names:
                     continue
+                if relative.as_posix() == "kase/pdf_page.py" and module == "pypdf":
+                    continue
                 if (
                     module == "graphx_workers.sdk"
                     or module == own_package

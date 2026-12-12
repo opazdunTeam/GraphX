@@ -60,4 +60,18 @@ func TestListSourcesUsesRegisteredCatalog(t *testing.T) {
 	if icij.Code != "icij" || icij.Name != "ICIJ Offshore Leaks" || icij.Mode != "bulk" || icij.Enabled {
 		t.Fatalf("unexpected ICIJ catalog entry: %#v", icij)
 	}
+	kaseIndex := slices.IndexFunc(catalog.Items, func(item generated.SourceCatalogItem) bool {
+		return item.Code == "kase"
+	})
+	if kaseIndex <= icijIndex {
+		t.Fatalf("unexpected KASE position: %#v", catalog.Items)
+	}
+	kase := catalog.Items[kaseIndex]
+	if kase.Name != "KASE" || kase.Mode != "file" || kase.Enabled ||
+		!slices.Equal(kase.EntityTypes, []generated.EntityType{generated.EntityTypeOrganization}) ||
+		!slices.Equal(kase.Roles, []generated.SourceCatalogItemRoles{
+			generated.SourceCatalogItemRolesDiscovery, generated.SourceCatalogItemRolesEnrichment,
+		}) {
+		t.Fatalf("unexpected KASE catalog entry: %#v", kase)
+	}
 }

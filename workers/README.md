@@ -199,3 +199,38 @@ docker build -f workers/Dockerfile .
 Production image устанавливает runtime и все транзитивные зависимости через `uv sync --locked --no-dev` из committed `uv.lock`. `tools/integrationtest.py` поднимает изолированные RabbitMQ и MinIO, собирает этот image, проводит через контейнер реальный command→manifest-result flow, проверяет stored original, manifest schema/semantics и exact duplicate replay, а затем проверяет confirm/ACK, broker NACK, физический разрыв AMQP-соединения до confirm, concurrency, graceful shutdown, immutable streaming upload/download, concurrent retry, conflict, recovery и обязательное versioning. После проверки контейнеры, сеть и volume удаляются. Обычный `pytest` пропускает infrastructure-тесты без `RABBITMQ_TEST_URL` и `MINIO_TEST_URL`.
 
 См. [контракт адаптера](../docs/10-source-adapters.md) и [сообщения RabbitMQ](../docs/09-messaging.md).
+## Публичные документы KASE
+
+Локальный сценарий поддерживает эмитента KZAP. В форме выберите «Организация», введите
+`KZAP`, `Казатомпром` или `Kazatomprom` и отметьте KASE. API также принимает
+идентификатор `ticker=KZAP`. Первичный поиск возвращает организацию из раскрытия.
+После подтверждения результата KASE планировщик ставит отдельную задачу enrichment
+с исходным запросом discovery.
+
+1. Поместите [раскрытие от 8 апреля 2024 года](https://kase.kz/files/emitters/KZAP/kzap_relizs_080424_36.pdf)
+   под именем `kzap_relizs_080424_36.pdf` и [годовой отчёт за 2021 год](https://kase.kz/files/emitters/KZAP/kzapp_2021_eng.pdf)
+   под именем `kzapp_2021_eng.pdf` в `.data/kase` в корне репозитория.
+   Для запуска worker вне Compose укажите абсолютный `KASE_DOCUMENT_DIRECTORY`.
+2. Установите `SOURCE_KASE_ENABLED=true` и выполните `docker compose up -d --build` в корне репозитория.
+   Compose монтирует каталог только для чтения. После миграций включите запись в
+   локальной БД командой `docker compose exec postgres psql -U graphx -d graphx -c "UPDATE sources SET enabled = true WHERE code = 'kase'"`.
+3. Сохраните решение по найденной организации. В результате enrichment появятся claims
+   о прекращении полномочий, ожидаемом назначении и роли председателя на дату снимка.
+   Доказательство содержит оригинал PDF, физический номер страницы и фрагмент с
+   нормализованными пробелами. Получение артефакта датируется при его приёме worker.
+
+Раскрытие даёт дату публикации по [карточке KASE](https://kase.kz/en/information/news/show/1518706/)
+и отдельную дату прекращения полномочий в `qualifiers.event_date`. Подтверждённое назначение
+поддерживается в том же формате раскрытия. Прогноз хранится как атрибут с `status=expected`.
+Снимок в разделе 4.5.2 отчёта хранит дату в `snapshot_at` с якорем 00:00 UTC.
+У событий, прогноза и снимка границы интервала остаются неизвестными.
+
+Адаптер читает только два подготовленных PDF с текстовым слоем. Каждый документ ограничен
+16 МиБ и настройкой `ARTIFACT_MAX_BYTES`. Извлечение страницы выполняется в отдельном
+процессе в пределах дедлайна job. Парсер ограничивает декодирование и обход структуры PDF.
+В Linux процессу выделяется до 256 МиБ адресного пространства. Если файл отсутствует,
+worker сообщает `SOURCE_UNAVAILABLE`.
+Подписной [KASE Corporate Events](https://kase.kz/en/information/corporate-events) требует
+договора с биржей. Публичная [спецификация IRIS API](https://kase.kz/uploads/iris_api_v2_24_00_eng_dc5af7c4f4.pdf)
+описывает доступ через очереди и учётную запись. Доступный метод и условия получения
+сведений о составе правления для GraphX не подтверждены.

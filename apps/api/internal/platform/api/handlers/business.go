@@ -311,6 +311,8 @@ func (h *Handler) CreateInvestigation(
 				detail = "Unknown source codes: " + strings.Join(sourceSelection.Unknown, ", ") + "."
 			} else if len(sourceSelection.Disabled) > 0 {
 				detail = "Disabled source codes: " + strings.Join(sourceSelection.Disabled, ", ") + "."
+			} else if len(sourceSelection.Unsupported) > 0 {
+				detail = "Source codes unavailable for the subject type: " + strings.Join(sourceSelection.Unsupported, ", ") + "."
 			}
 			utils.WriteProblem(
 				c,

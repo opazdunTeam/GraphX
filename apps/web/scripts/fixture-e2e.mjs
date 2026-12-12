@@ -122,6 +122,27 @@ async function inspectBrowser(browser, origin, portFile) {
       return await verifyEntityFlow(evaluate, downloads)
     }
     if (scenario === 'icij-decision') return await verifyIcijDecision(evaluate)
+    if (scenario === 'kase') {
+      await waitFor('person sources', () =>
+        evaluate(() => !!document.querySelector('input[value="fixture"]')),
+      )
+      assert.equal(
+        await evaluate(() => !!document.querySelector('input[value="kase"]')),
+        false,
+      )
+      await evaluate(() => {
+        const type = document.querySelector('.subject-fields select')
+        type.value = 'organization'
+        type.dispatchEvent(new Event('change', { bubbles: true }))
+      })
+      await submitInvestigation(evaluate, 'kase', 'KZAP')
+      return await waitFor('investigation status route', () =>
+        evaluate(
+          () =>
+            /^\/investigations\/([^/]+)\/status$/.exec(location.pathname)?.[1],
+        ),
+      )
+    }
     return await verifyPage(evaluate)
   } finally {
     await browserPage.send('Browser.close').catch(() => {})
