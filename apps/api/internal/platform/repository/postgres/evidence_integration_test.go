@@ -4,6 +4,7 @@ package postgres
 
 import (
 	"encoding/json"
+	"strconv"
 	"testing"
 
 	"github.com/google/uuid"
@@ -51,6 +52,16 @@ func TestEvidenceStoreReadsClaimProvenance(t *testing.T) {
 	claim.ValidFrom = &from
 	claim.ValidFromPrecision = "month"
 	claim.TemporalBasis = "explicit"
+	claim.Qualifiers["valid_to_raw"] = "по настоящее время"
+	conflictingEnds := []string{"2025-11-03", "2025-11-04"}
+	for index, end := range conflictingEnds {
+		conflicting := *claim
+		conflicting.ValidTo = &end
+		conflicting.ValidToPrecision = "day"
+		conflicting.Qualifiers = map[string]any{"valid_to_raw": end}
+		conflicting.EvidenceLocator = map[string]any{"csv_row": index + 3}
+		result.Claims = append(result.Claims, conflicting)
+	}
 	outcome, err := NewStore(pool).ApplySourceResult(ctx, ingestion.DefaultResultConsumerName, result)
 	if err != nil || !outcome.Applied {
 		t.Fatalf("ApplySourceResult() = %#v, error %v", outcome, err)
@@ -64,6 +75,7 @@ func TestEvidenceStoreReadsClaimProvenance(t *testing.T) {
 		join source_records object on object.id = c.object_source_record_id
 		join processing_runs pr on pr.id = sr.processing_run_id
 		where pr.source_job_result_id = $1 and object.local_ref = $2
+		  and c.evidence_locator ->> 'csv_row' = '2'
 	`, result.ID, objectRecord.LocalRef).Scan(&claimID, &objectID, &subjectRunID); err != nil {
 		t.Fatalf("read claim id: %v", err)
 	}
@@ -80,6 +92,8 @@ func TestEvidenceStoreReadsClaimProvenance(t *testing.T) {
 		snapshot.Claim.NormalizedValue != claim.NormalizedValue ||
 		snapshot.Claim.Temporal.ValidFrom == nil || snapshot.Claim.Temporal.ValidFrom.Format("2006-01-02") != from ||
 		snapshot.Claim.Temporal.ValidFromPrecision != "month" || snapshot.Claim.Temporal.TemporalBasis != "explicit" ||
+		snapshot.Claim.Temporal.ValidTo != nil || snapshot.Claim.Temporal.ValidToPrecision != "unknown" ||
+		snapshot.Claim.Temporal.SnapshotAt != nil || snapshot.Claim.Qualifiers["valid_to_raw"] != "по настоящее время" ||
 		snapshot.SourceRecord.SourceCode != "fixture" ||
 		snapshot.Processing.ID != subjectRunID ||
 		snapshot.Processing.AdapterVersion != result.AdapterVersion ||
@@ -94,6 +108,44 @@ func TestEvidenceStoreReadsClaimProvenance(t *testing.T) {
 		snapshot.Artifact.SHA256 != result.Artifacts[0].SHA256 ||
 		snapshot.Locator["csv_row"] != json.Number("2") {
 		t.Fatalf("incomplete claim evidence = %#v", snapshot)
+	}
+
+	rows, err := pool.Query(ctx, `
+		select id
+		from claims
+		where subject_source_record_id = $1 and object_source_record_id = $2
+		  and kind = 'relationship' and predicate = $3 and id <> $4
+		order by valid_to
+	`, snapshot.SourceRecord.ID, objectID, claim.Predicate, claimID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	for index, end := range conflictingEnds {
+		var id uuid.UUID
+		if !rows.Next() {
+			t.Fatalf("missing claim for %s: %v", end, rows.Err())
+		}
+		if err := rows.Scan(&id); err != nil {
+			t.Fatal(err)
+		}
+		conflict, err := store.ReadClaimEvidence(ctx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		span := conflict.Claim.Temporal
+		if span.ValidFrom == nil || span.ValidFrom.Format("2006-01-02") != from ||
+			span.ValidFromPrecision != "month" ||
+			span.ValidTo == nil || span.ValidTo.Format("2006-01-02") != end ||
+			span.ValidToPrecision != "day" || span.TemporalBasis != "explicit" ||
+			span.SnapshotAt != nil || conflict.Claim.Qualifiers["valid_to_raw"] != end ||
+			conflict.Locator["csv_row"] != json.Number(strconv.Itoa(index+3)) ||
+			conflict.Artifact.ID != snapshot.Artifact.ID {
+			t.Fatalf("incomplete evidence for %s: %#v", end, conflict)
+		}
+	}
+	if rows.Next() || rows.Err() != nil {
+		t.Fatalf("unexpected additional claims or query error: %v", rows.Err())
 	}
 
 	artifact, err := store.ReadArtifact(ctx, snapshot.Artifact.ID)

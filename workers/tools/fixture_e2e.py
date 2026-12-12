@@ -886,6 +886,7 @@ async def check_kase(
     stack.committed(result, applied=True, status="succeeded")
     _, resolution = stack.http(f"/api/v1/reviews/{UUID(review['id'])}")
     assert json_object(resolution)["decision"]["entity_id"] == entity_id
+    result_artifacts = {item["local_ref"]: item for item in result["payload"]["artifacts"]}
 
     rows = json.loads(
         stack.sql(f"""
@@ -894,11 +895,16 @@ async def check_kase(
             'basis', claim.temporal_basis, 'event_date', claim.qualifiers ->> 'event_date',
             'from', claim.valid_from, 'to', claim.valid_to,
             'from_precision', claim.valid_from_precision, 'to_precision', claim.valid_to_precision,
-            'snapshot_date', (claim.snapshot_at at time zone 'UTC')::date,
+            'snapshot_at', claim.snapshot_at, 'claim_created_at', claim.created_at,
+            'run_created_at', run.created_at,
+            'job_created_at', job.created_at, 'checked_at', statement_timestamp(),
+            'retrieved_at', artifact.retrieved_at,
             'object_type', target.record_type
         ))
         from source_job_results result
+        join source_jobs job on job.id = result.source_job_id
         join processing_runs run on run.source_job_result_id = result.id
+        join artifacts artifact on artifact.id = run.artifact_id
         join source_records record on record.processing_run_id = run.id
         join claims claim on claim.subject_source_record_id = record.id
         left join source_records target on target.id = claim.object_source_record_id
@@ -935,19 +941,46 @@ async def check_kase(
             row["kind"],
             row["basis"],
             row["event_date"],
-            row["snapshot_date"],
             row["object_type"],
-        ) == (kind, basis, event_date, snapshot_date, object_type)
+        ) == (kind, basis, event_date, object_type)
+        snapshot_at = f"{snapshot_date}T00:00:00Z" if snapshot_date else None
+        if snapshot_at is None:
+            assert row["snapshot_at"] is None
+        else:
+            assert datetime.fromisoformat(row["snapshot_at"]) == datetime.fromisoformat(snapshot_at)
         assert row["from"] is row["to"] is None
         assert row["from_precision"] == row["to_precision"] == "unknown"
         _, body = stack.http(f"/api/v1/claims/{UUID(row['id'])}/evidence")
         evidence = json_object(body)
+        claim = evidence["claim"]
+        assert claim["qualifiers"].get("event_date") == event_date
+        if row["predicate"] == "expected_organization_role":
+            assert claim["qualifiers"]["status"] == "expected"
+        temporal = claim["temporal"]
+        assert temporal == {
+            "valid_from": None,
+            "valid_to": None,
+            "valid_from_precision": "unknown",
+            "valid_to_precision": "unknown",
+            "temporal_basis": basis,
+            "snapshot_at": snapshot_at,
+        }
         locator = evidence["evidence_locator"]
         assert locator["page_number"] == document.page and locator["fragment"]
         artifact = evidence["artifact"]
         assert artifact["kind"] == "document" and artifact["source_uri"] == document.uri
+        retrieved_at = datetime.fromisoformat(artifact["retrieved_at"])
+        assert retrieved_at == datetime.fromisoformat(row["retrieved_at"])
+        assert retrieved_at == datetime.fromisoformat(
+            result_artifacts[document.ref]["retrieved_at"]
+        )
+        system_time = datetime.fromisoformat(row["claim_created_at"])
+        assert system_time == datetime.fromisoformat(row["run_created_at"])
+        assert datetime.fromisoformat(row["job_created_at"]) <= system_time
+        assert system_time <= datetime.fromisoformat(row["checked_at"])
         if document is NOTICE:
             assert datetime.fromisoformat(artifact["published_at"]) == NOTICE.published_at
+            assert NOTICE.published_at < retrieved_at
         else:
             assert artifact.get("published_at") is None
         stack.download(

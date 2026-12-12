@@ -238,7 +238,7 @@ func validateClaim(claim Claim) error {
 		to, _ := time.Parse(time.DateOnly, *claim.ValidTo)
 		latestTo := latestPossibleDate(to, claim.ValidToPrecision)
 		if !latestTo.After(from) {
-			return errors.New("valid_to cannot be later than valid_from")
+			return errors.New("latest possible valid_to must be later than earliest possible valid_from")
 		}
 	}
 	if claim.TemporalBasis == "unknown" &&

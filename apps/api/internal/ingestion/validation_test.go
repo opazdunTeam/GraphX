@@ -318,8 +318,8 @@ func TestClaimTemporalOrderUsesPrecisionRanges(t *testing.T) {
 			if test.valid && err != nil {
 				t.Fatalf("expected valid claim: %v", err)
 			}
-			if !test.valid && err == nil {
-				t.Fatal("expected invalid interval order")
+			if !test.valid && (err == nil || !strings.Contains(err.Error(), "valid_to must be later")) {
+				t.Fatalf("expected interval order error, got %v", err)
 			}
 		})
 	}

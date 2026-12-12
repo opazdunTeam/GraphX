@@ -547,7 +547,7 @@ def test_temporal_interval_order_uses_precision_ranges(
     if valid:
         Claim.model_validate(claim)
     else:
-        with pytest.raises(ValidationError, match="cannot be later"):
+        with pytest.raises(ValidationError, match="valid_to must be later"):
             Claim.model_validate(claim)
 
 

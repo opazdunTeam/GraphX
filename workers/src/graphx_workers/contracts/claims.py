@@ -130,7 +130,9 @@ class Claim(BaseModel):
         ):
             latest_valid_to = _latest_possible_date(self.valid_to, self.valid_to_precision)
             if latest_valid_to <= self.valid_from:
-                raise ValueError("valid_to cannot be later than valid_from")
+                raise ValueError(
+                    "latest possible valid_to must be later than earliest possible valid_from"
+                )
 
         if self.temporal_basis == "unknown" and any(
             value is not None for value in (self.valid_from, self.valid_to, self.snapshot_at)
