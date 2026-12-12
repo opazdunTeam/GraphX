@@ -822,11 +822,24 @@ export interface components {
             target: components["schemas"]["EntitySummary"];
             source_role: string | null;
             target_role: string | null;
-            /** @description Доля в процентах от 0 до 100, если источник её сообщает */
+            /**
+             * Format: double
+             * @description Приближённое число для вычислений, если источник сообщает долю
+             */
             share: number | null;
+            /** @description Точная десятичная доля в процентах от 0 до 100 для отображения */
+            share_exact: string | null;
             attributes: Record<string, never>;
             temporal: components["schemas"]["TemporalSpan"];
+            /** @description Страница актуальных подтверждений. Первая страница содержит хотя бы одно подтверждение */
             evidence: components["schemas"]["EvidenceSummary"][];
+            /**
+             * Format: uuid
+             * @description Первое актуальное подтверждение, из которого взяты роли, доля и временные поля
+             */
+            projection_claim_id: string;
+            /** Format: uuid */
+            next_cursor?: string | null;
         };
         InvestigationGraph: {
             /** Format: uuid */
@@ -838,6 +851,7 @@ export interface components {
             factual_edges: components["schemas"]["FactualGraphEdge"][];
             derived_edges: components["schemas"]["DerivedGraphEdge"][];
             hypotheses: components["schemas"]["HypothesisGraphEdge"][];
+            /** @description Расследование ещё не завершилось успешно, остались задания или проверки либо выдача ограничена параметрами запроса */
             incomplete: boolean;
             unavailable_sources: string[];
         };
@@ -845,6 +859,7 @@ export interface components {
             entity: components["schemas"]["EntitySummary"];
             root: boolean;
             depth: number;
+            evidence: components["schemas"]["EvidenceSummary"][];
         };
         FactualGraphEdge: {
             /** Format: uuid */
@@ -856,8 +871,13 @@ export interface components {
             type: string;
             source_role: string | null;
             target_role: string | null;
-            /** @description Доля в процентах от 0 до 100, если она относится к связи */
+            /**
+             * Format: double
+             * @description Приближённое число для вычислений, если источник сообщает долю
+             */
             share: number | null;
+            /** @description Точная десятичная доля в процентах от 0 до 100 для отображения */
+            share_exact: string | null;
             temporal: components["schemas"]["TemporalSpan"];
             evidence: components["schemas"]["EvidenceSummary"][];
         };
@@ -886,6 +906,9 @@ export interface components {
             /** Format: uuid */
             target_entity_id: string;
             type: string;
+            rule_code: string;
+            rule_version: string;
+            limitations: string[];
             explanation: string;
             supporting_claim_ids: string[];
             evidence: components["schemas"]["EvidenceSummary"][];
@@ -1537,6 +1560,10 @@ export interface operations {
     getInvestigationGraph: {
         parameters: {
             query?: {
+                /** @description Максимум узлов и максимум рёбер в каждом массиве */
+                limit?: number;
+                /** @description Максимальная глубина членства в расследовании */
+                depth?: number;
                 include_derived?: boolean;
                 include_hypotheses?: boolean;
             };
@@ -1563,6 +1590,7 @@ export interface operations {
             };
             400: components["responses"]["ProblemResponse"];
             404: components["responses"]["ProblemResponse"];
+            500: components["responses"]["ProblemResponse"];
         };
     };
     getInvestigationTimeline: {
@@ -1594,7 +1622,11 @@ export interface operations {
     };
     getRelationship: {
         parameters: {
-            query?: never;
+            query?: {
+                limit?: components["parameters"]["PageLimit"];
+                /** @description Указатель из next_cursor предыдущей страницы доказательств */
+                cursor?: string;
+            };
             header?: {
                 /** @description Диагностический идентификатор клиента. Если значение отсутствует или не проходит безопасную проверку, API создаёт новый идентификатор и возвращает его в одноимённом заголовке ответа. */
                 "X-Request-ID"?: components["parameters"]["RequestID"];
@@ -1616,7 +1648,9 @@ export interface operations {
                     "application/json": components["schemas"]["RelationshipDetails"];
                 };
             };
+            400: components["responses"]["ProblemResponse"];
             404: components["responses"]["ProblemResponse"];
+            500: components["responses"]["ProblemResponse"];
         };
     };
     getClaimEvidence: {

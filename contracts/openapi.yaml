@@ -486,6 +486,22 @@ paths:
       parameters:
         - $ref: "#/components/parameters/InvestigationID"
         - $ref: "#/components/parameters/RequestID"
+        - name: limit
+          in: query
+          description: Максимум узлов и максимум рёбер в каждом массиве
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 50
+        - name: depth
+          in: query
+          description: Максимальная глубина членства в расследовании
+          schema:
+            type: integer
+            minimum: 0
+            maximum: 5
+            default: 2
         - name: include_derived
           in: query
           required: false
@@ -508,9 +524,14 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/InvestigationGraph"
+              examples:
+                partial:
+                  externalValue: ./examples/http/investigation-graph.json
         "400":
           $ref: "#/components/responses/ProblemResponse"
         "404":
+          $ref: "#/components/responses/ProblemResponse"
+        "500":
           $ref: "#/components/responses/ProblemResponse"
   /investigations/{investigation_id}/timeline:
     get:
@@ -540,6 +561,13 @@ paths:
       parameters:
         - $ref: "#/components/parameters/RelationshipID"
         - $ref: "#/components/parameters/RequestID"
+        - $ref: "#/components/parameters/PageLimit"
+        - name: cursor
+          in: query
+          description: Указатель из next_cursor предыдущей страницы доказательств
+          schema:
+            type: string
+            format: uuid
       responses:
         "200":
           description: Каноническая фактическая связь
@@ -550,7 +578,11 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/RelationshipDetails"
+        "400":
+          $ref: "#/components/responses/ProblemResponse"
         "404":
+          $ref: "#/components/responses/ProblemResponse"
+        "500":
           $ref: "#/components/responses/ProblemResponse"
   /claims/{claim_id}/evidence:
     get:
@@ -1808,9 +1840,11 @@ components:
           source_role,
           target_role,
           share,
+          share_exact,
           attributes,
           temporal,
           evidence,
+          projection_claim_id,
         ]
       properties:
         id:
@@ -1829,18 +1863,30 @@ components:
           type: [string, "null"]
         share:
           type: [number, "null"]
+          format: double
           minimum: 0
           maximum: 100
-          description: Доля в процентах от 0 до 100, если источник её сообщает
+          description: Приближённое число для вычислений, если источник сообщает долю
+        share_exact:
+          type: [string, "null"]
+          pattern: '^(100(\.0+)?|(0|[1-9][0-9]?)(\.[0-9]+)?)$'
+          description: Точная десятичная доля в процентах от 0 до 100 для отображения
         attributes:
           type: object
         temporal:
           $ref: "#/components/schemas/TemporalSpan"
         evidence:
           type: array
-          minItems: 1
+          description: Страница актуальных подтверждений. Первая страница содержит хотя бы одно подтверждение
           items:
             $ref: "#/components/schemas/EvidenceSummary"
+        projection_claim_id:
+          type: string
+          format: uuid
+          description: Первое актуальное подтверждение, из которого взяты роли, доля и временные поля
+        next_cursor:
+          type: [string, "null"]
+          format: uuid
     InvestigationGraph:
       type: object
       additionalProperties: false
@@ -1883,6 +1929,7 @@ components:
           items:
             $ref: "#/components/schemas/HypothesisGraphEdge"
         incomplete:
+          description: Расследование ещё не завершилось успешно, остались задания или проверки либо выдача ограничена параметрами запроса
           type: boolean
         unavailable_sources:
           type: array
@@ -1893,7 +1940,7 @@ components:
     GraphNode:
       type: object
       additionalProperties: false
-      required: [entity, root, depth]
+      required: [entity, root, depth, evidence]
       properties:
         entity:
           $ref: "#/components/schemas/EntitySummary"
@@ -1902,6 +1949,10 @@ components:
         depth:
           type: integer
           minimum: 0
+        evidence:
+          type: array
+          items:
+            $ref: "#/components/schemas/EvidenceSummary"
     FactualGraphEdge:
       type: object
       additionalProperties: false
@@ -1914,6 +1965,7 @@ components:
           source_role,
           target_role,
           share,
+          share_exact,
           temporal,
           evidence,
         ]
@@ -1936,9 +1988,14 @@ components:
           type: [string, "null"]
         share:
           type: [number, "null"]
+          format: double
           minimum: 0
           maximum: 100
-          description: Доля в процентах от 0 до 100, если она относится к связи
+          description: Приближённое число для вычислений, если источник сообщает долю
+        share_exact:
+          type: [string, "null"]
+          pattern: '^(100(\.0+)?|(0|[1-9][0-9]?)(\.[0-9]+)?)$'
+          description: Точная десятичная доля в процентах от 0 до 100 для отображения
         temporal:
           $ref: "#/components/schemas/TemporalSpan"
         evidence:
@@ -2017,7 +2074,10 @@ components:
           source_entity_id,
           target_entity_id,
           type,
+          rule_code,
+          rule_version,
           explanation,
+          limitations,
           supporting_claim_ids,
           evidence,
         ]
@@ -2034,6 +2094,18 @@ components:
         type:
           type: string
           minLength: 1
+        rule_code:
+          type: string
+          minLength: 1
+        rule_version:
+          type: string
+          minLength: 1
+        limitations:
+          type: array
+          minItems: 1
+          items:
+            type: string
+            minLength: 1
         explanation:
           type: string
           minLength: 1

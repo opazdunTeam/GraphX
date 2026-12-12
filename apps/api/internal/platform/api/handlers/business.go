@@ -419,26 +419,10 @@ func (h *Handler) ListInvestigationEntities(
 	h.notImplemented(c)
 }
 
-func (h *Handler) GetInvestigationGraph(
-	c *gin.Context,
-	_ generated.InvestigationID,
-	_ generated.GetInvestigationGraphParams,
-) {
-	h.notImplemented(c)
-}
-
 func (h *Handler) GetInvestigationTimeline(
 	c *gin.Context,
 	_ generated.InvestigationID,
 	_ generated.GetInvestigationTimelineParams,
-) {
-	h.notImplemented(c)
-}
-
-func (h *Handler) GetRelationship(
-	c *gin.Context,
-	_ generated.RelationshipID,
-	_ generated.GetRelationshipParams,
 ) {
 	h.notImplemented(c)
 }

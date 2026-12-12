@@ -808,8 +808,11 @@ type FactualGraphEdge struct {
 	Evidence       []EvidenceSummary  `json:"evidence"`
 	RelationshipId openapi_types.UUID `json:"relationship_id"`
 
-	// Share Доля в процентах от 0 до 100, если она относится к связи
-	Share          *float32           `json:"share"`
+	// Share Приближённое число для вычислений, если источник сообщает долю
+	Share *float64 `json:"share"`
+
+	// ShareExact Точная десятичная доля в процентах от 0 до 100 для отображения
+	ShareExact     *string            `json:"share_exact"`
 	SourceEntityId openapi_types.UUID `json:"source_entity_id"`
 	SourceRole     *string            `json:"source_role"`
 	TargetEntityId openapi_types.UUID `json:"target_entity_id"`
@@ -822,9 +825,10 @@ type FactualGraphEdge struct {
 
 // GraphNode defines model for GraphNode.
 type GraphNode struct {
-	Depth  int           `json:"depth"`
-	Entity EntitySummary `json:"entity"`
-	Root   bool          `json:"root"`
+	Depth    int               `json:"depth"`
+	Entity   EntitySummary     `json:"entity"`
+	Evidence []EvidenceSummary `json:"evidence"`
+	Root     bool              `json:"root"`
 }
 
 // HypothesisGraphEdge defines model for HypothesisGraphEdge.
@@ -832,6 +836,9 @@ type HypothesisGraphEdge struct {
 	Evidence           []EvidenceSummary    `json:"evidence"`
 	Explanation        string               `json:"explanation"`
 	Key                string               `json:"key"`
+	Limitations        []string             `json:"limitations"`
+	RuleCode           string               `json:"rule_code"`
+	RuleVersion        string               `json:"rule_version"`
 	SourceEntityId     openapi_types.UUID   `json:"source_entity_id"`
 	SupportingClaimIds []openapi_types.UUID `json:"supporting_claim_ids"`
 	TargetEntityId     openapi_types.UUID   `json:"target_entity_id"`
@@ -892,15 +899,17 @@ type InvestigationEntityPage struct {
 
 // InvestigationGraph defines model for InvestigationGraph.
 type InvestigationGraph struct {
-	DerivedEdges       []DerivedGraphEdge    `json:"derived_edges"`
-	FactualEdges       []FactualGraphEdge    `json:"factual_edges"`
-	GeneratedAt        time.Time             `json:"generated_at"`
-	Hypotheses         []HypothesisGraphEdge `json:"hypotheses"`
-	Incomplete         bool                  `json:"incomplete"`
-	InvestigationId    openapi_types.UUID    `json:"investigation_id"`
-	Nodes              []GraphNode           `json:"nodes"`
-	StateVersion       int                   `json:"state_version"`
-	UnavailableSources []string              `json:"unavailable_sources"`
+	DerivedEdges []DerivedGraphEdge    `json:"derived_edges"`
+	FactualEdges []FactualGraphEdge    `json:"factual_edges"`
+	GeneratedAt  time.Time             `json:"generated_at"`
+	Hypotheses   []HypothesisGraphEdge `json:"hypotheses"`
+
+	// Incomplete Расследование ещё не завершилось успешно, остались задания или проверки либо выдача ограничена параметрами запроса
+	Incomplete         bool               `json:"incomplete"`
+	InvestigationId    openapi_types.UUID `json:"investigation_id"`
+	Nodes              []GraphNode        `json:"nodes"`
+	StateVersion       int                `json:"state_version"`
+	UnavailableSources []string           `json:"unavailable_sources"`
 }
 
 // InvestigationLimits defines model for InvestigationLimits.
@@ -1081,11 +1090,20 @@ type ProcessingDetails struct {
 // RelationshipDetails defines model for RelationshipDetails.
 type RelationshipDetails struct {
 	Attributes map[string]interface{} `json:"attributes"`
-	Evidence   []EvidenceSummary      `json:"evidence"`
-	Id         openapi_types.UUID     `json:"id"`
 
-	// Share Доля в процентах от 0 до 100, если источник её сообщает
-	Share      *float32      `json:"share"`
+	// Evidence Страница актуальных подтверждений. Первая страница содержит хотя бы одно подтверждение
+	Evidence   []EvidenceSummary   `json:"evidence"`
+	Id         openapi_types.UUID  `json:"id"`
+	NextCursor *openapi_types.UUID `json:"next_cursor,omitempty"`
+
+	// ProjectionClaimId Первое актуальное подтверждение, из которого взяты роли, доля и временные поля
+	ProjectionClaimId openapi_types.UUID `json:"projection_claim_id"`
+
+	// Share Приближённое число для вычислений, если источник сообщает долю
+	Share *float64 `json:"share"`
+
+	// ShareExact Точная десятичная доля в процентах от 0 до 100 для отображения
+	ShareExact *string       `json:"share_exact"`
 	Source     EntitySummary `json:"source"`
 	SourceRole *string       `json:"source_role"`
 	Target     EntitySummary `json:"target"`
@@ -1443,6 +1461,11 @@ type ListInvestigationEntitiesParams struct {
 
 // GetInvestigationGraphParams defines parameters for GetInvestigationGraph.
 type GetInvestigationGraphParams struct {
+	// Limit Максимум узлов и максимум рёбер в каждом массиве
+	Limit *int `form:"limit,omitempty" json:"limit,omitempty"`
+
+	// Depth Максимальная глубина членства в расследовании
+	Depth             *int  `form:"depth,omitempty" json:"depth,omitempty"`
 	IncludeDerived    *bool `form:"include_derived,omitempty" json:"include_derived,omitempty"`
 	IncludeHypotheses *bool `form:"include_hypotheses,omitempty" json:"include_hypotheses,omitempty"`
 
@@ -1498,6 +1521,11 @@ type GetInvestigationTimelineParams struct {
 
 // GetRelationshipParams defines parameters for GetRelationship.
 type GetRelationshipParams struct {
+	Limit *PageLimit `form:"limit,omitempty" json:"limit,omitempty"`
+
+	// Cursor Указатель из next_cursor предыдущей страницы доказательств
+	Cursor *openapi_types.UUID `form:"cursor,omitempty" json:"cursor,omitempty"`
+
 	// XRequestID Диагностический идентификатор клиента. Если значение отсутствует или не проходит безопасную проверку, API создаёт новый идентификатор и возвращает его в одноимённом заголовке ответа.
 	XRequestID *RequestID `json:"X-Request-ID,omitempty"`
 }
@@ -2790,6 +2818,22 @@ func (siw *ServerInterfaceWrapper) GetInvestigationGraph(c *gin.Context) {
 	// Parameter object where we will unmarshal all parameters from the context
 	var params GetInvestigationGraphParams
 
+	// ------------- Optional query parameter "limit" -------------
+
+	err = runtime.BindQueryParameterWithOptions("form", true, false, "limit", c.Request.URL.Query(), &params.Limit, runtime.BindQueryParameterOptions{Type: "integer", Format: ""})
+	if err != nil {
+		siw.ErrorHandler(c, fmt.Errorf("Invalid format for parameter limit: %w", err), http.StatusBadRequest)
+		return
+	}
+
+	// ------------- Optional query parameter "depth" -------------
+
+	err = runtime.BindQueryParameterWithOptions("form", true, false, "depth", c.Request.URL.Query(), &params.Depth, runtime.BindQueryParameterOptions{Type: "integer", Format: ""})
+	if err != nil {
+		siw.ErrorHandler(c, fmt.Errorf("Invalid format for parameter depth: %w", err), http.StatusBadRequest)
+		return
+	}
+
 	// ------------- Optional query parameter "include_derived" -------------
 
 	err = runtime.BindQueryParameterWithOptions("form", true, false, "include_derived", c.Request.URL.Query(), &params.IncludeDerived, runtime.BindQueryParameterOptions{Type: "boolean", Format: ""})
@@ -3148,6 +3192,22 @@ func (siw *ServerInterfaceWrapper) GetRelationship(c *gin.Context) {
 
 	// Parameter object where we will unmarshal all parameters from the context
 	var params GetRelationshipParams
+
+	// ------------- Optional query parameter "limit" -------------
+
+	err = runtime.BindQueryParameterWithOptions("form", true, false, "limit", c.Request.URL.Query(), &params.Limit, runtime.BindQueryParameterOptions{Type: "integer", Format: ""})
+	if err != nil {
+		siw.ErrorHandler(c, fmt.Errorf("Invalid format for parameter limit: %w", err), http.StatusBadRequest)
+		return
+	}
+
+	// ------------- Optional query parameter "cursor" -------------
+
+	err = runtime.BindQueryParameterWithOptions("form", true, false, "cursor", c.Request.URL.Query(), &params.Cursor, runtime.BindQueryParameterOptions{Type: "string", Format: "uuid"})
+	if err != nil {
+		siw.ErrorHandler(c, fmt.Errorf("Invalid format for parameter cursor: %w", err), http.StatusBadRequest)
+		return
+	}
 
 	headers := c.Request.Header
 

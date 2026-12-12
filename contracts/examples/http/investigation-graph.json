@@ -1,0 +1,23 @@
+{
+  "investigation_id": "604985cd-00b1-443c-badf-1fd5fa16e99e",
+  "state_version": 2,
+  "generated_at": "2026-01-15T12:00:00Z",
+  "nodes": [
+    {
+      "entity": {
+        "id": "cc617b58-923f-43fe-a0ad-b12e683be327",
+        "type": "organization",
+        "display_name": "Example Organization",
+        "status": "active"
+      },
+      "root": true,
+      "depth": 0,
+      "evidence": []
+    }
+  ],
+  "factual_edges": [],
+  "derived_edges": [],
+  "hypotheses": [],
+  "incomplete": true,
+  "unavailable_sources": ["kase"]
+}

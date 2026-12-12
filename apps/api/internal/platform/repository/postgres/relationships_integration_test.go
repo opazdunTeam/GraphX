@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -15,6 +16,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/opazdunTeam/GraphX/apps/api/internal/ingestion"
 	"github.com/opazdunTeam/GraphX/apps/api/internal/investigations"
+	"github.com/opazdunTeam/GraphX/apps/api/internal/platform/apperrors"
 )
 
 func TestFactualRelationshipsFromIngestionAndReview(t *testing.T) {
@@ -27,6 +29,13 @@ func TestFactualRelationshipsFromIngestionAndReview(t *testing.T) {
 	store := newReviewDecisionTestStore(t, pool)
 	investigationID, jobID := uuid.NewString(), uuid.NewString()
 	seedDecisionTestInvestigation(t, ctx, pool, investigationID, "Relationship projection")
+	graphStore := NewInvestigationStore(pool)
+	investigation := uuid.MustParse(investigationID)
+	empty, err := graphStore.ReadGraph(ctx, investigation, 50, 2)
+	if err != nil || len(empty.Nodes) != 0 || len(empty.Relationships) != 0 ||
+		!empty.Incomplete || empty.Version < 1 || empty.GeneratedAt.IsZero() {
+		t.Fatalf("empty graph = %+v, %v", empty, err)
+	}
 	seedSourceResultJob(t, ctx, pool, jobID, investigationID, jobID)
 	result := testSourceResultCommand(jobID, investigationID, 1, uuid.NewString())
 	personRef := result.ProcessingRuns[0].Records[0].LocalRef
@@ -146,6 +155,68 @@ func TestFactualRelationshipsFromIngestionAndReview(t *testing.T) {
 	`, personID, organizationID).Scan(&relationshipID); err != nil {
 		t.Fatal(err)
 	}
+	relationshipUUID := uuid.MustParse(relationshipID)
+	unrelated, deep := uuid.New(), uuid.New()
+	if _, err := pool.Exec(ctx, `
+		insert into entities (id, entity_type, display_name)
+		values ($1, 'person', 'Outside investigation'), ($2, 'person', 'Deeper member')
+	`, unrelated, deep); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `
+		insert into investigation_entities (investigation_id, entity_id, depth, inclusion_reason)
+		values ($1, $2, 1, 'expansion')
+	`, investigation, deep); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `
+		insert into source_jobs (id, investigation_id, source_id, operation, purpose, status, request_hash, idempotency_key)
+		select $1, $2, id, 'collect', 'subject_discovery', 'pending', $3, $3
+		from sources where code = 'icij'
+	`, uuid.New(), investigation, uuid.NewString()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `
+		update source_jobs set status = 'unavailable'
+		where investigation_id = $1 and source_id = (select id from sources where code = 'icij')
+	`, investigation); err != nil {
+		t.Fatal(err)
+	}
+	graph, err := graphStore.ReadGraph(ctx, investigation, 50, 0)
+	if err != nil || len(graph.Nodes) != 2 || len(graph.Relationships) != 1 ||
+		len(graph.UnavailableSources) != 1 || graph.UnavailableSources[0] != "icij" ||
+		!graph.Incomplete || graph.Version < empty.Version {
+		t.Fatalf("partial graph = %+v, %v", graph, err)
+	}
+	if !graph.Nodes[0].Root || graph.Nodes[0].Entity.ID.String() != personID ||
+		len(graph.Nodes[0].Evidence) == 0 || graph.Nodes[1].Entity.ID.String() != organizationID {
+		t.Fatalf("partial graph nodes = %+v", graph.Nodes)
+	}
+	if edge := graph.Relationships[0]; edge.ID != relationshipUUID || len(edge.Evidence) != 3 {
+		t.Fatalf("graph relationship = %+v", edge)
+	}
+	fullDepth, err := graphStore.ReadGraph(ctx, investigation, 50, 1)
+	if err != nil || len(fullDepth.Nodes) != 3 || fullDepth.Nodes[2].Entity.ID != deep {
+		t.Fatalf("expanded graph = %+v, %v", fullDepth, err)
+	}
+	limited, err := graphStore.ReadGraph(ctx, investigation, 1, 1)
+	if err != nil || len(limited.Nodes) != 1 || !limited.Nodes[0].Root || len(limited.Relationships) != 0 {
+		t.Fatalf("limited graph = %+v, %v", limited, err)
+	}
+	details, err := graphStore.ReadRelationship(ctx, relationshipUUID, nil, 50)
+	if err != nil || len(details.Evidence) != 3 || details.Evidence[0].ClaimID != graph.Relationships[0].Evidence[0].ClaimID {
+		t.Fatalf("relationship details = %+v, %v", details, err)
+	}
+	provenance, err := NewEvidenceStore(pool).ReadClaimEvidence(ctx, details.Evidence[0].ClaimID)
+	if err != nil || provenance.Claim.Predicate != "organization_role" || provenance.Artifact.ID == uuid.Nil {
+		t.Fatalf("relationship evidence = %+v, %v", provenance, err)
+	}
+	if details.ProjectionClaimID != provenance.Claim.ID ||
+		!reflect.DeepEqual(details.Temporal, provenance.Claim.Temporal) ||
+		!reflect.DeepEqual(graph.Relationships[0].Temporal, details.Temporal) {
+		t.Fatalf("graph, detail and evidence time differ: %+v / %+v / %+v",
+			graph.Relationships[0].Temporal, details.Temporal, provenance.Claim.Temporal)
+	}
 	_, err = pool.Exec(ctx, `
 		insert into relationships (from_entity_id, to_entity_id, relationship_type)
 		values ($1, $2, 'organization_role')
@@ -201,6 +272,21 @@ func TestFactualRelationshipsFromIngestionAndReview(t *testing.T) {
 		}
 	}
 	assertIndependentSupport(4)
+	details, err = graphStore.ReadRelationship(ctx, relationshipUUID, nil, 50)
+	if err != nil || len(details.Evidence) != 4 {
+		t.Fatalf("all supporting claims = %+v, %v", details.Evidence, err)
+	}
+	page, err := graphStore.ReadRelationship(ctx, relationshipUUID, nil, 2)
+	if err != nil || !reflect.DeepEqual(page.Evidence, details.Evidence[:2]) {
+		t.Fatalf("first evidence page = %+v, %v", page.Evidence, err)
+	}
+	cursor := page.Evidence[1].ClaimID
+	page, err = graphStore.ReadRelationship(ctx, relationshipUUID, &cursor, 2)
+	if err != nil || !reflect.DeepEqual(page.Evidence, details.Evidence[2:]) ||
+		page.ProjectionClaimID != details.ProjectionClaimID ||
+		!reflect.DeepEqual(page.Temporal, details.Temporal) {
+		t.Fatalf("next evidence page = %+v, %v", page, err)
+	}
 
 	revertID := uuid.NewString()
 	if _, err := pool.Exec(ctx, `
@@ -215,6 +301,11 @@ func TestFactualRelationshipsFromIngestionAndReview(t *testing.T) {
 	}
 	assertEvidenceCount(0, 3)
 	assertIndependentSupport(1)
+	details, err = graphStore.ReadRelationship(ctx, relationshipUUID, nil, 50)
+	if err != nil || len(details.Evidence) != 1 || details.ShareExact == nil ||
+		*details.ShareExact != "99.999999999999999" || details.Share == nil || *details.Share != 100 {
+		t.Fatalf("precise share after reverting other observations = %+v, %v", details, err)
+	}
 
 	relink, err := pool.Begin(ctx)
 	if err != nil {
@@ -265,12 +356,59 @@ func TestFactualRelationshipsFromIngestionAndReview(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertIndependentSupport(0)
+	if _, err := graphStore.ReadRelationship(ctx, relationshipUUID, nil, 50); !errors.Is(err, apperrors.ErrNotFound) {
+		t.Fatalf("historical relationship returned from active endpoint: %v", err)
+	}
+	graph, err = graphStore.ReadGraph(ctx, investigation, 50, 2)
+	if err != nil || len(graph.Relationships) != 0 {
+		t.Fatalf("inactive evidence in graph = %+v, %v", graph.Relationships, err)
+	}
 	var historicalEvidence int
 	if err := pool.QueryRow(ctx, `
 		select count(*) from relationships join relationship_claims on relationship_id = relationships.id
 		where relationships.id = $1
 	`, relationshipID).Scan(&historicalEvidence); err != nil || historicalEvidence != 7 {
 		t.Fatalf("after deactivating all evidence, history = %d, want 7, err = %v", historicalEvidence, err)
+	}
+}
+
+func TestCompletedGraphReportsTruncation(t *testing.T) {
+	ctx := t.Context()
+	pool, err := Open(ctx, testPostgresConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close)
+	investigation, root, expanded := uuid.New(), uuid.New(), uuid.New()
+	seedDecisionTestInvestigation(t, ctx, pool, investigation.String(), "Graph completeness")
+	if _, err := pool.Exec(ctx, `
+		insert into entities (id, entity_type, display_name)
+		values ($1, 'person', 'Root'), ($2, 'person', 'Expanded')
+	`, root, expanded); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `
+		insert into investigation_entities (investigation_id, entity_id, depth, inclusion_reason)
+		values ($1, $2, 0, 'root'), ($1, $3, 1, 'expansion')
+	`, investigation, root, expanded); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `
+		update investigations set status = 'completed', stage = 'completed' where id = $1
+	`, investigation); err != nil {
+		t.Fatal(err)
+	}
+
+	store := NewInvestigationStore(pool)
+	full, err := store.ReadGraph(ctx, investigation, 2, 1)
+	if err != nil || full.Incomplete || len(full.Nodes) != 2 {
+		t.Fatalf("complete graph = %+v, %v", full, err)
+	}
+	for _, bounds := range [][2]int{{2, 0}, {1, 1}} {
+		partial, err := store.ReadGraph(ctx, investigation, bounds[0], bounds[1])
+		if err != nil || !partial.Incomplete || len(partial.Nodes) != 1 || partial.Nodes[0].Entity.ID != root {
+			t.Fatalf("graph with limit=%d depth=%d = %+v, %v", bounds[0], bounds[1], partial, err)
+		}
 	}
 }
 
@@ -290,7 +428,10 @@ func addIndependentRelationshipSupport(t *testing.T, store *Store, personID, org
 	})
 	result.Claims = []ingestion.Claim{{
 		ClaimKind: "relationship", SubjectLocalRef: personRef, ObjectLocalRef: &organizationRef,
-		Predicate: "organization_role", RawValue: "Director",
+		Predicate: "organization_role", RawValue: map[string]any{
+			"from_role": "Director",
+			"share":     json.Number("99.999999999999999"),
+		},
 		Qualifiers: map[string]any{}, ValidFromPrecision: "unknown", ValidToPrecision: "unknown",
 		TemporalBasis: "unknown", EvidenceLocator: map[string]any{"json_pointer": "/role"},
 	}}

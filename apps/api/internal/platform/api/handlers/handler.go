@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/opazdunTeam/GraphX/apps/api/internal/analysis"
 	"github.com/opazdunTeam/GraphX/apps/api/internal/evidence"
 	"github.com/opazdunTeam/GraphX/apps/api/internal/investigations"
 	"github.com/opazdunTeam/GraphX/apps/api/internal/platform/api/utils"
@@ -38,6 +39,7 @@ type Handler struct {
 	reviews              investigations.ReviewReader
 	evidence             evidence.Reader
 	entities             evidence.EntityReader
+	graph                analysis.Reader
 	artifacts            artifactContentReader
 	artifactReadTimeout  time.Duration
 	artifactWriteTimeout time.Duration
