@@ -16,6 +16,8 @@
 10. `010_outbox_payload_representation.sql` - защита текстового представления payload для стабильной повторной публикации.
 11. `011_source_result_inbox_receipt.sql` - связь delivery inbox с receipt результата попытки.
 
+Миграция `021_factual_relationships.sql` добавляет проекцию фактических отношений и заполняет её по активным привязкам и claims из существующих данных.
+
 Смысл таблиц и основные инварианты описаны в [модели данных](../docs/07-data-model.md). SQL определяет точную физическую схему, а ERD должна обновляться вместе с изменением состава таблиц и колонок.
 
 Миграции запускаются отдельно от API. Команды `migrate-status`, `migrate-up`, `migrate-down` и защищённый `migrate-reset-local` определены в [`apps/api/Makefile`](../apps/api/Makefile). Они используют `POSTGRES_DSN` и закреплённую версию goose. Локальный reset допустим только для пустой учебной базы с `APP_ENV=local` и `CONFIRM_RESET=1`.
