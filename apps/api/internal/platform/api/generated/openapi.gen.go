@@ -1002,7 +1002,10 @@ type InvestigationStatus struct {
 type InvestigationTimeline struct {
 	InvestigationId openapi_types.UUID `json:"investigation_id"`
 	Items           []TimelineItem     `json:"items"`
-	StateVersion    int                `json:"state_version"`
+
+	// NextCursor Непрозрачный указатель на следующую страницу шкалы
+	NextCursor   *string `json:"next_cursor"`
+	StateVersion int     `json:"state_version"`
 }
 
 // MatchCandidate defines model for MatchCandidate.
@@ -1356,11 +1359,14 @@ type TemporalSpan struct {
 
 // TimelineItem defines model for TimelineItem.
 type TimelineItem struct {
-	Evidence      []EvidenceSummary `json:"evidence"`
-	Key           string            `json:"key"`
-	Kind          TimelineItemKind  `json:"kind"`
-	RelatedEntity *EntitySummary    `json:"related_entity"`
-	Subject       EntitySummary     `json:"subject"`
+	// EventDate Дата-якорь события из claim, отдельно от границ действия
+	EventDate          *openapi_types.Date `json:"event_date"`
+	EventDatePrecision DatePrecision       `json:"event_date_precision"`
+	Evidence           []EvidenceSummary   `json:"evidence"`
+	Key                string              `json:"key"`
+	Kind               TimelineItemKind    `json:"kind"`
+	RelatedEntity      *EntitySummary      `json:"related_entity"`
+	Subject            EntitySummary       `json:"subject"`
 
 	// Temporal Переносимая форма временной семантики. Сгенерированные Go и TypeScript типы отражают поля, но не заменяют runtime/domain validation: приложение проверяет согласованность precision, date anchors, snapshot и допустимый порядок границ.
 	Temporal TemporalSpan `json:"temporal"`
@@ -1525,6 +1531,11 @@ type GetInvestigationStatusParams struct {
 
 // GetInvestigationTimelineParams defines parameters for GetInvestigationTimeline.
 type GetInvestigationTimelineParams struct {
+	Limit *PageLimit `form:"limit,omitempty" json:"limit,omitempty"`
+
+	// Cursor Непрозрачный указатель на следующую страницу
+	Cursor *Cursor `form:"cursor,omitempty" json:"cursor,omitempty"`
+
 	// XRequestID Диагностический идентификатор клиента. Если значение отсутствует или не проходит безопасную проверку, API создаёт новый идентификатор и возвращает его в одноимённом заголовке ответа.
 	XRequestID *RequestID `json:"X-Request-ID,omitempty"`
 }
@@ -3153,6 +3164,22 @@ func (siw *ServerInterfaceWrapper) GetInvestigationTimeline(c *gin.Context) {
 
 	// Parameter object where we will unmarshal all parameters from the context
 	var params GetInvestigationTimelineParams
+
+	// ------------- Optional query parameter "limit" -------------
+
+	err = runtime.BindQueryParameterWithOptions("form", true, false, "limit", c.Request.URL.Query(), &params.Limit, runtime.BindQueryParameterOptions{Type: "integer", Format: ""})
+	if err != nil {
+		siw.ErrorHandler(c, fmt.Errorf("Invalid format for parameter limit: %w", err), http.StatusBadRequest)
+		return
+	}
+
+	// ------------- Optional query parameter "cursor" -------------
+
+	err = runtime.BindQueryParameterWithOptions("form", true, false, "cursor", c.Request.URL.Query(), &params.Cursor, runtime.BindQueryParameterOptions{Type: "string", Format: ""})
+	if err != nil {
+		siw.ErrorHandler(c, fmt.Errorf("Invalid format for parameter cursor: %w", err), http.StatusBadRequest)
+		return
+	}
 
 	headers := c.Request.Header
 

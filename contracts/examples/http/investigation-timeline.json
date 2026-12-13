@@ -1,0 +1,37 @@
+{
+  "investigation_id": "00000000-0000-4000-8000-000000000001",
+  "state_version": 2,
+  "next_cursor": null,
+  "items": [
+    {
+      "key": "00000000-0000-4000-8000-000000000003",
+      "kind": "event",
+      "title": "Назначение на должность",
+      "subject": {
+        "id": "00000000-0000-4000-8000-000000000002",
+        "type": "person",
+        "display_name": "Алексей Иванов",
+        "status": "active"
+      },
+      "related_entity": null,
+      "event_date": "2021-05-01",
+      "event_date_precision": "month",
+      "temporal": {
+        "valid_from": null,
+        "valid_to": null,
+        "valid_from_precision": "unknown",
+        "valid_to_precision": "unknown",
+        "temporal_basis": "explicit",
+        "snapshot_at": null
+      },
+      "evidence": [
+        {
+          "claim_id": "00000000-0000-4000-8000-000000000003",
+          "source_code": "kase",
+          "excerpt": null,
+          "evidence_url": "/api/v1/claims/00000000-0000-4000-8000-000000000003/evidence"
+        }
+      ]
+    }
+  ]
+}

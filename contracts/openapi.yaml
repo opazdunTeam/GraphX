@@ -569,6 +569,8 @@ paths:
       parameters:
         - $ref: "#/components/parameters/InvestigationID"
         - $ref: "#/components/parameters/RequestID"
+        - $ref: "#/components/parameters/PageLimit"
+        - $ref: "#/components/parameters/Cursor"
       responses:
         "200":
           description: События, снимки и интервалы без повышения точности дат
@@ -579,7 +581,14 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/InvestigationTimeline"
+              examples:
+                investigationTimeline:
+                  externalValue: ./examples/http/investigation-timeline.json
+        "400":
+          $ref: "#/components/responses/ProblemResponse"
         "404":
+          $ref: "#/components/responses/ProblemResponse"
+        "500":
           $ref: "#/components/responses/ProblemResponse"
   /relationships/{relationship_id}:
     get:
@@ -2161,7 +2170,7 @@ components:
     InvestigationTimeline:
       type: object
       additionalProperties: false
-      required: [investigation_id, state_version, items]
+      required: [investigation_id, state_version, items, next_cursor]
       properties:
         investigation_id:
           type: string
@@ -2173,10 +2182,24 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/TimelineItem"
+        next_cursor:
+          type: [string, "null"]
+          description: Непрозрачный указатель на следующую страницу шкалы
     TimelineItem:
       type: object
       additionalProperties: false
-      required: [key, kind, title, subject, related_entity, temporal, evidence]
+      required:
+        [
+          key,
+          kind,
+          title,
+          subject,
+          related_entity,
+          event_date,
+          event_date_precision,
+          temporal,
+          evidence,
+        ]
       properties:
         key:
           type: string
@@ -2193,6 +2216,12 @@ components:
           oneOf:
             - $ref: "#/components/schemas/EntitySummary"
             - type: "null"
+        event_date:
+          description: Дата-якорь события из claim, отдельно от границ действия
+          type: [string, "null"]
+          format: date
+        event_date_precision:
+          $ref: "#/components/schemas/DatePrecision"
         temporal:
           $ref: "#/components/schemas/TemporalSpan"
         evidence:
@@ -2200,6 +2229,28 @@ components:
           minItems: 1
           items:
             $ref: "#/components/schemas/EvidenceSummary"
+      allOf:
+        - if:
+            properties:
+              kind:
+                enum: [interval, snapshot]
+          then:
+            properties:
+              event_date_precision:
+                const: unknown
+        - if:
+            properties:
+              event_date_precision:
+                const: unknown
+          then:
+            properties:
+              event_date:
+                type: "null"
+          else:
+            properties:
+              event_date:
+                type: string
+                format: date
     ClaimEvidence:
       type: object
       additionalProperties: false

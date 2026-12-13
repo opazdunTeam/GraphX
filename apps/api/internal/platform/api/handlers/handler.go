@@ -40,6 +40,7 @@ type Handler struct {
 	evidence             evidence.Reader
 	entities             evidence.EntityReader
 	graph                analysis.Reader
+	timeline             analysis.TimelineReader
 	artifacts            artifactContentReader
 	artifactReadTimeout  time.Duration
 	artifactWriteTimeout time.Duration

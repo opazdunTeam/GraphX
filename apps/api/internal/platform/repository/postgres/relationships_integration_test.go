@@ -14,6 +14,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/opazdunTeam/GraphX/apps/api/internal/analysis"
 	"github.com/opazdunTeam/GraphX/apps/api/internal/ingestion"
 	"github.com/opazdunTeam/GraphX/apps/api/internal/investigations"
 	"github.com/opazdunTeam/GraphX/apps/api/internal/platform/apperrors"
@@ -31,6 +32,13 @@ func TestFactualRelationshipsFromIngestionAndReview(t *testing.T) {
 	seedDecisionTestInvestigation(t, ctx, pool, investigationID, "Relationship projection")
 	graphStore := NewInvestigationStore(pool)
 	investigation := uuid.MustParse(investigationID)
+	emptyTimeline, err := graphStore.ReadTimeline(ctx, investigation, nil, 50)
+	if err != nil || len(emptyTimeline.Items) != 0 || emptyTimeline.Version < 1 {
+		t.Fatalf("empty timeline = %+v, %v", emptyTimeline, err)
+	}
+	if _, err := graphStore.ReadTimeline(ctx, uuid.New(), nil, 50); !errors.Is(err, apperrors.ErrNotFound) {
+		t.Fatalf("missing timeline = %v", err)
+	}
 	empty, err := graphStore.ReadGraph(ctx, investigation, 50, 2)
 	if err != nil || len(empty.Nodes) != 0 || len(empty.Relationships) != 0 ||
 		!empty.Incomplete || empty.Version < 1 || empty.GeneratedAt.IsZero() {
@@ -38,6 +46,8 @@ func TestFactualRelationshipsFromIngestionAndReview(t *testing.T) {
 	}
 	seedSourceResultJob(t, ctx, pool, jobID, investigationID, jobID)
 	result := testSourceResultCommand(jobID, investigationID, 1, uuid.NewString())
+	publication := result.Artifacts[0].RetrievedAt.Add(-time.Hour).Truncate(time.Microsecond)
+	result.Artifacts[0].PublishedAt = &publication
 	personRef := result.ProcessingRuns[0].Records[0].LocalRef
 	organizationRef := "organization"
 	organizationArtifact := result.Artifacts[0]
@@ -62,6 +72,10 @@ func TestFactualRelationshipsFromIngestionAndReview(t *testing.T) {
 		TemporalBasis: "snapshot", SnapshotAt: &snapshotAt,
 		EvidenceLocator: map[string]any{"page_number": 2},
 	}
+	edgeSnapshotAt := time.Date(9999, 12, 31, 23, 59, 59, 0, time.FixedZone("", -3600))
+	edgeSnapshot := snapshot
+	edgeSnapshot.ClaimKind, edgeSnapshot.Predicate = "attribute", "position_observation"
+	edgeSnapshot.ObjectLocalRef, edgeSnapshot.SnapshotAt = nil, &edgeSnapshotAt
 	firstDate, secondDate, endDate := "2020-05-01", "2020-06-01", "2024-01-01"
 	firstInterval := snapshot
 	firstInterval.SnapshotAt = nil
@@ -72,6 +86,7 @@ func TestFactualRelationshipsFromIngestionAndReview(t *testing.T) {
 	firstInterval.Qualifiers = map[string]any{"start_raw": "May 2020", "status": "confirmed"}
 	secondInterval := firstInterval
 	secondInterval.ValidFrom = &secondDate
+	secondInterval.ValidTo, secondInterval.ValidToPrecision = nil, "unknown"
 	secondInterval.RawValue = map[string]any{"from_role": " director ", "share": "13.2%"}
 	secondInterval.Qualifiers = map[string]any{"start_raw": "June 2020"}
 	computed := firstInterval
@@ -86,12 +101,22 @@ func TestFactualRelationshipsFromIngestionAndReview(t *testing.T) {
 	event.ClaimKind, event.Predicate = "event", "role_appointment"
 	event.ValidFrom, event.ValidTo = nil, nil
 	event.ValidFromPrecision, event.ValidToPrecision = "unknown", "unknown"
+	event.Qualifiers = map[string]any{"event_date": "2022-01-03", "event_date_precision": "day"}
+	undatedEvent := event
+	undatedEvent.Predicate = "role_termination"
+	undatedEvent.TemporalBasis = "unknown"
+	undatedEvent.Qualifiers = map[string]any{}
+	malformedEvent := undatedEvent
+	malformedEvent.TemporalBasis = "explicit"
+	malformedEvent.Qualifiers = map[string]any{"event_date": "2021-02-29", "event_date_precision": "day"}
+	impreciseEvent := malformedEvent
+	impreciseEvent.Qualifiers = map[string]any{"event_date": "2021-01-01", "event_date_precision": "year"}
 	derivedPredicate := firstInterval
 	derivedPredicate.Predicate = "shared_address"
 	reversed := snapshot
 	reversed.SubjectLocalRef, reversed.ObjectLocalRef = organizationRef, &personRef
-	result.Claims = append(result.Claims, snapshot, firstInterval, secondInterval, computed,
-		eventDerived, forecast, unknownStatus, event, derivedPredicate, reversed)
+	result.Claims = append(result.Claims, snapshot, edgeSnapshot, firstInterval, secondInterval, computed,
+		eventDerived, forecast, unknownStatus, event, undatedEvent, malformedEvent, impreciseEvent, derivedPredicate, reversed)
 	if outcome, err := store.ApplySourceResult(ctx, ingestion.DefaultResultConsumerName, result); err != nil || !outcome.Applied {
 		t.Fatalf("ingest result: %+v, %v", outcome, err)
 	}
@@ -147,6 +172,82 @@ func TestFactualRelationshipsFromIngestionAndReview(t *testing.T) {
 	assertEvidenceCount(0, 0)
 	organizationID := decide(organization)
 	assertEvidenceCount(3, 3)
+
+	timeline, err := graphStore.ReadTimeline(ctx, investigation, nil, 50)
+	if err != nil || len(timeline.Items) != 8 || timeline.Version <= emptyTimeline.Version {
+		t.Fatalf("timeline = %+v, %v", timeline, err)
+	}
+	wantKinds := []string{"snapshot", "event", "snapshot", "event", "interval", "interval", "event", "event"}
+	wantStarts := []string{"", "", "", "", secondDate, firstDate, "", ""}
+	seen := make(map[uuid.UUID]bool)
+	evidenceStore := NewEvidenceStore(pool)
+	for i, item := range timeline.Items {
+		claimID := item.Evidence.ClaimID
+		if seen[claimID] || item.Kind != wantKinds[i] || item.Subject.ID.String() != personID {
+			t.Fatalf("timeline item %d = %+v", i, item)
+		}
+		if i == 0 {
+			if item.RelatedEntity != nil || item.Temporal.SnapshotAt == nil || !item.Temporal.SnapshotAt.Equal(edgeSnapshotAt) {
+				t.Fatalf("attribute snapshot = %+v", item)
+			}
+		} else if item.RelatedEntity == nil || item.RelatedEntity.ID.String() != organizationID {
+			t.Fatalf("timeline item %d related entity = %+v", i, item.RelatedEntity)
+		}
+		seen[claimID] = true
+		provenance, err := evidenceStore.ReadClaimEvidence(ctx, claimID)
+		if err != nil || !reflect.DeepEqual(provenance.Claim.Temporal, item.Temporal) ||
+			provenance.Artifact.PublishedAt == nil || !provenance.Artifact.PublishedAt.Equal(publication) ||
+			!provenance.Artifact.RetrievedAt.After(publication) {
+			t.Fatalf("timeline evidence %d = %+v, %v", i, provenance, err)
+		}
+		start := ""
+		if item.Temporal.ValidFrom != nil {
+			start = item.Temporal.ValidFrom.Format(time.DateOnly)
+		}
+		if start != wantStarts[i] {
+			t.Fatalf("timeline item %d start = %q, want %q", i, start, wantStarts[i])
+		}
+		if i == 1 {
+			if item.EventDate == nil || item.EventDate.Format(time.DateOnly) != "2022-01-03" ||
+				item.EventDatePrecision != "day" || item.Temporal.ValidFrom != nil {
+				t.Fatalf("dated event = %+v", item)
+			}
+		} else if i == 3 {
+			if item.EventDate == nil || item.EventDate.Format(time.DateOnly) != "2021-01-01" ||
+				item.EventDatePrecision != "year" {
+				t.Fatalf("imprecise timeline event = %+v", item)
+			}
+		} else if item.EventDate != nil || item.EventDatePrecision != "unknown" {
+			t.Fatalf("event date inferred for item %d: %+v", i, item)
+		}
+	}
+	if snapshot := timeline.Items[2].Temporal; snapshot.SnapshotAt == nil || !snapshot.SnapshotAt.Equal(snapshotAt) ||
+		snapshot.ValidFrom != nil || snapshot.ValidTo != nil {
+		t.Fatalf("timeline snapshot = %+v", snapshot)
+	}
+	if span := timeline.Items[4].Temporal; span.ValidFromPrecision != "month" ||
+		span.ValidTo != nil || span.ValidToPrecision != "unknown" {
+		t.Fatalf("timeline interval = %+v", span)
+	}
+	// Traverse dated and undated items without dropping conflicting claims.
+	var after *analysis.TimelineCursor
+	for i, want := range timeline.Items {
+		page, err := graphStore.ReadTimeline(ctx, investigation, after, 1)
+		if err != nil || len(page.Items) != 1 || !reflect.DeepEqual(page.Items[0], want) {
+			t.Fatalf("timeline page %d = %+v, %v", i, page, err)
+		}
+		after = &analysis.TimelineCursor{ClaimID: want.Evidence.ClaimID, Day: want.SortDay}
+	}
+	end, err := graphStore.ReadTimeline(ctx, investigation, after, 1)
+	if err != nil || len(end.Items) != 0 {
+		t.Fatalf("end of timeline = %+v, %v", end, err)
+	}
+	otherID := uuid.NewString()
+	seedDecisionTestInvestigation(t, ctx, pool, otherID, "Other timeline")
+	other, err := graphStore.ReadTimeline(ctx, uuid.MustParse(otherID), nil, 50)
+	if err != nil || len(other.Items) != 0 {
+		t.Fatalf("other investigation timeline = %+v, %v", other, err)
+	}
 
 	var relationshipID string
 	if err := pool.QueryRow(ctx, `
@@ -301,6 +402,16 @@ func TestFactualRelationshipsFromIngestionAndReview(t *testing.T) {
 	}
 	assertEvidenceCount(0, 3)
 	assertIndependentSupport(1)
+	afterRevert, err := graphStore.ReadTimeline(ctx, investigation, nil, 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, item := range afterRevert.Items {
+		if item.Evidence.ClaimID != timeline.Items[0].Evidence.ClaimID &&
+			seen[item.Evidence.ClaimID] && (item.Kind != "event" || item.RelatedEntity != nil) {
+			t.Fatalf("timeline item retained reverted mapping: %+v", item)
+		}
+	}
 	details, err = graphStore.ReadRelationship(ctx, relationshipUUID, nil, 50)
 	if err != nil || len(details.Evidence) != 1 || details.ShareExact == nil ||
 		*details.ShareExact != "99.999999999999999" || details.Share == nil || *details.Share != 100 {

@@ -927,6 +927,8 @@ export interface components {
             investigation_id: string;
             state_version: number;
             items: components["schemas"]["TimelineItem"][];
+            /** @description Непрозрачный указатель на следующую страницу шкалы */
+            next_cursor: string | null;
         };
         TimelineItem: {
             key: string;
@@ -935,9 +937,15 @@ export interface components {
             title: string;
             subject: components["schemas"]["EntitySummary"];
             related_entity: components["schemas"]["EntitySummary"] | null;
+            /**
+             * Format: date
+             * @description Дата-якорь события из claim, отдельно от границ действия
+             */
+            event_date: string | null;
+            event_date_precision: components["schemas"]["DatePrecision"];
             temporal: components["schemas"]["TemporalSpan"];
             evidence: components["schemas"]["EvidenceSummary"][];
-        };
+        } & (unknown & unknown);
         ClaimEvidence: {
             claim: components["schemas"]["ClaimDetails"];
             source_record: components["schemas"]["SourceRecordDetails"];
@@ -1614,7 +1622,11 @@ export interface operations {
     };
     getInvestigationTimeline: {
         parameters: {
-            query?: never;
+            query?: {
+                limit?: components["parameters"]["PageLimit"];
+                /** @description Непрозрачный указатель на следующую страницу */
+                cursor?: components["parameters"]["Cursor"];
+            };
             header?: {
                 /** @description Диагностический идентификатор клиента. Если значение отсутствует или не проходит безопасную проверку, API создаёт новый идентификатор и возвращает его в одноимённом заголовке ответа. */
                 "X-Request-ID"?: components["parameters"]["RequestID"];
@@ -1636,7 +1648,9 @@ export interface operations {
                     "application/json": components["schemas"]["InvestigationTimeline"];
                 };
             };
+            400: components["responses"]["ProblemResponse"];
             404: components["responses"]["ProblemResponse"];
+            500: components["responses"]["ProblemResponse"];
         };
     };
     getRelationship: {

@@ -82,7 +82,8 @@ func run() error {
 		investigationCreator,
 	).WithArtifactTimeouts(cfg.ObjectStore.ReadTimeout, cfg.HTTP.WriteTimeout).
 		WithReviewDecisions(reviewStore).WithReviews(reviewStore).WithEntities(reviewStore).
-		WithSourceRecords(investigationStore).WithOfficerTypeConfirmation(reviewStore).WithGraph(investigationStore)
+		WithSourceRecords(investigationStore).WithOfficerTypeConfirmation(reviewStore).
+		WithGraph(investigationStore).WithTimeline(investigationStore)
 	server := router.NewServer(cfg, logger, handler)
 
 	errCh := make(chan error, 1)
