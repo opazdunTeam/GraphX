@@ -30,18 +30,19 @@ func (h *Handler) GetInvestigationStatus(
 	}
 	summary := snapshot.Summarize()
 	dto := generated.InvestigationStatus{
-		Id:                 id,
-		Status:             generated.InvestigationState(snapshot.Status),
-		Stage:              generated.InvestigationStage(snapshot.Stage),
-		StateVersion:       snapshot.StateVersion,
-		PendingReviewCount: snapshot.PendingReviewCount,
-		ReviewCount:        &snapshot.ReviewCount,
-		RequiresAction:     snapshot.PendingReviewCount > 0 || len(summary.Actions) > 0,
-		Sources:            make([]generated.SourceStatus, 0, len(summary.Sources)),
-		SourceActions:      make([]generated.SourceAction, 0, len(summary.Actions)),
-		UpdatedAt:          summary.UpdatedAt.UTC(),
-		SubjectName:        snapshot.SubjectName,
-		RootEntityId:       snapshot.RootEntityID,
+		Id:                     id,
+		Status:                 generated.InvestigationState(snapshot.Status),
+		Stage:                  generated.InvestigationStage(snapshot.Stage),
+		StateVersion:           snapshot.StateVersion,
+		PendingReviewCount:     snapshot.PendingReviewCount,
+		ReviewCount:            &snapshot.ReviewCount,
+		RequiresAction:         snapshot.PendingReviewCount > 0 || snapshot.PendingOfficerRecordID != nil || len(summary.Actions) > 0,
+		Sources:                make([]generated.SourceStatus, 0, len(summary.Sources)),
+		SourceActions:          make([]generated.SourceAction, 0, len(summary.Actions)),
+		UpdatedAt:              summary.UpdatedAt.UTC(),
+		SubjectName:            snapshot.SubjectName,
+		RootEntityId:           snapshot.RootEntityID,
+		PendingOfficerRecordId: snapshot.PendingOfficerRecordID,
 	}
 	dto.Progress.ActiveJobs = summary.ActiveJobs
 	dto.Progress.TerminalJobs = summary.TerminalJobs

@@ -457,6 +457,11 @@ export interface components {
             /** @description Есть открытый review или действие по источнику */
             requires_action: boolean;
             pending_review_count: number;
+            /**
+             * Format: uuid
+             * @description Первая запись ICIJ, чей тип можно уточнить. Поле отсутствует, когда таких записей нет.
+             */
+            pending_officer_record_id?: string;
             review_count?: number;
             subject_name?: string;
             /** Format: uuid */
@@ -473,7 +478,7 @@ export interface components {
         SourceStatus: {
             source_code: string;
             source_name?: string;
-            /** @description Число сохранённых записей этого источника в расследовании */
+            /** @description Число записей этого источника в списке результатов расследования */
             record_count?: number;
             status: components["schemas"]["SourceAggregateState"];
             active_job_count: number;
@@ -595,6 +600,10 @@ export interface components {
             /** @enum {string} */
             confirmed_officer_type?: "person";
             officer_type_reason?: string;
+            /** Format: uuid */
+            officer_type_basis_claim_id?: string;
+            /** Format: uri */
+            officer_type_basis_url?: string;
             attributes: components["schemas"]["ReviewAttribute"][];
         };
         ReviewAttribute: {
@@ -1244,13 +1253,23 @@ export interface operations {
                 /**
                  * @example {
                  *       "entity_type": "person",
-                 *       "reason": "Биография в публикации об этой записи ICIJ подтверждает, что это человек."
+                 *       "basis_url": "https://example.org/biography"
                  *     }
                  */
                 "application/json": {
                     entity_type: components["schemas"]["OfficerEntityType"];
                     /** @description Сведения, подтверждающие тип, и их источник. Требуется символ вне Unicode White_Space. Нулевой символ запрещён. */
-                    reason: string;
+                    reason?: string;
+                    /**
+                     * Format: uuid
+                     * @description Утверждение той же исходной записи, выбранной как основание.
+                     */
+                    basis_claim_id?: string;
+                    /**
+                     * Format: uri
+                     * @description HTTPS-ссылка с доменным именем на внешний материал. Сервер не загружает содержимое по ссылке.
+                     */
+                    basis_url?: string;
                 };
             };
         };

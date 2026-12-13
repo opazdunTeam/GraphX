@@ -10,7 +10,7 @@ import (
 )
 
 const investigationSourceRecordsSQL = `
-	with jobs as materialized (
+	with ` + icijOfficerDuplicatesSQL + `, jobs as materialized (
 		select job.id, job.purpose
 		from source_jobs job join sources source on source.id = job.source_id
 		where job.investigation_id = $1 and source.code = $3
@@ -21,6 +21,7 @@ const investigationSourceRecordsSQL = `
 		join processing_runs run on run.source_job_result_id = result.id
 		join source_records record on record.processing_run_id = run.id
 		where ($4::uuid is null or record.id > $4)
+			and ($3 <> 'icij' or not exists (select 1 from icij_officer_duplicates duplicate where duplicate.id = record.id))
 		order by record.id
 		limit $5
 	)

@@ -132,7 +132,7 @@ describe('Запуск расследования', () => {
     expect(request.mock.calls[0]?.[0]).toBe('/api/v1/sources')
     expect(
       wrapper
-        .findAll('input[type=checkbox]')
+        .findAll('input[name=source-mode]')
         .map((input) => input.attributes('value')),
     ).toEqual(['fixture'])
     await wrapper.get('[name=subject-name]').setValue('  Ада Лавлейс  ')
@@ -150,9 +150,9 @@ describe('Запуск расследования', () => {
     await flushPromises()
     expect(router.currentRoute.value.path).toBe(path)
     expect(wrapper.get('h1').text()).toBe('Статус расследования')
-    expect(wrapper.text()).toContain('Принято в работу')
+    expect(wrapper.text()).toContain('Расследование запущено')
     expect(request.mock.calls.at(-1)?.[0]).toBe(`/api/v1${path}`)
-    expect(wrapper.text()).toContain('0 из 1 известных')
+    expect(wrapper.text()).toContain('0 из 1')
     expect(wrapper.get('.source-status-list').text()).toContain(
       'Ожидает запуска',
     )
@@ -191,7 +191,8 @@ describe('Запуск расследования', () => {
     await wrapper.get('form').trigger('submit')
     expect(wrapper.text()).toContain('Выберите хотя бы один доступный источник')
     expect(posts()).toHaveLength(0)
-    await wrapper.get('input[value=registry]').setValue(true)
+    expect(wrapper.find('[data-source=registry]').exists()).toBe(true)
+    await wrapper.get('input[value=real]').setValue(true)
     await wrapper.get('form').trigger('submit')
     await flushPromises()
     expect(JSON.parse(String(posts()[0]?.body))).toEqual({
@@ -246,7 +247,7 @@ describe('Запуск расследования', () => {
     expect(wrapper.text()).toContain('api-request')
     await wrapper.get('.error-state button').trigger('click')
     await flushPromises()
-    expect(wrapper.find('input[type=checkbox]').exists()).toBe(false)
+    expect(wrapper.find('input[name=source-mode]').exists()).toBe(false)
     expect(wrapper.text()).toContain('Нет доступных источников')
     expect(wrapper.get('button[type=submit]').attributes()).toHaveProperty(
       'disabled',
@@ -265,7 +266,69 @@ describe('Запуск расследования', () => {
     expect(wrapper.find('input[value=fixture]').exists()).toBe(true)
     await wrapper.get('select').setValue('organization')
     expect(wrapper.text()).toContain('Нет доступных источников')
-    expect(wrapper.find('input[type=checkbox]').exists()).toBe(false)
+    expect(wrapper.find('input[name=source-mode]').exists()).toBe(false)
     expect(posts()).toHaveLength(0)
+  })
+
+  it('показывает список и отправляет все доступные реальные источники выбранного типа', async () => {
+    request
+      .mockResolvedValueOnce(
+        catalog([
+          fixture,
+          { ...fixture, code: 'icij', name: 'ICIJ' },
+          { ...fixture, code: 'registry', name: 'Реестр' },
+          { ...fixture, code: 'disabled', enabled: false },
+          { ...fixture, code: 'organization', entity_types: ['organization'] },
+        ]),
+      )
+      .mockResolvedValueOnce(acceptance())
+    wrapper = mountApp()
+    await flushPromises()
+    const demo = wrapper.get<HTMLInputElement>('input[value=fixture]')
+    const group = wrapper.get<HTMLInputElement>('input[value=real]')
+    const preview = wrapper.get('.source-list-button')
+    expect(preview.attributes('aria-expanded')).toBe('false')
+    await preview.trigger('click')
+    expect(preview.attributes('aria-expanded')).toBe('true')
+    expect(
+      wrapper.findAll('#real-source-list li').map((item) => item.text()),
+    ).toEqual(['ICIJ', 'Реестр'])
+    expect(group.element.checked).toBe(false)
+    await demo.setValue(true)
+    await group.setValue(true)
+    expect(demo.element.checked).toBe(false)
+    await wrapper.get('[name=subject-name]').setValue('Ада')
+    await wrapper.get('form').trigger('submit')
+    expect(JSON.parse(String(posts()[0]?.body))).toEqual({
+      subject: { type: 'person', name: 'Ада' },
+      limits: { sources: ['icij', 'registry'] },
+    })
+  })
+
+  it('закрывает список источников после ухода курсора с кнопки и списка', async () => {
+    request.mockResolvedValueOnce(
+      catalog([fixture, { ...fixture, code: 'icij', name: 'ICIJ' }]),
+    )
+    wrapper = mountApp()
+    await flushPromises()
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    try {
+      const button = wrapper.get('.source-list-button')
+      const popup = wrapper.get('.source-list-popup')
+      await button.trigger('pointerenter')
+      expect(button.attributes('aria-expanded')).toBe('false')
+      await button.trigger('click')
+      await button.trigger('pointerleave')
+      await vi.advanceTimersByTimeAsync(200)
+      await popup.trigger('pointerenter')
+      await vi.advanceTimersByTimeAsync(600)
+      expect(button.attributes('aria-expanded')).toBe('true')
+
+      await popup.trigger('pointerleave')
+      await vi.advanceTimersByTimeAsync(500)
+      expect(button.attributes('aria-expanded')).toBe('false')
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })

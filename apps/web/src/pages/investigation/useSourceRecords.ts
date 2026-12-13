@@ -10,6 +10,7 @@ export function useSourceRecords(
   investigationId: () => string,
   sourceCode: () => string,
   revision: () => string,
+  targetRecord: () => string | undefined,
 ) {
   const expanded = ref(false)
   const page = shallowRef<InvestigationSourceRecordPage>()
@@ -47,6 +48,7 @@ export function useSourceRecords(
         error.value = undefined
         const requestRevision = revision()
         const pageCount = append ? 1 : Math.max(loadedPages.value, 1)
+        const target = append ? undefined : targetRecord()?.toLowerCase()
         const items = [...(previous?.items ?? [])]
         const signal = AbortSignal.any([
           lifetime.signal,
@@ -65,7 +67,10 @@ export function useSourceRecords(
             items.push(...next.items)
             cursor = next.next_cursor ?? undefined
             fetched++
-          } while (cursor && fetched < pageCount)
+          } while (
+            cursor &&
+            (fetched < pageCount || (target && cursor.toLowerCase() < target))
+          )
           if (lifetime.signal.aborted) return
           page.value = { items, next_cursor: cursor ?? null }
           if (!append) revisionAtLoad.value = requestRevision
@@ -91,6 +96,7 @@ export function useSourceRecords(
 
       void load()
     },
+    { immediate: true },
   )
 
   watch([hasUpdates, loading], ([changed, busy]) => {

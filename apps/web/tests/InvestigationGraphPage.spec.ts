@@ -223,7 +223,7 @@ describe('Компактный граф расследования', () => {
     expect(wrapper.get('g.node.selected').attributes('aria-label')).toContain(
       'Ирина Волкова',
     )
-    await action('К статусу расследования')
+    await action('Обзор')
     await action('Граф')
     expect(router.currentRoute.value.query.selected).toBe(`node:${person}`)
   })
@@ -251,11 +251,11 @@ describe('Компактный граф расследования', () => {
     expect(wrapper.text()).toContain('12.5000 %')
     await action('Доказательство')
     expect(wrapper.text()).toContain('Фрагмент из оригинала')
-    expect(wrapper.text()).toContain('Открыть оригинал')
+    expect(wrapper.text()).toContain('Скачать оригинал')
     await action('Ещё доказательства')
     expect(wrapper.text()).toContain('second fixture')
     expect(wrapper.text()).toContain('Фрагмент из оригинала')
-    await action('К карточке сущности')
+    await action('Карточка')
     await action('Граф')
     expect(wrapper.get('#graph-edge-title').text()).toContain('Факт')
     expect(router.currentRoute.value.query.view).toBe('list')
@@ -302,7 +302,7 @@ describe('Компактный граф расследования', () => {
     expect(wrapper.get('#graph-edge-title').text()).toContain('Факт')
     expect(wrapper.text()).toContain('Фрагмент из оригинала')
     await action('Повторить')
-    expect(wrapper.text()).toContain('В графе пока нет связей')
+    expect(wrapper.text()).toContain('В текущем графе нет связей')
     expect(wrapper.find('#graph-edge-title').exists()).toBe(false)
     expect(router.currentRoute.value.query.selected).toBeUndefined()
   })
@@ -326,9 +326,9 @@ describe('Компактный граф расследования', () => {
     await action('Список')
     expect(wrapper.text()).toContain('Граф недоступен')
     await action('Повторить')
-    expect(wrapper.text()).toContain('В графе пока нет сущностей и связей')
+    expect(wrapper.text()).toContain('В графе пока нет карточек')
     await action('Схема')
-    expect(wrapper.text()).toContain('В графе пока нет сущностей и связей')
+    expect(wrapper.text()).toContain('В графе пока нет карточек')
   })
 
   it('сохраняет открытое доказательство со второй страницы при изменении краткого списка', async () => {

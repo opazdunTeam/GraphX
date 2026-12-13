@@ -14,6 +14,7 @@ export type InvestigationStatusSnapshot = Pick<
   | 'progress'
   | 'partial_result'
   | 'pending_review_count'
+  | 'pending_officer_record_id'
   | 'review_count'
   | 'subject_name'
   | 'root_entity_id'

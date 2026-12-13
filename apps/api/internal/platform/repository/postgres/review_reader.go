@@ -107,6 +107,8 @@ const reviewDetailSQL = `
 				record.record_type,
 				confirmation.entity_type as confirmed_officer_type,
 				confirmation.reason as officer_type_reason,
+				confirmation.basis_claim_id as officer_type_basis_claim_id,
+				confirmation.basis_url as officer_type_basis_url,
 				record.external_id,
 				source.code as source_code,
 				` + reviewDisplayNameSQL + ` as display_name,
@@ -226,10 +228,12 @@ const reviewDetailSQL = `
 							and claim.kind = 'attribute'
 					), '[]'::jsonb)
 				) || case when review.confirmed_officer_type is null then '{}'::jsonb
-					else jsonb_build_object(
+					else jsonb_strip_nulls(jsonb_build_object(
 						'confirmed_officer_type', review.confirmed_officer_type,
-						'officer_type_reason', review.officer_type_reason
-					) end,
+						'officer_type_reason', review.officer_type_reason,
+						'officer_type_basis_claim_id', review.officer_type_basis_claim_id,
+						'officer_type_basis_url', review.officer_type_basis_url
+					)) end,
 				'status', review.status,
 				'lock_version', review.lock_version,
 				'algorithm_version', review.algorithm_version,

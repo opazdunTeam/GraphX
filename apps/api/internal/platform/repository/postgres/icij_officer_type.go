@@ -12,7 +12,7 @@ import (
 	"github.com/opazdunTeam/GraphX/apps/api/internal/platform/apperrors"
 )
 
-func (s *Store) ConfirmOfficerType(ctx context.Context, investigationID, recordID uuid.UUID, entityType, reason string) error {
+func (s *Store) ConfirmOfficerType(ctx context.Context, investigationID, recordID uuid.UUID, confirmation investigations.OfficerTypeConfirmation) error {
 	ctx, cancel := context.WithTimeout(ctx, reviewDecisionTransactionTimeout)
 	defer cancel()
 	return s.withinCandidateSnapshot(ctx, func(tx *Store) error {
@@ -30,12 +30,14 @@ func (s *Store) ConfirmOfficerType(ctx context.Context, investigationID, recordI
 			return fmt.Errorf("lock investigation for Officer confirmation: %w", err)
 		}
 
-		var storedType, storedReason string
+		var same bool
 		err = tx.db.QueryRow(ctx, `
-			select entity_type, reason from icij_officer_type_confirmations where source_record_id = $1
-		`, recordID).Scan(&storedType, &storedReason)
+			select entity_type = $2 and reason is not distinct from $3
+				and basis_claim_id is not distinct from $4 and basis_url is not distinct from $5
+			from icij_officer_type_confirmations where source_record_id = $1
+		`, recordID, confirmation.EntityType, confirmation.Reason, confirmation.ClaimID, confirmation.URL).Scan(&same)
 		switch {
-		case err == nil && storedType == entityType && storedReason == reason:
+		case err == nil && same:
 			return nil
 		case err == nil:
 			return investigations.ErrOfficerTypeConflict
@@ -45,12 +47,25 @@ func (s *Store) ConfirmOfficerType(ctx context.Context, investigationID, recordI
 			return investigations.ErrOfficerTypeConflict
 		}
 
+		if confirmation.ClaimID != nil {
+			var belongs bool
+			err = tx.db.QueryRow(ctx, `
+				select exists (select 1 from claims where id = $1 and subject_source_record_id = $2)
+			`, confirmation.ClaimID, recordID).Scan(&belongs)
+			if err != nil {
+				return fmt.Errorf("check Officer basis claim: %w", err)
+			}
+			if !belongs {
+				return apperrors.ErrInvalidInput
+			}
+		}
 		if _, err := tx.db.Exec(ctx, `
-			insert into icij_officer_type_confirmations (source_record_id, entity_type, reason) values ($1, $2, $3)
-		`, recordID, entityType, reason); err != nil {
+			insert into icij_officer_type_confirmations (source_record_id, entity_type, reason, basis_claim_id, basis_url)
+			values ($1, $2, $3, $4, $5)
+		`, recordID, confirmation.EntityType, confirmation.Reason, confirmation.ClaimID, confirmation.URL); err != nil {
 			return fmt.Errorf("store Officer type confirmation: %w", err)
 		}
-		if entityType == "person" {
+		if confirmation.EntityType == "person" {
 			reviewID, err := tx.createMatchReview(ctx, recordID.String(), matching.CurrentCandidateConfig(), false)
 			if err != nil {
 				return err

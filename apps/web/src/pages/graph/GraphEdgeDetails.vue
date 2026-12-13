@@ -8,7 +8,12 @@ import {
 } from '@/shared/api'
 import { ErrorState, EvidenceView, LoadingState } from '@/shared/ui'
 
-import { edgeLabels, edgeTitle, type GraphEdge } from './graphItems'
+import {
+  edgeLabels,
+  edgeTitle,
+  edgeTypeLabel,
+  type GraphEdge,
+} from './graphItems'
 
 const props = defineProps<{
   edge: GraphEdge
@@ -95,7 +100,7 @@ watch(
     <h2 id="graph-edge-title" tabindex="-1">
       {{ edgeLabels[edge.kind] }} · {{ edgeTitle(edge.data, names) }}
     </h2>
-    <p>{{ edge.data.type }}</p>
+    <p>{{ edgeTypeLabel(edge.data.type) }}</p>
     <template v-if="factual">
       <dl class="status-details">
         <div v-if="(details ?? factual).source_role">

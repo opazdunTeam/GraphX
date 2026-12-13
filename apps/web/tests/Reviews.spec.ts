@@ -11,6 +11,20 @@ import type {
   ReviewPage,
 } from '@/shared/api'
 
+const cardLookup = vi.hoisted(() => ({ enabled: false }))
+vi.mock('@/shared/ui/useInvestigationCard', async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import('@/shared/ui/useInvestigationCard')>()
+  return {
+    useInvestigationCard: (
+      ...args: Parameters<typeof actual.useInvestigationCard>
+    ) =>
+      cardLookup.enabled
+        ? actual.useInvestigationCard(...args)
+        : { value: undefined },
+  }
+})
+
 const request = vi.hoisted(() => {
   const mock = vi.fn<typeof fetch>()
   vi.stubGlobal('fetch', mock)
@@ -183,6 +197,7 @@ describe('review flow', () => {
   let wrapper: ReturnType<typeof mount>
 
   beforeEach(() => {
+    cardLookup.enabled = false
     request.mockReset()
     vi.spyOn(document, 'hidden', 'get').mockReturnValue(false)
   })
@@ -399,8 +414,10 @@ describe('review flow', () => {
       )
       .mockResolvedValueOnce(status('subject_resolution', 1))
     await open(statusPath)
-    expect(wrapper.text()).toContain('1 открыто')
-    await wrapper.get(`a[href="${listPath}"]`).trigger('click')
+    expect(wrapper.text()).toContain('Открытых проверок: 1')
+    const reviewAction = wrapper.get(`.next-action a[href="${listPath}"]`)
+    expect(reviewAction.classes()).toContain('outlined-action')
+    await reviewAction.trigger('click')
     await flushPromises()
     expect(wrapper.text()).toContain(record.display_name)
     expect(wrapper.text()).not.toContain('GB00012')
@@ -409,7 +426,8 @@ describe('review flow', () => {
     expect(request.mock.calls[2]?.[0]).toBe(
       `/api/v1${listPath}?cursor=cursor%2B1`,
     )
-    await wrapper.get(`a[href="${detailPath}"]`).trigger('click')
+    const reviewCard = wrapper.get(`.review-card[href="${detailPath}"]`)
+    await reviewCard.get('dd').trigger('click')
     await flushPromises()
     expect(request.mock.calls[3]?.[0]).toBe(`/api/v1${detailPath}`)
     for (const value of [
@@ -422,9 +440,9 @@ describe('review flow', () => {
       '0012',
       'Совпадение имени',
       'Разные даты рождения',
-      'Блокирует автоматический выбор',
+      'Требует ручной проверки',
       '0.79',
-      'не является вероятностью',
+      'не вероятность совпадения',
     ]) {
       expect(wrapper.text()).toContain(value)
     }
@@ -445,7 +463,22 @@ describe('review flow', () => {
     ).toBe(true)
   })
 
-  it('reuses the key after a network failure and resumes status polling after success', async () => {
+  it('returns to the overview without revealing the record that opened the review', async () => {
+    request
+      .mockResolvedValueOnce(Response.json(detail))
+      .mockResolvedValueOnce(status('subject_resolution', 1))
+    await open(`${detailPath}?source=fixture&record=${recordId}&derived=1`)
+    const target = `${statusPath}?derived=1`
+    expect(
+      wrapper.findAll(`a[href="${target}"]`).map((link) => link.text()),
+    ).toEqual(['Обзор', 'К статусу без решения'])
+    await wrapper.get(`nav a[href="${target}"]`).trigger('click')
+    await flushPromises()
+    expect(router.currentRoute.value.fullPath).toBe(target)
+    expect(wrapper.find('.source-results-body').exists()).toBe(false)
+  })
+
+  it('reuses the key after a network failure and offers the saved card and overview', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
     request
       .mockResolvedValueOnce(
@@ -471,7 +504,7 @@ describe('review flow', () => {
       .mockResolvedValueOnce(status('enrichment', 0))
       .mockResolvedValueOnce(status('enrichment', 0))
     await open(detailPath)
-    expect(wrapper.text()).toContain('Кандидатов нет')
+    expect(wrapper.text()).toContain('Похожих карточек не найдено')
     await wrapper.get('input[value="none_of_above"]').setValue()
     await wrapper.get('form').trigger('submit')
     await flushPromises()
@@ -495,15 +528,12 @@ describe('review flow', () => {
       candidate_id: null,
       reason: null,
     })
+    expect(router.currentRoute.value.path).toBe(detailPath)
+    expect(wrapper.text()).toContain('Решение сохранено')
+    expect(wrapper.get('.decision-result a').text()).toBe('Открыть карточку')
+    await wrapper.get(`a[href="${statusPath}"]`).trigger('click')
+    await flushPromises()
     expect(router.currentRoute.value.path).toBe(statusPath)
-    expect(wrapper.text()).toContain('Нет активных заданий')
-    expect(
-      wrapper
-        .get(
-          `a[href="/investigations/${investigationId}/entities/${entityId}"]`,
-        )
-        .text(),
-    ).toBe('Открыть сущность')
     await vi.advanceTimersByTimeAsync(3000)
     expect(request.mock.calls.slice(5).map(([url]) => url)).toEqual(
       Array(2).fill(`/api/v1${statusPath}`),
@@ -565,13 +595,7 @@ describe('review flow', () => {
     await wrapper.get('form').trigger('submit')
     await flushPromises()
     expect(wrapper.text()).toContain('Выбран кандидат «Возможный кандидат»')
-    expect(
-      wrapper
-        .get(
-          `a[href="/investigations/${investigationId}/entities/${entityId}"]`,
-        )
-        .text(),
-    ).toBe('Открыть сущность')
+    expect(wrapper.get('.decision-result a').text()).toBe('Открыть карточку')
     expect(wrapper.find('button[type="submit"]').exists()).toBe(false)
   })
 
@@ -627,5 +651,45 @@ describe('review flow', () => {
     expect(
       request.mock.calls.filter(([, options]) => options?.method === 'POST'),
     ).toHaveLength(1)
+  })
+
+  it('finds the existing card when entering directly through the review list', async () => {
+    cardLookup.enabled = true
+    const snapshot = await status('analysis', 0).json()
+    request
+      .mockResolvedValueOnce(Response.json({ items: [], next_cursor: null }))
+      .mockResolvedValueOnce(
+        Response.json({ ...snapshot, root_entity_id: entityId }),
+      )
+      .mockResolvedValueOnce(
+        Response.json({
+          id: entityId,
+          display_name: 'Карточка расследования',
+          type: 'person',
+          names: [],
+          identifiers: [],
+          attributes: [],
+        }),
+      )
+    await router.push({ path: listPath, state: { resolvedEntityId: null } })
+    await open(listPath)
+    const cardPath = `/investigations/${investigationId}/entities/${entityId}`
+    await wrapper.get(`nav a[href="${cardPath}"]`).trigger('click')
+    await flushPromises()
+    expect(router.currentRoute.value.path).toBe(
+      `/investigations/${investigationId}/entities/${entityId}`,
+    )
+    expect(wrapper.get('h1').text()).toBe('Карточка расследования')
+  })
+
+  it('disables the card until the investigation has a confirmed root', async () => {
+    cardLookup.enabled = true
+    request
+      .mockResolvedValueOnce(Response.json({ items: [], next_cursor: null }))
+      .mockResolvedValueOnce(status('subject_resolution', 1))
+    await router.push({ path: listPath, state: { resolvedEntityId: null } })
+    await open(listPath)
+    expect(wrapper.get('nav [aria-disabled=true]').text()).toBe('Карточка')
+    expect(wrapper.find('nav a[href*="open=card"]').exists()).toBe(false)
   })
 })

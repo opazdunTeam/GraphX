@@ -15,15 +15,16 @@ type StatusReader interface {
 }
 
 type StatusSnapshot struct {
-	Status             string
-	Stage              string
-	StateVersion       int
-	PendingReviewCount int
-	ReviewCount        int
-	UpdatedAt          time.Time
-	Jobs               []StatusJob
-	SubjectName        *string
-	RootEntityID       *uuid.UUID
+	Status                 string
+	Stage                  string
+	StateVersion           int
+	PendingReviewCount     int
+	ReviewCount            int
+	UpdatedAt              time.Time
+	Jobs                   []StatusJob
+	SubjectName            *string
+	RootEntityID           *uuid.UUID
+	PendingOfficerRecordID *uuid.UUID
 }
 
 type StatusJob struct {

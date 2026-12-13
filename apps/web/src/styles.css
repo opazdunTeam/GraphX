@@ -58,6 +58,69 @@ textarea {
   outline-offset: 3px;
 }
 
+.investigation-nav {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.25rem 1rem;
+  margin-bottom: 1.25rem;
+  border-bottom: 1px solid var(--line);
+}
+
+.investigation-nav :is(a, span) {
+  padding: 0.65rem 0.2rem;
+  color: var(--ink-soft);
+  text-decoration: none;
+  border-bottom: 2px solid transparent;
+}
+
+.investigation-nav :is(a:hover, a.current) {
+  color: var(--blue-dark);
+  border-bottom-color: var(--blue);
+}
+
+.investigation-nav .unavailable {
+  color: var(--muted);
+}
+
+.choice {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.choice legend {
+  margin-bottom: 0.4rem;
+  font-weight: 600;
+}
+
+.choice label {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  padding: 0.55rem 0.75rem;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--white);
+  cursor: pointer;
+}
+
+.choice label:has(input:checked) {
+  border-color: var(--blue);
+  background: var(--blue-soft);
+}
+
+.choice input {
+  accent-color: var(--blue);
+}
+
+button:disabled {
+  cursor: not-allowed;
+  opacity: 0.56;
+}
+
 .visually-hidden {
   position: absolute;
   width: 1px;
@@ -176,7 +239,7 @@ textarea {
   grid-template-columns: minmax(0, 1fr);
 }
 
-.investigation-form fieldset {
+.investigation-form fieldset:not(.choice) {
   display: grid;
   min-width: 0;
   gap: 1.25rem;
@@ -196,8 +259,8 @@ textarea {
   grid-template-columns: minmax(8rem, 0.8fr) minmax(0, 1.2fr);
 }
 
-.investigation-form label,
-.officer-type-form label {
+.investigation-form :is(.subject-fields, .identifier-fields) label,
+.officer-type-form .officer-field {
   display: grid;
   gap: 0.42rem;
   color: var(--ink-soft);
@@ -227,9 +290,9 @@ textarea {
   font-size: 0.875rem;
 }
 
-.investigation-form input:not([type='checkbox']),
+.investigation-form input:not([type='checkbox'], [type='radio']),
 .investigation-form select,
-.officer-type-form :is(select, textarea) {
+.officer-type-form :is(input[type='url'], textarea) {
   width: 100%;
   min-width: 0;
   min-height: 46px;
@@ -247,12 +310,8 @@ textarea {
 }
 
 .investigation-form :is(input, select):disabled,
-.officer-type-form :is(select, textarea):disabled {
+.officer-type-form :is(input, textarea):disabled {
   opacity: 0.65;
-}
-
-.officer-type-form label {
-  width: 100%;
 }
 
 .officer-type-form textarea {
@@ -361,6 +420,16 @@ textarea {
 .async-state button:hover {
   border-color: #a7b8d2;
   background: var(--surface);
+}
+
+.secondary-action.outlined-action {
+  border-color: var(--blue);
+  color: var(--blue-dark);
+}
+
+.secondary-action.outlined-action:is(:hover, :focus-visible) {
+  border-color: var(--blue-dark);
+  background: var(--blue-soft);
 }
 
 .validation-error,

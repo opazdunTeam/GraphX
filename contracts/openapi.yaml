@@ -205,7 +205,24 @@ paths:
             schema:
               type: object
               additionalProperties: false
-              required: [entity_type, reason]
+              required: [entity_type]
+              if:
+                required: [basis_claim_id]
+                properties:
+                  basis_claim_id: { type: string }
+              then:
+                not:
+                  required: [basis_url]
+                  properties:
+                    basis_url: { type: string }
+              else:
+                anyOf:
+                  - required: [reason]
+                    properties:
+                      reason: { type: string }
+                  - required: [basis_url]
+                    properties:
+                      basis_url: { type: string }
               properties:
                 entity_type:
                   $ref: "#/components/schemas/OfficerEntityType"
@@ -215,9 +232,20 @@ paths:
                   maxLength: 1000
                   pattern: '^[^\u0000]*[^\u0000\u0009-\u000D\u0020\u0085\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000][^\u0000]*$'
                   description: Сведения, подтверждающие тип, и их источник. Требуется символ вне Unicode White_Space. Нулевой символ запрещён.
+                basis_claim_id:
+                  type: string
+                  format: uuid
+                  description: Утверждение той же исходной записи, выбранной как основание.
+                basis_url:
+                  type: string
+                  format: uri
+                  maxLength: 2000
+                  pattern: '^https://([A-Za-z0-9-]+\.)+[A-Za-z][A-Za-z0-9-]*\.?(:([0-9]{1,4}|[0-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5]))?([/?#]([A-Za-z0-9._~!$&''()*+,;=:@/?#-]|%[0-9A-Fa-f]{2})*)?$'
+                  not: { pattern: '#.*#' }
+                  description: HTTPS-ссылка с доменным именем на внешний материал. Сервер не загружает содержимое по ссылке.
             example:
               entity_type: person
-              reason: Биография в публикации об этой записи ICIJ подтверждает, что это человек.
+              basis_url: https://example.org/biography
       responses:
         "204":
           description: Тип подтверждён
@@ -957,6 +985,10 @@ components:
         pending_review_count:
           type: integer
           minimum: 0
+        pending_officer_record_id:
+          type: string
+          format: uuid
+          description: Первая запись ICIJ, чей тип можно уточнить. Поле отсутствует, когда таких записей нет.
         review_count:
           type: integer
           minimum: 0
@@ -1002,7 +1034,7 @@ components:
         record_count:
           type: integer
           minimum: 0
-          description: Число сохранённых записей этого источника в расследовании
+          description: Число записей этого источника в списке результатов расследования
         status:
           $ref: "#/components/schemas/SourceAggregateState"
         active_job_count:
@@ -1270,6 +1302,12 @@ components:
         officer_type_reason:
           type: string
           maxLength: 1000
+        officer_type_basis_claim_id:
+          type: string
+          format: uuid
+        officer_type_basis_url:
+          type: string
+          format: uri
         attributes:
           type: array
           items:

@@ -12,7 +12,14 @@ const SourceRecordPageSize = 20
 var ErrOfficerTypeConflict = errors.New("Officer type confirmation conflicts with current state")
 
 type OfficerTypeConfirmer interface {
-	ConfirmOfficerType(context.Context, uuid.UUID, uuid.UUID, string, string) error
+	ConfirmOfficerType(context.Context, uuid.UUID, uuid.UUID, OfficerTypeConfirmation) error
+}
+
+type OfficerTypeConfirmation struct {
+	EntityType string
+	Reason     *string
+	ClaimID    *uuid.UUID
+	URL        *string
 }
 
 type SourceRecordReader interface {

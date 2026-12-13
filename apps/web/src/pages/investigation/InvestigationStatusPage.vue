@@ -1,18 +1,34 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { RouterLink, useRoute, useRouter } from 'vue-router'
 
 import { isUuid, type InvestigationStatusSnapshot } from '@/shared/api'
-import { EmptyState, ErrorState, LoadingState } from '@/shared/ui'
+import {
+  EmptyState,
+  ErrorState,
+  InvestigationHeading,
+  InvestigationNavigation,
+  LoadingState,
+} from '@/shared/ui'
 
 import SourceRecords from './SourceRecords.vue'
 import { useInvestigationStatus } from './useInvestigationStatus'
 
 const route = useRoute()
-const { options } = useRouter()
+const router = useRouter()
+const { options } = router
 const investigationId = computed(() => String(route.params.id))
 const { snapshot, error, loading, refresh } =
   useInvestigationStatus(investigationId)
+const pendingType = computed(() => snapshot.value?.pending_officer_record_id)
+const showIciJ = ref<{ id: string }>()
+function showOfficer() {
+  const id = pendingType.value
+  if (id) showIciJ.value = { id }
+}
+watch(investigationId, () => {
+  showIciJ.value = undefined
+})
 
 const investigationLabels: Record<
   InvestigationStatusSnapshot['status'],
@@ -64,21 +80,25 @@ const resolvedEntityId = computed(() => {
   const saved = options.history.state.resolvedEntityId
   return isUuid(saved) ? saved : snapshot.value?.root_entity_id
 })
-
-const reviewAction = computed(() => {
-  const current = snapshot.value
-  if (!current) return undefined
-  const pending = current.pending_review_count
-  if (pending > 0) return `Проверить совпадения (${pending} открыто)`
-  if (
-    current.review_count === undefined ||
-    current.review_count > 0 ||
-    resolvedEntityId.value
-  ) {
-    return 'Проверки совпадений'
-  }
-  return undefined
-})
+const needsOfficerType = computed(
+  () => !!pendingType.value && !resolvedEntityId.value,
+)
+watch(
+  [() => route.query.open, snapshot],
+  ([open, current]) => {
+    if (open !== 'card' || !current || route.name !== 'investigation-status')
+      return
+    const entityId = current.root_entity_id ?? resolvedEntityId.value
+    if (!entityId) return
+    void router.replace({
+      name: 'entity-detail',
+      params: { id: investigationId.value, entityId },
+      query: { ...route.query, open: undefined },
+      state: { resolvedEntityId: entityId },
+    })
+  },
+  { immediate: true },
+)
 
 const idle = computed(
   () =>
@@ -86,8 +106,10 @@ const idle = computed(
     snapshot.value.progress.active_jobs === 0,
 )
 const statusTone = computed(() => {
+  if (needsOfficerType.value || snapshot.value?.pending_review_count)
+    return 'action_required'
   if (!idle.value) return snapshot.value?.status
-  return snapshot.value?.pending_review_count ? 'action_required' : 'pending'
+  return resolvedEntityId.value ? 'completed' : 'pending'
 })
 function sourceRevision(recordCount?: number) {
   const current = snapshot.value
@@ -103,44 +125,64 @@ function sourceRevision(recordCount?: number) {
 const statusLabel = computed(() => {
   const current = snapshot.value
   if (!current) return ''
-  if (idle.value) {
-    return current.pending_review_count > 0
-      ? 'Ожидает проверки'
-      : 'Нет активных заданий'
-  }
+  if (current.pending_review_count || needsOfficerType.value)
+    return 'Нужно ваше решение'
+  if (
+    current.status === 'completed' &&
+    current.sources.length &&
+    current.sources.every((source) => source.status === 'not_found')
+  )
+    return 'Записей не найдено'
+  if (idle.value && resolvedEntityId.value) return 'Карточка готова'
+  if (
+    idle.value &&
+    current.sources.some((source) => (source.record_count ?? 0) > 0)
+  )
+    return 'Есть записи источников'
+  if (
+    idle.value &&
+    current.sources.length &&
+    current.sources.every((source) => source.status === 'not_found')
+  )
+    return 'Записей не найдено'
+  if (idle.value) return 'Ожидаем обновления'
   return investigationLabels[current.status]
 })
 </script>
 
 <template>
   <section class="investigation-page" aria-labelledby="page-title">
-    <header class="page-heading status-heading">
-      <div>
-        <h1 id="page-title">Статус расследования</h1>
-        <p v-if="snapshot?.subject_name" class="subject-name">
-          {{ snapshot.subject_name }}
-        </p>
-      </div>
-      <RouterLink class="secondary-action" to="/">
-        <span>Новое расследование</span>
-      </RouterLink>
-    </header>
-    <dl class="investigation-meta">
-      <div>
-        <dt>Идентификатор расследования</dt>
-        <dd class="technical-value">{{ investigationId }}</dd>
-      </div>
-      <div
+    <InvestigationHeading>
+      <h1 id="page-title">Статус расследования</h1>
+      <p v-if="snapshot?.subject_name" class="subject-name">
+        {{ snapshot.subject_name }}
+      </p>
+      <p
         v-if="options.history.state.acceptedInvestigationId === investigationId"
+        class="launch-confirmation"
+        role="status"
       >
-        <dt>Подтверждение запуска</dt>
-        <dd>
-          <span class="status-badge" data-status="running">
-            {{ 'Принято в работу' }}
-          </span>
-        </dd>
-      </div>
-    </dl>
+        Расследование запущено
+      </p>
+    </InvestigationHeading>
+    <InvestigationNavigation
+      :id="investigationId"
+      active="status"
+      :entity-id="resolvedEntityId"
+    >
+      <template #graph>
+        <RouterLink
+          :to="{
+            name: 'investigation-graph',
+            params: { id: investigationId },
+            query: route.query,
+            state: resolvedEntityId ? { resolvedEntityId } : undefined,
+          }"
+        >
+          Граф
+        </RouterLink>
+      </template>
+    </InvestigationNavigation>
     <LoadingState
       v-if="loading && !snapshot && !error"
       label="Загружаем статус расследования…"
@@ -154,9 +196,63 @@ const statusLabel = computed(() => {
       @retry="refresh"
     />
     <template v-if="snapshot">
-      <div class="state-actions">
+      <p
+        v-if="route.query.open === 'card' && !resolvedEntityId"
+        class="panel"
+        role="status"
+      >
+        У расследования пока нет карточки.
+      </p>
+      <section
+        v-if="
+          snapshot.pending_review_count || needsOfficerType || resolvedEntityId
+        "
+        class="panel next-action"
+        aria-labelledby="next-action-title"
+      >
+        <div>
+          <h2 id="next-action-title">
+            {{
+              snapshot.pending_review_count
+                ? 'Проверьте совпадение'
+                : needsOfficerType
+                  ? 'Уточните тип записи ICIJ'
+                  : 'Карточка готова'
+            }}
+          </h2>
+          <p v-if="snapshot.pending_review_count">
+            Открытых проверок: {{ snapshot.pending_review_count }}.
+          </p>
+          <p v-else-if="needsOfficerType">
+            Чтобы открыть карточку, уточните тип подходящей записи и подтвердите
+            совпадение. Остальные записи можно проверить позже.
+          </p>
+          <p v-else>
+            В карточке собраны сведения и ссылки на исходные материалы.
+          </p>
+        </div>
         <RouterLink
-          v-if="resolvedEntityId"
+          v-if="snapshot.pending_review_count"
+          class="secondary-action outlined-action"
+          :to="{
+            name: 'investigation-reviews',
+            params: { id: investigationId },
+            query: route.query,
+            state: resolvedEntityId ? { resolvedEntityId } : undefined,
+          }"
+        >
+          Проверить совпадения
+        </RouterLink>
+        <button
+          v-else-if="needsOfficerType"
+          class="primary-action"
+          type="button"
+          @click="showOfficer"
+        >
+          Уточнить тип записи
+        </button>
+        <RouterLink
+          v-else-if="resolvedEntityId"
           class="primary-action"
           :to="{
             name: 'entity-detail',
@@ -168,30 +264,9 @@ const statusLabel = computed(() => {
             state: { resolvedEntityId },
           }"
         >
-          Открыть сущность
+          Открыть карточку
         </RouterLink>
-        <RouterLink
-          v-if="reviewAction"
-          :class="resolvedEntityId ? 'secondary-action' : 'primary-action'"
-          :to="{
-            name: 'investigation-reviews',
-            params: { id: investigationId },
-          }"
-        >
-          {{ reviewAction }}
-        </RouterLink>
-        <RouterLink
-          class="secondary-action"
-          :to="{
-            name: 'investigation-graph',
-            params: { id: investigationId },
-            query: route.query,
-            state: resolvedEntityId ? { resolvedEntityId } : undefined,
-          }"
-        >
-          Граф
-        </RouterLink>
-      </div>
+      </section>
       <div class="status-overview">
         <section class="panel progress-panel" aria-labelledby="progress-title">
           <div class="panel-heading">
@@ -209,7 +284,7 @@ const statusLabel = computed(() => {
               <dt>Завершено заданий</dt>
               <dd>
                 {{ snapshot.progress.terminal_jobs }} из
-                {{ snapshot.progress.known_jobs }} известных
+                {{ snapshot.progress.known_jobs }}
               </dd>
             </div>
           </dl>
@@ -263,10 +338,6 @@ const statusLabel = computed(() => {
                   }}</span>
                 </dd>
               </div>
-              <div>
-                <dt>Попытки</dt>
-                <dd>{{ source.attempt_count }}</dd>
-              </div>
               <div v-if="source.succeeded_job_count > 0">
                 <dt>Заданий с результатом</dt>
                 <dd>{{ source.succeeded_job_count }}</dd>
@@ -294,7 +365,7 @@ const statusLabel = computed(() => {
                 v-if="source.error_detail || source.error_code"
                 class="source-error"
               >
-                <dt>Последняя проблема</dt>
+                <dt>Ошибка источника</dt>
                 <dd>{{ source.error_detail || source.error_code }}</dd>
               </div>
             </dl>
@@ -305,11 +376,23 @@ const statusLabel = computed(() => {
               :record-count="source.record_count"
               :revision="sourceRevision(source.record_count)"
               :can-confirm-officer-type="snapshot.status === 'running'"
+              :has-card="!!resolvedEntityId"
+              :show-request="
+                source.source_code === 'icij' ? showIciJ : undefined
+              "
             />
+            <details class="technical-details">
+              <summary>Технические детали источника</summary>
+              <p>Попыток: {{ source.attempt_count }}</p>
+            </details>
           </li>
         </ul>
       </section>
     </template>
+    <details class="technical-details">
+      <summary>Технические детали расследования</summary>
+      <p class="technical-value">{{ investigationId }}</p>
+    </details>
   </section>
 </template>
 
@@ -320,11 +403,37 @@ const statusLabel = computed(() => {
   font-size: 1.1rem;
   overflow-wrap: anywhere;
 }
+.launch-confirmation {
+  margin-top: 0.3rem;
+  color: var(--muted);
+}
 .status-heading > div {
   min-width: 0;
 }
 .source-status h3 {
   font-family: inherit;
   font-size: 1.05rem;
+}
+.next-action {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  margin-bottom: 1rem;
+  border-color: #bccff1;
+}
+.next-action p {
+  margin-top: 0.3rem;
+}
+.technical-details {
+  margin-top: 0.6rem;
+  color: var(--muted);
+}
+.technical-details summary {
+  cursor: pointer;
+}
+.technical-details p {
+  overflow-wrap: anywhere;
 }
 </style>

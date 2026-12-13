@@ -1,14 +1,20 @@
 <script setup lang="ts">
-import { computed } from 'vue'
-import { RouterLink, useRoute, useRouter } from 'vue-router'
+import { computed, nextTick } from 'vue'
+import { RouterLink, useRoute } from 'vue-router'
 
 import { isUuid, type MatchReview } from '@/shared/api'
-import { ErrorState, EvidenceView, LoadingState } from '@/shared/ui'
+import {
+  ErrorState,
+  EvidenceView,
+  InvestigationHeading,
+  InvestigationNavigation,
+  LoadingState,
+  overviewQuery,
+} from '@/shared/ui'
 
 import { useReviewDetail } from './useReviews'
 
 const route = useRoute()
-const router = useRouter()
 const id = computed(() => String(route.params.reviewId))
 const {
   review,
@@ -45,12 +51,35 @@ const statusLinkLabel = computed(() =>
     ? 'К статусу без решения'
     : 'К статусу расследования',
 )
+const confirmedEntity = computed(
+  () => review.value?.decision?.entity_id ?? undefined,
+)
+const reviewTitle = computed(() => {
+  const record = review.value?.source_record
+  if (review.value?.status !== 'open' || !record) return 'Проверка совпадения'
+  const type = record.confirmed_officer_type ?? record.record_type
+  return type === 'person'
+    ? 'Это тот же человек?'
+    : type === 'organization'
+      ? 'Это та же организация?'
+      : 'Проверка совпадения'
+})
+const externalBasis = computed(() => {
+  const href = review.value?.source_record.officer_type_basis_url
+  if (!href) return undefined
+  try {
+    const url = new URL(href)
+    if (url.protocol === 'https:' && !url.username && !url.password) return href
+  } catch {
+    return undefined
+  }
+  return undefined
+})
 
-const strengthLabels = { strong: 'Сильный', medium: 'Средний', weak: 'Слабый' }
 const outcomeLabels = {
-  match: 'совпадение',
-  mismatch: 'расхождение',
-  unknown: 'неизвестно',
+  match: 'Совпадает',
+  mismatch: 'Различается',
+  unknown: 'Недостаточно данных',
 }
 
 function canSelectType(type: string) {
@@ -102,30 +131,40 @@ function isNormalized({ raw_value, normalized_value }: ReviewAttribute) {
 async function save() {
   const result = await submit()
   if (result) {
-    await router.push({
-      name: 'investigation-status',
-      params: { id: result.review.investigation_id },
-      state: { resolvedEntityId: result.resolved_entity_id },
-    })
+    await nextTick()
+    document.getElementById('decision-saved')?.focus()
   }
 }
 </script>
 
 <template>
   <section class="investigation-page" aria-labelledby="page-title">
-    <header class="page-heading status-heading">
-      <h1 id="page-title">Проверка совпадения</h1>
-      <RouterLink
-        v-if="review"
-        class="secondary-action"
-        :to="{
-          name: 'investigation-reviews',
-          params: { id: review.investigation_id },
-        }"
-      >
-        К списку проверок
-      </RouterLink>
-    </header>
+    <InvestigationHeading>
+      <h1 id="page-title">
+        {{ reviewTitle }}
+      </h1>
+      <p v-if="review?.source_record.display_name">
+        {{ review.source_record.display_name }}
+      </p>
+      <template v-if="review" #action>
+        <RouterLink
+          class="secondary-action"
+          :to="{
+            name: 'investigation-reviews',
+            params: { id: review.investigation_id },
+            query: route.query,
+          }"
+        >
+          К списку проверок
+        </RouterLink>
+      </template>
+    </InvestigationHeading>
+    <InvestigationNavigation
+      v-if="review"
+      :id="review.investigation_id"
+      active="reviews"
+      :entity-id="confirmedEntity"
+    />
     <LoadingState v-if="loading && !review" label="Загружаем проверку…" />
     <ErrorState
       v-if="loadError"
@@ -136,11 +175,39 @@ async function save() {
     />
     <ErrorState
       v-if="submitError"
-      title="Решение требует проверки"
+      title="Не удалось сохранить решение"
       :description="submitError.description"
       :request-id="submitError.requestId"
     />
     <template v-if="review">
+      <section
+        v-if="review.decision"
+        class="panel decision-result"
+        aria-labelledby="decision-saved"
+      >
+        <div>
+          <h2 id="decision-saved" tabindex="-1">Решение сохранено</h2>
+          <p>
+            {{
+              review.decision.decision === 'none_of_above'
+                ? 'Создана новая карточка.'
+                : 'Запись связана с выбранной карточкой.'
+            }}
+          </p>
+        </div>
+        <RouterLink
+          v-if="isUuid(confirmedEntity)"
+          class="primary-action"
+          :to="{
+            name: 'entity-detail',
+            params: { id: review.investigation_id, entityId: confirmedEntity },
+            query: route.query,
+            state: { resolvedEntityId: confirmedEntity },
+          }"
+        >
+          Открыть карточку
+        </RouterLink>
+      </section>
       <section class="panel" aria-labelledby="record-title">
         <h2 id="record-title">Исходная запись</h2>
         <dl class="status-details">
@@ -151,8 +218,11 @@ async function save() {
           <div>
             <dt>Источник</dt>
             <dd class="technical-value">
-              {{ review.source_record.source_code }} ·
-              {{ review.source_record.record_type }}
+              {{
+                review.source_record.source_code === 'icij'
+                  ? 'ICIJ Offshore Leaks'
+                  : review.source_record.source_code
+              }}
             </dd>
           </div>
           <div>
@@ -162,9 +232,25 @@ async function save() {
             </dd>
           </div>
           <div v-if="review.source_record.confirmed_officer_type">
-            <dt>Тип подтверждён вручную · персона</dt>
+            <dt>Тип записи подтверждён: человек</dt>
             <dd class="attribute-value">
-              {{ review.source_record.officer_type_reason }}
+              <p v-if="review.source_record.officer_type_reason">
+                {{ review.source_record.officer_type_reason }}
+              </p>
+              <EvidenceView
+                v-if="isUuid(review.source_record.officer_type_basis_claim_id)"
+                :claim-id="review.source_record.officer_type_basis_claim_id"
+                :evidence-url="`/api/v1/claims/${review.source_record.officer_type_basis_claim_id}/evidence`"
+                label="Посмотреть основание"
+              />
+              <a
+                v-if="externalBasis"
+                :href="externalBasis"
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                Открыть внешний источник
+              </a>
             </dd>
           </div>
         </dl>
@@ -198,16 +284,17 @@ async function save() {
 
       <form class="review-form" @submit.prevent="save">
         <fieldset :disabled="decisionDisabled">
-          <legend>Кандидаты</legend>
-          <p v-if="review.candidates.length">
-            Относительный балл помогает сравнивать кандидатов и не является
-            вероятностью совпадения.
-          </p>
-          <p v-else>Кандидатов нет.</p>
+          <legend>Сравните с существующими карточками</legend>
+          <p v-if="!review.candidates.length">Похожих карточек не найдено.</p>
           <div
             v-for="candidate in review.candidates"
             :key="candidate.id"
             class="panel candidate"
+            :class="{
+              'candidate-selected': candidate.id === selection,
+              'candidate-selectable':
+                !decisionDisabled && canSelectType(candidate.entity.type),
+            }"
           >
             <h2>
               <label>
@@ -226,70 +313,81 @@ async function save() {
               {{
                 candidate.entity.type === 'person' ? 'Человек' : 'Организация'
               }}
-              · Относительный балл
-              <span class="technical-value">{{ candidate.score }}</span>
             </p>
             <p v-if="canDecide && !canSelectType(candidate.entity.type)">
-              Выбор недоступен для этого типа сущности.
+              Тип карточки отличается от типа исходной записи.
             </p>
-            <h3>Признаки</h3>
-            <ul v-if="candidate.features.length">
-              <li v-for="feature in candidate.features" :key="feature.code">
-                {{ feature.label }} · {{ strengthLabels[feature.strength] }},
-                {{ outcomeLabels[feature.outcome] }}
-                <span v-if="showExplanation(feature)">
-                  — {{ feature.explanation }}
-                </span>
-              </li>
-            </ul>
-            <p v-else>Признаки не указаны.</p>
-            <h3>Конфликты</h3>
+            <h3 v-if="candidate.conflicts.length">Расхождения</h3>
             <ul v-if="candidate.conflicts.length">
               <li v-for="conflict in candidate.conflicts" :key="conflict.code">
                 <strong v-if="conflict.blocking">
-                  Блокирует автоматический выбор.
+                  Требует ручной проверки.
                 </strong>
                 {{ conflict.explanation }}
               </li>
             </ul>
-            <p v-else>Конфликты не указаны.</p>
+            <ul
+              v-if="
+                candidate.features.some(
+                  (feature) => feature.outcome !== 'unknown',
+                )
+              "
+              class="matching-signals"
+            >
+              <li
+                v-for="feature in candidate.features.filter(
+                  (item) => item.outcome !== 'unknown',
+                )"
+                :key="feature.code"
+              >
+                {{ feature.label }} · {{ outcomeLabels[feature.outcome] }}
+              </li>
+            </ul>
+            <details>
+              <summary>Все признаки и балл</summary>
+              <p>
+                Балл для сравнения карточек: {{ candidate.score }}. Это не
+                вероятность совпадения.
+              </p>
+              <ul v-if="candidate.features.length">
+                <li v-for="feature in candidate.features" :key="feature.code">
+                  {{ feature.label }} · {{ outcomeLabels[feature.outcome] }}
+                  <span v-if="showExplanation(feature)">
+                    — {{ feature.explanation }}
+                  </span>
+                </li>
+              </ul>
+            </details>
           </div>
-          <label v-if="canDecide">
+          <label v-if="canDecide" class="panel new-card-choice">
             <input
               v-model="selection"
               type="radio"
               name="candidate"
               value="none_of_above"
             />
-            Ни один кандидат не подходит
+            <span>
+              <strong>Создать новую карточку</strong>
+              <small>
+                Выберите, если среди вариантов нет нужного человека или
+                организации.
+              </small>
+            </span>
           </label>
           <p v-if="review.decision" role="status">
             {{
               review.decision.decision === 'none_of_above'
-                ? 'Сохранено решение «Ни один кандидат не подходит».'
+                ? 'Выбрано создание новой карточки.'
                 : `Выбран кандидат «${selectedName ?? review.decision.candidate_id}».`
             }}
           </p>
         </fieldset>
-        <div class="form-actions-row">
-          <RouterLink
-            v-if="
-              review.status === 'decided' && isUuid(review.decision?.entity_id)
-            "
-            class="primary-action"
-            :to="{
-              name: 'entity-detail',
-              params: {
-                id: review.investigation_id,
-                entityId: review.decision.entity_id,
-              },
-              state: { resolvedEntityId: review.decision.entity_id },
-            }"
-          >
-            Открыть сущность
-          </RouterLink>
+        <div
+          v-if="review.status === 'open'"
+          class="form-actions-row review-actions"
+        >
           <p v-if="review.status === 'open' && !versionCanBeSubmitted">
-            Версия проверки превышает диапазон отправки решения.
+            Не удалось проверить версию записи. Обновите страницу.
           </p>
           <button
             v-if="canDecide"
@@ -297,13 +395,22 @@ async function save() {
             type="submit"
             :disabled="!selection || decisionDisabled"
           >
-            {{ submitting ? 'Сохраняем…' : 'Сохранить решение' }}
+            {{
+              submitting
+                ? 'Сохраняем…'
+                : selection === 'none_of_above'
+                  ? 'Создать карточку'
+                  : selection
+                    ? 'Связать с выбранной карточкой'
+                    : 'Выберите карточку'
+            }}
           </button>
           <RouterLink
             class="secondary-action"
             :to="{
               name: 'investigation-status',
               params: { id: review.investigation_id },
+              query: overviewQuery(route.query),
             }"
           >
             {{ statusLinkLabel }}
@@ -355,6 +462,52 @@ async function save() {
 }
 
 .candidate {
+  position: relative;
   overflow-wrap: anywhere;
+}
+.candidate-selectable label::after {
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  content: '';
+  cursor: pointer;
+}
+.candidate-selectable:hover {
+  border-color: var(--blue);
+}
+.candidate-selectable details {
+  position: relative;
+}
+.candidate-selected {
+  border-color: var(--blue);
+}
+.candidate summary {
+  cursor: pointer;
+  color: var(--blue-dark);
+}
+.matching-signals {
+  margin-block: 0.6rem;
+}
+.review-actions {
+  position: sticky;
+  bottom: 0;
+  z-index: 1;
+  padding: 0.7rem 0;
+  background: var(--surface);
+}
+.new-card-choice,
+.decision-result {
+  display: flex;
+  gap: 0.75rem;
+  align-items: flex-start;
+}
+.new-card-choice small {
+  display: block;
+  color: var(--muted);
+}
+.decision-result {
+  justify-content: space-between;
+  flex-wrap: wrap;
+  margin-bottom: 1rem;
 }
 </style>

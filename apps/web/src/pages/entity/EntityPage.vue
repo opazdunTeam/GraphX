@@ -3,9 +3,16 @@ import { computed } from 'vue'
 import { RouterLink, useRoute, useRouter } from 'vue-router'
 
 import { hasEvidenceLink, isUuid, type EntityDetails } from '@/shared/api'
-import { ErrorState, EvidenceView, LoadingState } from '@/shared/ui'
+import {
+  ErrorState,
+  EvidenceView,
+  InvestigationHeading,
+  InvestigationNavigation,
+  LoadingState,
+} from '@/shared/ui'
 
 import { useEntity } from './useEntity'
+import NameEvidenceGroup from './NameEvidenceGroup.vue'
 
 const route = useRoute()
 const { options } = useRouter()
@@ -18,11 +25,34 @@ function investigationState() {
   return isUuid(resolvedEntityId) ? { resolvedEntityId } : undefined
 }
 
-const sourceNames = computed(
-  () =>
-    entity.value?.attributes.filter(({ predicate }) => predicate === 'name') ??
-    [],
-)
+const sourceNames = computed(() => {
+  const groups = new Map<
+    string,
+    { claimId: string; url: string; source?: string }[]
+  >()
+  function add(
+    name: string,
+    entry: { claimId: string; url: string; source?: string },
+  ) {
+    const items = groups.get(name) ?? []
+    if (!items.some(({ claimId }) => claimId === entry.claimId))
+      items.push(entry)
+    groups.set(name, items)
+  }
+  for (const name of entity.value?.names ?? []) {
+    add(name.raw, { claimId: name.claim_id, url: name.evidence_url })
+  }
+  for (const attribute of entity.value?.attributes ?? []) {
+    if (attribute.predicate === 'name') {
+      add(display(attribute.value), {
+        claimId: attribute.claim_id,
+        url: attribute.evidence_url,
+        source: attribute.source_code,
+      })
+    }
+  }
+  return [...groups]
+})
 const otherAttributes = computed(
   () =>
     entity.value?.attributes.filter(({ predicate }) => predicate !== 'name') ??
@@ -100,19 +130,25 @@ function displayDate(
 
 <template>
   <section class="investigation-page" aria-labelledby="page-title">
-    <header class="page-heading status-heading">
-      <div>
-        <p v-if="entity">
-          Каноническая сущность ·
-          {{ entity.type === 'person' ? 'Человек' : 'Организация' }}
-        </p>
-        <h1 id="page-title">
-          {{ entity?.display_name ?? 'Карточка сущности' }}
-        </h1>
-      </div>
-      <nav class="state-actions" aria-label="Расследование">
+    <InvestigationHeading>
+      <p v-if="entity">
+        {{
+          entity.type === 'person'
+            ? 'Карточка человека'
+            : 'Карточка организации'
+        }}
+      </p>
+      <h1 id="page-title">
+        {{ entity?.display_name ?? 'Карточка' }}
+      </h1>
+    </InvestigationHeading>
+    <InvestigationNavigation
+      :id="investigationId"
+      active="entity"
+      :entity-id="entityId"
+    >
+      <template #graph>
         <RouterLink
-          class="secondary-action"
           :to="{
             name: 'investigation-graph',
             params: { id: investigationId },
@@ -126,19 +162,8 @@ function displayDate(
         >
           Граф
         </RouterLink>
-        <RouterLink
-          class="secondary-action"
-          :to="{
-            name: 'investigation-status',
-            params: { id: investigationId },
-            query: route.query,
-            state: investigationState(),
-          }"
-        >
-          К статусу расследования
-        </RouterLink>
-      </nav>
-    </header>
+      </template>
+    </InvestigationNavigation>
     <LoadingState v-if="loading" label="Загружаем карточку сущности…" />
     <ErrorState
       v-if="error"
@@ -163,26 +188,28 @@ function displayDate(
       </section>
       <section class="panel entity-section" aria-labelledby="entity-names">
         <h2 id="entity-names">Имена и варианты из источников</h2>
-        <p v-if="!entity.names.length && !sourceNames.length">
-          Нет данных об именах в источниках.
-        </p>
+        <p v-if="!sourceNames.length">Нет данных об именах в источниках.</p>
         <ul v-else class="entity-values">
-          <li v-for="name in entity.names" :key="name.claim_id">
-            <p class="entity-value">{{ name.raw }}</p>
-            <p v-if="name.normalized !== name.raw" class="entity-value">
-              Нормализованное имя: {{ name.normalized }}
-            </p>
-            <EvidenceView
-              :claim-id="name.claim_id"
-              :evidence-url="name.evidence_url"
+          <li
+            v-for="[name, evidence] in sourceNames"
+            :key="
+              JSON.stringify([name, evidence.map(({ claimId }) => claimId)])
+            "
+          >
+            <p class="entity-value">{{ name }}</p>
+            <NameEvidenceGroup
+              v-if="evidence.length > 1"
+              :references="evidence"
             />
-          </li>
-          <li v-for="name in sourceNames" :key="name.claim_id">
-            <p class="entity-value">{{ display(name.value) }}</p>
-            <p>Источник: {{ name.source_code }}</p>
             <EvidenceView
-              :claim-id="name.claim_id"
-              :evidence-url="name.evidence_url"
+              v-else-if="evidence[0]"
+              :claim-id="evidence[0].claimId"
+              :evidence-url="evidence[0].url"
+              :label="
+                evidence[0].source
+                  ? `Источник: ${evidence[0].source}`
+                  : undefined
+              "
             />
           </li>
         </ul>
@@ -260,6 +287,7 @@ function displayDate(
 <style scoped>
 .entity-section {
   overflow-wrap: anywhere;
+  margin-bottom: 0.8rem;
 }
 
 .entity-values {

@@ -145,6 +145,8 @@ export async function getInvestigationStatus(
     !uuidPattern.test(status.id) ||
     status.id.toLowerCase() !== id.toLowerCase() ||
     (status.root_entity_id !== undefined && !isUuid(status.root_entity_id)) ||
+    (status.pending_officer_record_id !== undefined &&
+      !isUuid(status.pending_officer_record_id)) ||
     (status.subject_name !== undefined &&
       typeof status.subject_name !== 'string') ||
     !investigationStates.has(status.status) ||
@@ -190,7 +192,9 @@ export async function listInvestigationSourceRecords(
     !Array.isArray(page?.items) ||
     page.items.length > 20 ||
     (page.next_cursor !== null &&
-      (!isUuid(page.next_cursor) || page.next_cursor === cursor)) ||
+      (!isUuid(page.next_cursor) ||
+        (cursor !== undefined &&
+          page.next_cursor.toLowerCase() <= cursor.toLowerCase()))) ||
     !page.items.every(
       (record) =>
         isUuid(record?.id) &&
@@ -224,7 +228,9 @@ export async function confirmOfficerType(
   investigationId: string,
   recordId: string,
   entityType: components['schemas']['OfficerEntityType'],
-  reason: string,
+  basis: ({ basis_claim_id: string } | { basis_url: string }) & {
+    reason?: string
+  },
   signal: AbortSignal,
 ) {
   await apiClient.request<void>(
@@ -232,7 +238,7 @@ export async function confirmOfficerType(
     {
       expectedStatus: 204,
       method: 'PUT',
-      json: { entity_type: entityType, reason },
+      json: { entity_type: entityType, ...basis },
       signal,
     },
   )

@@ -95,6 +95,14 @@ async function inspectBrowser(browser, origin, portFile) {
         downloadPath: downloads,
       })
     }
+    if (scenario === 'icij-confirmation') {
+      await browserPage.send('Emulation.setDeviceMetricsOverride', {
+        width: 390,
+        height: 844,
+        deviceScaleFactor: 1,
+        mobile: false,
+      })
+    }
     const path = investigationId
       ? '/investigations/' + investigationId + '/status'
       : '/'
@@ -127,7 +135,7 @@ async function inspectBrowser(browser, origin, portFile) {
         evaluate(() => !!document.querySelector('input[value="fixture"]')),
       )
       assert.equal(
-        await evaluate(() => !!document.querySelector('input[value="kase"]')),
+        await evaluate(() => !!document.querySelector('[data-source="kase"]')),
         false,
       )
       await evaluate(() => {
@@ -153,7 +161,12 @@ async function inspectBrowser(browser, origin, portFile) {
 async function submitInvestigation(evaluate, source, subject) {
   await waitFor(source + ' in the source catalog', () =>
     evaluate(
-      (code) => !!document.querySelector(`input[value="${code}"]`),
+      (code) =>
+        !!document.querySelector(
+          code === 'fixture'
+            ? 'input[value="fixture"]'
+            : `[data-source="${code}"]`,
+        ),
       source,
     ),
   )
@@ -162,14 +175,17 @@ async function submitInvestigation(evaluate, source, subject) {
       const name = document.querySelector('input[name="subject-name"]')
       name.value = displayName
       name.dispatchEvent(new Event('input', { bubbles: true }))
-      document.querySelector(`input[value="${code}"]`).click()
+      const mode = code === 'fixture' ? 'fixture' : 'real'
+      document
+        .querySelector(`input[name="source-mode"][value="${mode}"]`)
+        .click()
       document.querySelector('button[type="submit"]').click()
     },
     source,
     subject,
   )
   await waitFor('investigation accepted', () =>
-    evaluate(() => document.body.innerText.includes('Принято в работу')),
+    evaluate(() => document.body.innerText.includes('Расследование запущено')),
   )
 }
 
@@ -213,22 +229,24 @@ async function verifyEntityFlow(evaluate, downloads) {
       ),
     )
   const verifyEvidence = async () => {
-    await click('.evidence-view button', 'Доказательство')
+    await click('.evidence-view > button, .evidence-group > button')
     await expectText('.evidence-details', '/person/name')
     await expectText('.evidence-details', 'fixture-person-1')
     await expectText('.evidence-details', 'Ada Fixture')
   }
 
-  if (saving) await expectText('.state-actions', '1 открыто')
+  if (saving) await expectText('.next-action', 'Открытых проверок: 1')
   await review()
-  await expectText('#page-title', 'Проверка совпадения')
+  await expectText(
+    '#page-title',
+    saving ? 'Это тот же человек?' : 'Проверка совпадения',
+  )
   const reviewPath = await evaluate(() => location.pathname)
   if (saving) {
     await verifyEvidence()
     const scores = await evaluate(() =>
-      Array.from(
-        document.querySelectorAll('.candidate .technical-value'),
-        (item) => Number(item.textContent),
+      Array.from(document.querySelectorAll('.candidate details p'), (item) =>
+        Number(item.textContent.match(/: ([\d.]+)\./)?.[1]),
       ),
     )
     assert.equal(scores.length, 2)
@@ -238,12 +256,13 @@ async function verifyEntityFlow(evaluate, downloads) {
         ? '.candidate input[name="candidate"]'
         : 'input[value="none_of_above"]',
     )
-    await click('button[type="submit"]', 'Сохранить решение')
+    await click('button[type="submit"]')
+    await expectText('#decision-saved', 'Решение сохранено')
+    await click('nav a', 'Обзор')
     await expectText('#page-title', 'Статус расследования')
-    await expectText('.progress-panel', '1 из 2 известных')
-    await expectText('.progress-panel', '2 из 2 известных')
+    await expectText('.progress-panel', '2 из 2')
   }
-  await click('a', 'Открыть сущность')
+  await click('a', 'Открыть карточку')
   const entityPath = await evaluate(() => location.pathname)
   const persistedReview = await fetch(api + '/api/v1' + reviewPath, {
     signal: AbortSignal.timeout(15_000),
@@ -256,7 +275,7 @@ async function verifyEntityFlow(evaluate, downloads) {
   )
   await expectText('#page-title', 'Ada Fixture')
   await verifyEvidence()
-  await click('.evidence-details button', 'Открыть оригинал')
+  await click('.evidence-details button', 'Скачать оригинал')
   if (saving) {
     const original = await waitFor('original download', async () => {
       const files = await readdir(downloads)
@@ -275,11 +294,11 @@ async function verifyEntityFlow(evaluate, downloads) {
       'Нет данных о других атрибутах.',
     )
   }
-  await click('a', 'К статусу расследования')
+  await click('nav a', 'Обзор')
   await expectText('#page-title', 'Статус расследования')
   assert.equal(await evaluate(() => location.pathname), statusPath)
   await review()
-  await click('a', 'Открыть сущность')
+  await click('a', 'Открыть карточку')
   await expectText('#page-title', 'Ada Fixture')
   assert.equal(await evaluate(() => location.pathname), entityPath)
   return match[1]
@@ -289,8 +308,10 @@ async function verifyIcijDecision(evaluate) {
   const statusPath = await evaluate(() => location.pathname)
   await waitFor('pending ICIJ review', () =>
     evaluate(() => {
-      const link = document.querySelector('.state-actions a[href$="/reviews"]')
-      if (!link?.innerText.includes('1 открыто')) return false
+      const link = document.querySelector(
+        '.next-action a[href^="/investigations/"]',
+      )
+      if (!link?.innerText.includes('Проверить совпадения')) return false
       link.click()
       return true
     }),
@@ -307,7 +328,7 @@ async function verifyIcijDecision(evaluate) {
     evaluate(
       () =>
         document.body.innerText.includes('Совпадение нормализованного имени') &&
-        document.body.innerText.includes('Тип подтверждён вручную · персона'),
+        document.body.innerText.includes('Тип записи подтверждён: человек'),
     ),
   )
   const reviewPath = await evaluate(() => location.pathname)
@@ -337,19 +358,17 @@ async function verifyIcijDecision(evaluate) {
       return true
     }),
   )
-  await waitFor('return to status after decision', () =>
+  await waitFor('confirmation after decision', () =>
     evaluate(
-      (path) =>
-        location.pathname === path &&
-        document.querySelector('#page-title')?.innerText ===
-          'Статус расследования',
-      statusPath,
+      () =>
+        document.querySelector('#decision-saved')?.innerText ===
+        'Решение сохранено',
     ),
   )
   await waitFor('resolved entity link', () =>
     evaluate(() => {
       const link = [...document.querySelectorAll('a')].find(
-        (item) => item.innerText.trim() === 'Открыть сущность',
+        (item) => item.innerText.trim() === 'Открыть карточку',
       )
       if (!link) return false
       link.click()
@@ -389,14 +408,20 @@ async function confirmOfficerType(evaluate, externalId, type, note, reason) {
             (item) => item.innerText.trim() === text && !item.disabled,
           )
           if (!button) return false
-          button.click()
+          if (text === 'Подтвердить тип') {
+            row.querySelector('h4')?.focus()
+            button.form.requestSubmit(button)
+          } else {
+            button.focus()
+            button.click()
+          }
           return true
         },
         externalId,
         label,
       ),
     )
-  await clickInRecord('Доказательство')
+  await clickInRecord('Посмотреть запись источника')
   await waitFor('original ICIJ row and attribution', () =>
     evaluate(
       (id, expectedNote) => {
@@ -405,37 +430,75 @@ async function confirmOfficerType(evaluate, externalId, type, note, reason) {
         )
         const evidence = row?.querySelector('.evidence-details')
         return (
-          evidence?.innerText.includes('Поля строки CSV') &&
-          evidence.innerText.includes(expectedNote) &&
+          evidence?.innerText.includes('Исходные поля') &&
+          evidence
+            .querySelector('details')
+            ?.textContent.includes(expectedNote) &&
           evidence.innerText.includes('nodes-officers.csv') &&
           evidence.innerText.includes(
             'International Consortium of Investigative Journalists',
           ) &&
-          evidence.querySelector('a[href="https://offshoreleaks.icij.org/"]') &&
-          evidence.querySelector('select')?.value === ''
+          evidence.querySelector('a[href="https://offshoreleaks.icij.org/"]')
         )
       },
       externalId,
       note,
     ),
   )
+  await clickInRecord('Уточнить тип записи')
+  assert.ok(
+    await evaluate(
+      () =>
+        document.documentElement.scrollWidth <= document.defaultView.innerWidth,
+    ),
+  )
+  await evaluate(
+    (id, entityType) => {
+      const row = [...document.querySelectorAll('.record-row')].find((item) =>
+        item.innerText.includes(id),
+      )
+      const typeInput = row.querySelector(
+        `.officer-type-form input[value="${entityType}"]`,
+      )
+      typeInput.click()
+      if (entityType === 'organization') {
+        row.querySelector('.officer-type-form input[value="url"]').click()
+      } else {
+        row.querySelector('.officer-type-form input[value="record"]').click()
+      }
+    },
+    externalId,
+    type,
+  )
   await evaluate(
     (id, entityType, explanation) => {
       const row = [...document.querySelectorAll('.record-row')].find((item) =>
         item.innerText.includes(id),
       )
-      const typeInput = row.querySelector('select')
-      typeInput.value = entityType
-      typeInput.dispatchEvent(new Event('change', { bubbles: true }))
-      const reasonInput = row.querySelector('textarea')
-      reasonInput.value = explanation
-      reasonInput.dispatchEvent(new Event('input', { bubbles: true }))
+      if (entityType === 'organization') {
+        const url = row.querySelector('.officer-type-form input[type="url"]')
+        url.value = 'https://example.test/registry'
+        url.dispatchEvent(new Event('input', { bubbles: true }))
+      }
+      if (explanation) {
+        const reasonInput = row.querySelector('textarea')
+        reasonInput.value = explanation
+        reasonInput.dispatchEvent(new Event('input', { bubbles: true }))
+      }
     },
     externalId,
     type,
     reason,
   )
   await clickInRecord('Подтвердить тип')
+  if (type === 'person') {
+    await waitFor('keyboard focus moves to matching review', () =>
+      evaluate(
+        () =>
+          document.activeElement?.textContent.trim() === 'Проверить совпадение',
+      ),
+    )
+  }
 }
 
 async function verifyPage(evaluate) {
@@ -454,7 +517,7 @@ async function verifyPage(evaluate) {
   }[scenario]
   const isIcij = ['icij', 'icij-confirmation'].includes(scenario)
   const hasResult = isIcij || ['success', 'partial'].includes(scenario)
-  const headings = { partial: '2 из 2 известных', cancelled: 'Отменено' }
+  const headings = { partial: '2 из 2', cancelled: 'Отменено' }
   await waitFor('Vue status for ' + scenario, () =>
     evaluate(
       (sources, showResult, expectedText) => {
@@ -506,11 +569,12 @@ async function verifyPage(evaluate) {
         .length,
     }))
     if (isIcij) {
-      assert.match(recordState.text, /Тип Officer не установлен/)
+      assert.match(recordState.text, /Уточните тип записи/)
       assert.equal(recordState.reviews, 0)
       assert.equal(
         await evaluate(
-          () => document.querySelectorAll('.record-row select').length,
+          () =>
+            document.querySelectorAll('.record-row .officer-type-form').length,
         ),
         0,
       )
@@ -520,14 +584,13 @@ async function verifyPage(evaluate) {
           '99000006',
           'organization',
           'Synthetic register documents a company',
-          'Синтетический реестр подтверждает организацию.',
         )
         await waitFor('incompatible Officer type', () =>
           evaluate(() =>
             document
               .querySelector('.record-list')
               ?.innerText.includes(
-                'Подтверждена организация. Сопоставление с персоной недоступно.',
+                'Подтверждена организация. Запись исключена из поиска по человеку.',
               ),
           ),
         )
@@ -558,7 +621,7 @@ async function verifyPage(evaluate) {
         evaluate(() =>
           document
             .querySelector('.record-evidence .evidence-details')
-            ?.innerText.includes('Открыть оригинал'),
+            ?.innerText.includes('Скачать оригинал'),
         ),
       )
     }

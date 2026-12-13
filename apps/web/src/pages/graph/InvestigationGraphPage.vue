@@ -8,11 +8,18 @@ import {
 } from 'vue-router'
 
 import { isUuid } from '@/shared/api'
-import { EmptyState, ErrorState, LoadingState } from '@/shared/ui'
+import {
+  EmptyState,
+  ErrorState,
+  InvestigationHeading,
+  InvestigationNavigation,
+  LoadingState,
+  overviewQuery,
+} from '@/shared/ui'
 
 import GraphDiagram from './GraphDiagram.vue'
 import GraphEdgeDetails from './GraphEdgeDetails.vue'
-import { edgeLabels, edgeTitle, graphEdges } from './graphItems'
+import { edgeLabels, edgeTitle, edgeTypeLabel, graphEdges } from './graphItems'
 import { useInvestigationGraph } from './useInvestigationGraph'
 
 const route = useRoute()
@@ -137,29 +144,20 @@ watch(graph, (snapshot) => {
 
 <template>
   <section class="investigation-page graph-page" aria-labelledby="page-title">
-    <header class="page-heading status-heading">
+    <InvestigationHeading>
       <h1 id="page-title">Граф расследования</h1>
-      <nav class="state-actions" aria-label="Расследование">
-        <RouterLink
-          class="secondary-action"
-          :to="{
-            name: 'investigation-status',
-            params: { id: investigationId },
-            query: route.query,
-            state: historyState(),
-          }"
-        >
-          К статусу расследования
+      <p v-if="graph?.nodes.find((item) => item.root)">
+        {{ graph.nodes.find((item) => item.root)?.entity.display_name }}
+      </p>
+    </InvestigationHeading>
+    <InvestigationNavigation :id="investigationId" active="graph">
+      <template #card>
+        <RouterLink v-if="cardId" :to="cardLocation(cardId)">
+          Карточка
         </RouterLink>
-        <RouterLink
-          v-if="cardId"
-          class="secondary-action"
-          :to="cardLocation(cardId)"
-        >
-          К карточке сущности
-        </RouterLink>
-      </nav>
-    </header>
+        <span v-else class="unavailable">Карточка</span>
+      </template>
+    </InvestigationNavigation>
 
     <div class="state-actions graph-actions">
       <div role="group" aria-label="Представление графа">
@@ -180,24 +178,27 @@ watch(graph, (snapshot) => {
           Список
         </button>
       </div>
-      <div role="group" aria-label="Аналитические связи">
-        <label>
-          <input
-            type="checkbox"
-            :checked="derived"
-            @change="toggleLayer('derived')"
-          />
-          Вычисленные связи
-        </label>
-        <label>
-          <input
-            type="checkbox"
-            :checked="hypotheses"
-            @change="toggleLayer('hypotheses')"
-          />
-          Гипотезы
-        </label>
-      </div>
+      <details v-if="graph?.factual_edges.length" class="graph-layers">
+        <summary>Слои графа</summary>
+        <div role="group" aria-label="Аналитические связи">
+          <label>
+            <input
+              type="checkbox"
+              :checked="derived"
+              @change="toggleLayer('derived')"
+            />
+            Вычисленные связи
+          </label>
+          <label>
+            <input
+              type="checkbox"
+              :checked="hypotheses"
+              @change="toggleLayer('hypotheses')"
+            />
+            Гипотезы
+          </label>
+        </div>
+      </details>
       <button
         v-if="graph && !error"
         class="secondary-action"
@@ -228,7 +229,7 @@ watch(graph, (snapshot) => {
         role="status"
       >
         <p v-if="graph.incomplete">
-          Показаны доступные данные компактного графа.
+          Часть карточек и связей может отсутствовать.
         </p>
         <p v-if="graph.unavailable_sources.length">
           Недоступные источники: {{ graph.unavailable_sources.join(', ') }}
@@ -236,65 +237,105 @@ watch(graph, (snapshot) => {
       </div>
       <EmptyState
         v-if="!graph.nodes.length"
-        title="В графе пока нет сущностей и связей"
-      />
-      <template v-else>
-        <EmptyState v-if="!edges.length" title="В графе пока нет связей" />
-        <GraphEdgeDetails
-          v-if="selectedEdge"
-          :key="selectedEdge.key"
-          :edge="selectedEdge"
-          :names="names"
-          :revision="revision"
-        />
-        <GraphDiagram
-          v-if="!list"
-          :nodes="graph.nodes"
-          :edges="edges"
-          :names="names"
-          :selected="selected"
-          @node="openNode"
-          @edge="openEdge"
-        />
-        <div v-else class="graph-lists">
-          <section class="panel" aria-labelledby="graph-nodes">
-            <h2 id="graph-nodes">Сущности</h2>
-            <ul>
-              <li v-for="{ entity, root } in graph.nodes" :key="entity.id">
-                <button
-                  class="secondary-action"
-                  type="button"
-                  :aria-current="selected === `node:${entity.id}`"
-                  @click="openNode(entity.id)"
-                >
-                  {{ entity.display_name }} ·
-                  {{ entity.type === 'person' ? 'Человек' : 'Организация'
-                  }}{{ root ? ' · Субъект расследования' : '' }}
-                </button>
-              </li>
-            </ul>
-          </section>
-          <section
-            v-if="edges.length"
-            class="panel"
-            aria-labelledby="graph-edges"
+        title="В графе пока нет карточек"
+        :description="
+          graph.incomplete
+            ? 'Откройте обзор, чтобы проверить ход поиска и действия, которые помогут продолжить.'
+            : 'В этом расследовании нет карточек для графа.'
+        "
+      >
+        <template #actions>
+          <RouterLink
+            class="secondary-action"
+            :to="{
+              name: 'investigation-status',
+              params: { id: investigationId },
+              query: overviewQuery(route.query),
+              state: historyState(),
+            }"
           >
-            <h2 id="graph-edges">Связи</h2>
-            <ul>
-              <li v-for="edge in edges" :key="edge.key">
-                <button
-                  class="secondary-action"
-                  type="button"
-                  :aria-pressed="selected === edge.key"
-                  @click="openEdge(edge.key)"
-                >
-                  {{ edgeLabels[edge.kind] }} ·
-                  {{ edgeTitle(edge.data, names) }} · {{ edge.data.type }}
-                </button>
-              </li>
-            </ul>
-          </section>
-        </div>
+            Открыть обзор
+          </RouterLink>
+        </template>
+      </EmptyState>
+      <template v-else>
+        <section
+          v-if="
+            graph.nodes.length === 1 && !edges.length && !list && graph.nodes[0]
+          "
+          class="panel single-node"
+        >
+          <div>
+            <h2>{{ graph.nodes[0].entity.display_name }}</h2>
+            <p>В текущем графе нет связей.</p>
+          </div>
+          <button
+            class="primary-action"
+            type="button"
+            @click="openNode(graph.nodes[0].entity.id)"
+          >
+            Открыть карточку
+          </button>
+        </section>
+        <template v-else>
+          <EmptyState v-if="!edges.length" title="В текущем графе нет связей" />
+          <GraphEdgeDetails
+            v-if="selectedEdge"
+            :key="selectedEdge.key"
+            :edge="selectedEdge"
+            :names="names"
+            :revision="revision"
+          />
+          <GraphDiagram
+            v-if="!list"
+            :nodes="graph.nodes"
+            :edges="edges"
+            :names="names"
+            :selected="selected"
+            @node="openNode"
+            @edge="openEdge"
+          />
+          <div v-else class="graph-lists">
+            <section class="panel" aria-labelledby="graph-nodes">
+              <h2 id="graph-nodes">Карточки</h2>
+              <ul>
+                <li v-for="{ entity, root } in graph.nodes" :key="entity.id">
+                  <button
+                    class="secondary-action"
+                    type="button"
+                    :aria-current="selected === `node:${entity.id}`"
+                    @click="openNode(entity.id)"
+                  >
+                    {{ entity.display_name }} ·
+                    {{ entity.type === 'person' ? 'Человек' : 'Организация'
+                    }}{{ root ? ' · Субъект расследования' : '' }}
+                  </button>
+                </li>
+              </ul>
+            </section>
+            <section
+              v-if="edges.length"
+              class="panel"
+              aria-labelledby="graph-edges"
+            >
+              <h2 id="graph-edges">Связи</h2>
+              <ul>
+                <li v-for="edge in edges" :key="edge.key">
+                  <button
+                    class="secondary-action"
+                    type="button"
+                    :aria-pressed="selected === edge.key"
+                    @click="openEdge(edge.key)"
+                  >
+                    {{ edgeLabels[edge.kind] }} ·
+                    {{ edgeTitle(edge.data, names) }} ·
+                    {{ edgeTypeLabel(edge.data.type) }}
+                  </button>
+                </li>
+              </ul>
+            </section>
+          </div>
+        </template>
       </template>
     </template>
   </section>
@@ -310,6 +351,32 @@ watch(graph, (snapshot) => {
   flex-wrap: wrap;
   align-items: center;
   gap: 0.6rem;
+}
+.graph-actions {
+  align-items: flex-start;
+}
+.graph-layers {
+  padding: 0.55rem 0.75rem;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: white;
+}
+.graph-layers summary {
+  cursor: pointer;
+}
+.graph-layers label {
+  display: block;
+  margin-top: 0.5rem;
+}
+.single-node {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+}
+.single-node h2 {
+  overflow-wrap: anywhere;
 }
 .graph-actions label {
   cursor: pointer;

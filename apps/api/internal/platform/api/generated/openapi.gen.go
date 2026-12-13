@@ -967,8 +967,11 @@ type InvestigationStatus struct {
 		// SucceededJobs Число заданий, завершившихся с результатом
 		SucceededJobs int `json:"succeeded_jobs"`
 	} `json:"partial_result"`
-	PendingReviewCount int `json:"pending_review_count"`
-	Progress           struct {
+
+	// PendingOfficerRecordId Первая запись ICIJ, чей тип можно уточнить. Поле отсутствует, когда таких записей нет.
+	PendingOfficerRecordId *openapi_types.UUID `json:"pending_officer_record_id,omitempty"`
+	PendingReviewCount     int                 `json:"pending_review_count"`
+	Progress               struct {
 		// ActiveJobs Число заданий в незавершённых состояниях
 		ActiveJobs int `json:"active_jobs"`
 
@@ -1282,14 +1285,16 @@ type SourceRecordDetails struct {
 
 // SourceRecordReview defines model for SourceRecordReview.
 type SourceRecordReview struct {
-	Attributes           []ReviewAttribute                       `json:"attributes"`
-	ConfirmedOfficerType *SourceRecordReviewConfirmedOfficerType `json:"confirmed_officer_type,omitempty"`
-	DisplayName          *string                                 `json:"display_name"`
-	ExternalId           *string                                 `json:"external_id"`
-	Id                   openapi_types.UUID                      `json:"id"`
-	OfficerTypeReason    *string                                 `json:"officer_type_reason,omitempty"`
-	RecordType           string                                  `json:"record_type"`
-	SourceCode           string                                  `json:"source_code"`
+	Attributes              []ReviewAttribute                       `json:"attributes"`
+	ConfirmedOfficerType    *SourceRecordReviewConfirmedOfficerType `json:"confirmed_officer_type,omitempty"`
+	DisplayName             *string                                 `json:"display_name"`
+	ExternalId              *string                                 `json:"external_id"`
+	Id                      openapi_types.UUID                      `json:"id"`
+	OfficerTypeBasisClaimId *openapi_types.UUID                     `json:"officer_type_basis_claim_id,omitempty"`
+	OfficerTypeBasisUrl     *string                                 `json:"officer_type_basis_url,omitempty"`
+	OfficerTypeReason       *string                                 `json:"officer_type_reason,omitempty"`
+	RecordType              string                                  `json:"record_type"`
+	SourceCode              string                                  `json:"source_code"`
 }
 
 // SourceRecordReviewConfirmedOfficerType defines model for SourceRecordReview.ConfirmedOfficerType.
@@ -1317,7 +1322,7 @@ type SourceStatus struct {
 	KnownJobCount int        `json:"known_job_count"`
 	NextAttemptAt *time.Time `json:"next_attempt_at"`
 
-	// RecordCount Число сохранённых записей этого источника в расследовании
+	// RecordCount Число записей этого источника в списке результатов расследования
 	RecordCount *int    `json:"record_count,omitempty"`
 	SourceCode  string  `json:"source_code"`
 	SourceName  *string `json:"source_name,omitempty"`
@@ -1484,10 +1489,15 @@ type ListInvestigationSourceRecordsParams struct {
 
 // ConfirmOfficerTypeJSONBody defines parameters for ConfirmOfficerType.
 type ConfirmOfficerTypeJSONBody struct {
+	// BasisClaimId Утверждение той же исходной записи, выбранной как основание.
+	BasisClaimId *openapi_types.UUID `json:"basis_claim_id,omitempty"`
+
+	// BasisUrl HTTPS-ссылка с доменным именем на внешний материал. Сервер не загружает содержимое по ссылке.
+	BasisUrl   *string           `json:"basis_url,omitempty"`
 	EntityType OfficerEntityType `json:"entity_type"`
 
 	// Reason Сведения, подтверждающие тип, и их источник. Требуется символ вне Unicode White_Space. Нулевой символ запрещён.
-	Reason string `json:"reason"`
+	Reason *string `json:"reason,omitempty"`
 }
 
 // ConfirmOfficerTypeParams defines parameters for ConfirmOfficerType.

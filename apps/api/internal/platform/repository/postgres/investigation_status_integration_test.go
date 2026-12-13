@@ -129,6 +129,68 @@ func TestReadInvestigationStatus(t *testing.T) {
 	})
 }
 
+func TestICIJDiscoveryShowsLatestOfficerVersion(t *testing.T) {
+	withMigrationTx(t, func(ctx context.Context, tx pgx.Tx) {
+		var sourceID string
+		if err := tx.QueryRow(ctx, "select id from sources where code = 'icij'").Scan(&sourceID); err != nil {
+			t.Fatal(err)
+		}
+		seedIngestionChainForSource(t, ctx, tx, sourceID)
+		oldID, newID, newestID, otherID := uuid.New(), uuid.New(), uuid.New(), uuid.New()
+		if _, err := tx.Exec(ctx, `
+			with inserted as (
+				insert into source_records (id, processing_run_id, local_ref, external_id,
+				                            record_type, schema_version, raw_data, created_at)
+				select version.id, $1, version.node, version.node, 'Officer', 'icij-officer/1',
+				       jsonb_build_object('name', 'Alex', 'sourceID', 'Test provider',
+				                          'node_id', version.node, 'countries', version.country,
+				                          'valid_until', 'Provider data is current through ' || version.year),
+				       now() - version.import_age
+				from (values ($2::uuid, '40', 'GB', '2017', interval '0 days'),
+				             ($3::uuid, '20', 'GB', '2018', interval '1 day'),
+				             ($4::uuid, '30', 'GB', '2018', interval '1 day'),
+				             ($5::uuid, '50', 'US', '2018', interval '2 days'))
+					as version(id, node, country, year, import_age)
+				returning id
+			)
+			insert into claims (id, subject_source_record_id, kind, predicate, raw_value,
+			                    valid_from_precision, valid_to_precision, temporal_basis,
+			                    evidence_locator, parser_version, mapping_version, normalization_version)
+			select gen_random_uuid(), id, 'attribute', 'name', '"Alex"', 'unknown', 'unknown', 'unknown',
+			       '{"csv_file":"nodes-officers.csv","csv_row":42}', 'parser/1', 'mapper/1', 'normalizer/1'
+			from inserted
+		`, testRunID, oldID, newID, newestID, otherID); err != nil {
+			t.Fatal(err)
+		}
+
+		id := uuid.MustParse(testInvestigationID)
+		snapshot, err := readInvestigationStatus(ctx, tx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		summary := snapshot.Summarize()
+		if len(summary.Sources) != 1 || summary.Sources[0].RecordCount != 3 ||
+			snapshot.PendingOfficerRecordID == nil || *snapshot.PendingOfficerRecordID != newestID {
+			t.Fatalf("unexpected discovery status: %+v / %+v", snapshot, summary)
+		}
+		records, err := listInvestigationSourceRecords(ctx, tx, id, "icij", nil)
+		if err != nil || len(records) != 3 {
+			t.Fatalf("unexpected source records: %+v, %v", records, err)
+		}
+		visible := make(map[uuid.UUID]bool)
+		for _, record := range records {
+			visible[record.ID] = true
+		}
+		if !visible[newestID] || !visible[otherID] || visible[oldID] || visible[newID] {
+			t.Fatalf("wrong visible source records: %+v", records)
+		}
+		var archived int
+		if err := tx.QueryRow(ctx, "select count(*) from claims where subject_source_record_id in ($1, $2)", oldID, newID).Scan(&archived); err != nil || archived != 2 {
+			t.Fatalf("older evidence must remain available: count %d, error %v", archived, err)
+		}
+	})
+}
+
 func TestStatusKeepsErrorTimeWhenRetryIsQueued(t *testing.T) {
 	withMigrationTx(t, func(ctx context.Context, tx pgx.Tx) {
 		seedJob(t, ctx, tx)

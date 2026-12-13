@@ -11,18 +11,54 @@ import {
 
 import LoadingState from './LoadingState.vue'
 
-const props = defineProps<{ claimId: string; evidenceUrl: string }>()
+const props = defineProps<{
+  claimId: string
+  evidenceUrl: string
+  label?: string
+  initialEvidence?: ClaimEvidence
+  copies?: ClaimEvidence['artifact'][]
+}>()
 const available = computed(() =>
   hasEvidenceLink(props.claimId, props.evidenceUrl),
 )
-const open = ref(false)
+const open = ref(!!props.initialEvidence)
 const loading = ref(false)
 const downloading = ref(false)
-const evidence = shallowRef<ClaimEvidence>()
+const fetched = shallowRef<ClaimEvidence>()
+const evidence = computed(() => props.initialEvidence ?? fetched.value)
 const loadError = ref('')
 const downloadError = ref('')
 const lifetime = new AbortController()
 onScopeDispose(() => lifetime.abort())
+
+const csvLocation = computed(() => {
+  const locator = evidence.value?.evidence_locator
+  if (
+    typeof locator?.csv_file === 'string' &&
+    typeof locator.csv_row === 'number'
+  ) {
+    return `${locator.csv_file}, строка ${locator.csv_row}`
+  }
+  return undefined
+})
+
+const officerDetails = computed(() => {
+  const record = evidence.value?.source_record
+  if (record?.source_code !== 'icij' || record.record_type !== 'Officer')
+    return []
+  const data = record.raw_data
+  return [
+    { label: 'Публикация', value: data?.sourceID },
+    { label: 'Страна в записи', value: data?.countries },
+    { label: 'Период данных у поставщика', value: data?.valid_until },
+  ].filter(({ value }) => typeof value === 'string' && value.trim())
+})
+
+const otherCopies = computed(() =>
+  [
+    ...new Map((props.copies ?? []).map((copy) => [copy.id, copy])).values(),
+  ].filter((copy) => copy.id !== evidence.value?.artifact.id),
+)
 
 function display(value: unknown) {
   if (
@@ -40,7 +76,7 @@ async function load() {
   loading.value = true
   loadError.value = ''
   try {
-    evidence.value = await getClaimEvidence(
+    fetched.value = await getClaimEvidence(
       props.claimId,
       AbortSignal.any([lifetime.signal, AbortSignal.timeout(15_000)]),
     )
@@ -81,11 +117,10 @@ const originalExtensions: ReadonlyMap<string, string> = new Map([
   ['application/zip', '.zip'],
 ])
 
-async function download() {
-  if (!evidence.value || downloading.value) return
+async function download(artifact = evidence.value?.artifact) {
+  if (!artifact || downloading.value) return
   downloading.value = true
   downloadError.value = ''
-  const artifact = evidence.value.artifact
   const timeout = AbortSignal.timeout(90_000)
   try {
     const blob = await getOriginal(
@@ -117,15 +152,15 @@ async function download() {
 <template>
   <div class="evidence-view">
     <button
-      v-if="available"
+      v-if="available && !initialEvidence"
       class="secondary-action"
       type="button"
       :aria-expanded="open"
       @click="toggle"
     >
-      Доказательство
+      {{ label ?? 'Доказательство' }}
     </button>
-    <p v-else>Доказательство недоступно.</p>
+    <p v-else-if="!available && !initialEvidence">Доказательство недоступно.</p>
     <div v-if="open" class="evidence-details">
       <LoadingState v-if="loading" label="Загружаем доказательство…" />
       <div v-if="loadError" role="alert">
@@ -166,31 +201,49 @@ async function download() {
             </dd>
           </div>
           <div>
-            <dt>Место в документе</dt>
+            <dt>Место в источнике</dt>
             <dd class="evidence-value">
-              {{ display(evidence.evidence_locator) }}
-            </dd>
-          </div>
-          <div v-if="evidence.source_record.raw_data">
-            <dt>Поля строки CSV</dt>
-            <dd class="evidence-value">
-              {{ display(evidence.source_record.raw_data) }}
+              {{ csvLocation ?? display(evidence.evidence_locator) }}
             </dd>
           </div>
           <div v-if="evidence.evidence_excerpt">
             <dt>Фрагмент</dt>
             <dd class="evidence-value">{{ evidence.evidence_excerpt }}</dd>
           </div>
+          <div v-for="{ label: title, value } in officerDetails" :key="title">
+            <dt>{{ title }}</dt>
+            <dd>{{ value }}</dd>
+          </div>
         </dl>
         <button
           class="secondary-action"
           type="button"
           :disabled="downloading"
-          @click="download"
+          @click="download()"
         >
-          {{ downloading ? 'Загружаем оригинал…' : 'Открыть оригинал' }}
+          {{ downloading ? 'Загружаем оригинал…' : 'Скачать оригинал' }}
         </button>
-        <slot v-if="evidence.source_record.raw_data" />
+        <details v-if="otherCopies.length">
+          <summary>Другие сохранённые копии ({{ otherCopies.length }})</summary>
+          <ul>
+            <li v-for="copy in otherCopies" :key="copy.id">
+              <button
+                class="secondary-action"
+                type="button"
+                :disabled="downloading"
+                @click="download(copy)"
+              >
+                Скачать копию {{ copy.id.slice(0, 8) }}
+              </button>
+            </li>
+          </ul>
+        </details>
+        <details v-if="evidence.source_record.raw_data">
+          <summary>Исходные поля</summary>
+          <p class="evidence-value">
+            {{ display(evidence.source_record.raw_data) }}
+          </p>
+        </details>
         <p v-if="downloadError" role="alert">{{ downloadError }}</p>
       </template>
     </div>
@@ -216,5 +269,12 @@ async function download() {
 
 .evidence-value {
   white-space: pre-wrap;
+}
+.evidence-details details {
+  margin-top: 0.6rem;
+}
+.evidence-details summary {
+  color: var(--blue-dark);
+  cursor: pointer;
 }
 </style>

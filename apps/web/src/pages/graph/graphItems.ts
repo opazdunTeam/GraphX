@@ -25,6 +25,16 @@ export const edgeLabels: Record<GraphEdge['kind'], string> = {
   hypothesis: 'Гипотеза',
 }
 
+const edgeTypeLabels: ReadonlyMap<string, string> = new Map([
+  ['organization_role', 'Роль в организации'],
+  ['shared_organization', 'Общая организация'],
+  ['possible_role_overlap', 'Возможное пересечение ролей'],
+])
+
+export function edgeTypeLabel(type: string) {
+  return edgeTypeLabels.get(type) ?? type
+}
+
 export function graphEdges(
   graph: InvestigationGraph,
   derived: boolean,

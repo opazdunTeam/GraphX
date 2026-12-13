@@ -1,8 +1,8 @@
 <script setup lang="ts">
-import { nextTick, ref, useId } from 'vue'
-import { RouterLink } from 'vue-router'
+import { computed, nextTick, ref, useId, watch } from 'vue'
+import { RouterLink, useRoute } from 'vue-router'
 
-import type { InvestigationSourceRecordPage } from '@/shared/api'
+import { isUuid, type InvestigationSourceRecordPage } from '@/shared/api'
 import { EmptyState, ErrorState, EvidenceView, LoadingState } from '@/shared/ui'
 
 import { useSourceRecords } from './useSourceRecords'
@@ -14,16 +14,128 @@ const props = defineProps<{
   recordCount?: number
   revision: string
   canConfirmOfficerType: boolean
+  hasCard: boolean
+  showRequest?: { id: string }
 }>()
+const route = useRoute()
+const returnRecord = computed(() =>
+  route.query.source === props.sourceCode && isUuid(route.query.record)
+    ? route.query.record.toLowerCase()
+    : undefined,
+)
 const resultsId = useId()
 const records = ref<HTMLUListElement>()
 const disclosure = ref<HTMLButtonElement>()
 const resultsBody = ref<HTMLElement>()
+const targetRecord = ref<string>()
 const { expanded, page, loading, error, hasUpdates, load } = useSourceRecords(
   () => props.investigationId,
   () => props.sourceCode,
   () => props.revision,
+  () => targetRecord.value,
 )
+const editing = ref<string>()
+const reveal = ref<'pending' | 'return'>()
+const recordUnavailable = ref(false)
+type SubmitFocus = { submitter: HTMLElement | null; origin: Element | null }
+const savedFocus = ref<SubmitFocus & { id: string }>()
+
+function refreshAfterConfirmation(id: string, focus: SubmitFocus) {
+  if (focus.submitter || focus.origin?.closest('.officer-type-form')) {
+    savedFocus.value = { id, ...focus }
+  }
+  void load()
+}
+
+watch([page, loading, error], async ([result, busy, failure]) => {
+  const saved = savedFocus.value
+  if (!saved || busy || !result) return
+  const index = result.items.findIndex((record) => record.id === saved.id)
+  const record = result.items[index]
+  if (!failure && record && canConfirm(record)) return
+  savedFocus.value = undefined
+  await nextTick()
+  if (
+    document.activeElement !== document.body &&
+    document.activeElement !== saved.submitter &&
+    document.activeElement !== saved.origin
+  )
+    return
+  const row = records.value?.children.item(index)
+  const next = failure
+    ? resultsBody.value?.querySelector<HTMLButtonElement>('.error-state button')
+    : (row?.querySelector<HTMLAnchorElement>('.record-actions a') ??
+      row?.querySelector('h4'))
+  const focus = next ?? disclosure.value
+  focus?.focus()
+})
+
+function revealRecord(id: string, action: 'pending' | 'return') {
+  targetRecord.value = id.toLowerCase()
+  reveal.value = action
+  recordUnavailable.value = false
+  if (
+    expanded.value &&
+    !page.value?.items.some((record) => record.id === targetRecord.value)
+  ) {
+    void load()
+  }
+  expanded.value = true
+}
+
+watch(
+  () => props.showRequest,
+  (request) => {
+    if (request) revealRecord(request.id, 'pending')
+  },
+  { immediate: true },
+)
+
+watch(
+  returnRecord,
+  (record) => {
+    if (record) revealRecord(record, 'return')
+  },
+  { immediate: true },
+)
+
+watch(
+  [page, reveal, expanded, loading],
+  async ([result, requested, visible, busy]) => {
+    if (!requested || !visible || !result || busy || error.value) return
+    reveal.value = undefined
+    const recordId = targetRecord.value
+    const index = result.items.findIndex((record) => record.id === recordId)
+    const found = result.items[index]
+    recordUnavailable.value = !found
+    if (requested === 'pending' && found && canConfirm(found))
+      editing.value = recordId
+    await nextTick()
+    const target =
+      records.value?.children.item(index)?.querySelector('h4') ??
+      disclosure.value
+    target?.focus()
+  },
+)
+
+async function setEditing(recordId: string | undefined) {
+  editing.value = recordId
+  await nextTick()
+  const index =
+    page.value?.items.findIndex((record) => record.id === recordId) ?? -1
+  records.value?.children.item(index)?.querySelector('h4')?.focus()
+}
+
+async function deferEditing(recordId: string) {
+  editing.value = undefined
+  await nextTick()
+  const index =
+    page.value?.items.findIndex((record) => record.id === recordId) ?? -1
+  records.value?.children
+    .item(index)
+    ?.querySelector<HTMLButtonElement>('.record-actions button')
+    ?.focus()
+}
 
 async function loadFromControl(append = false, recordId?: string) {
   if (loading.value) return
@@ -59,11 +171,11 @@ const recordForms: Record<string, string> = {
 const pluralRules = new Intl.PluralRules('ru-RU')
 const purposeLabels = {
   subject_discovery: 'Первичный поиск',
-  enrichment: 'Обогащение',
-  branch_expansion: 'Расширение',
+  enrichment: 'Дополнительные данные',
+  branch_expansion: 'Поиск по связям',
 }
 const recordTypeLabels: ReadonlyMap<string, string> = new Map([
-  ['Officer', 'Запись ICIJ · Officer'],
+  ['Officer', 'Запись ICIJ'],
   ['person', 'Запись о человеке'],
   ['organization', 'Запись об организации'],
 ])
@@ -88,16 +200,15 @@ function canConfirm(record: SourceRecord) {
 function matchingNote(record: SourceRecord) {
   if (isOfficer(record)) {
     if (record.confirmed_officer_type === 'organization')
-      return 'Подтверждена организация. Сопоставление с персоной недоступно.'
-    if (!canConfirm(record))
-      return 'Тип Officer не установлен. Подтверждение доступно в активном расследовании по персоне.'
-    if (!record.evidence_claim_id)
-      return 'Тип Officer не установлен. Доказательство для подтверждения недоступно.'
-    return 'Тип Officer не установлен. Откройте доказательство для подтверждения типа.'
+      return 'Подтверждена организация. Запись исключена из поиска по человеку.'
+    if (!canConfirm(record)) return 'Тип записи не подтверждён.'
+    if (props.hasCard)
+      return 'Тип можно уточнить, если хотите проверить эту запись.'
+    return 'Уточните тип записи перед проверкой совпадения.'
   }
   return record.record_type === 'person' ||
     record.record_type === 'organization'
-    ? 'Проверка совпадения отсутствует.'
+    ? 'Для записи нет проверки совпадения.'
     : 'Сопоставление этого типа записей пока недоступно.'
 }
 function recordTitle(record: InvestigationSourceRecordPage['items'][number]) {
@@ -105,6 +216,13 @@ function recordTitle(record: InvestigationSourceRecordPage['items'][number]) {
 }
 function found(count: number) {
   return `Найдено ${count} ${recordForms[pluralRules.select(count)]}`
+}
+function recordQuery(recordId: string) {
+  return {
+    ...route.query,
+    source: props.sourceCode,
+    record: recordId,
+  }
 }
 </script>
 
@@ -126,11 +244,18 @@ function found(count: number) {
       </button>
     </div>
     <div
-      v-show="expanded"
+      v-if="expanded"
       :id="resultsId"
       ref="resultsBody"
       class="source-results-body"
     >
+      <p v-if="sourceCode === 'icij' && !hasCard && (recordCount ?? 0) > 1">
+        Если подходит одна запись, начните с неё. Остальные можно оставить без
+        решения.
+      </p>
+      <p v-if="recordUnavailable" role="status">
+        Эта запись больше недоступна в списке.
+      </p>
       <button
         v-if="hasUpdates && !error"
         class="secondary-action records-update"
@@ -164,37 +289,50 @@ function found(count: number) {
               :to="{
                 name: 'entity-detail',
                 params: { id: investigationId, entityId: record.entity_id },
+                query: recordQuery(record.id),
               }"
             >
-              Открыть сущность
+              Открыть карточку
             </RouterLink>
             <RouterLink
               v-else-if="record.review_id"
-              class="secondary-action"
+              class="secondary-action outlined-action"
               :to="{
                 name: 'review-detail',
                 params: { reviewId: record.review_id },
+                query: recordQuery(record.id),
               }"
             >
               Проверить совпадение
             </RouterLink>
+            <button
+              v-else-if="canConfirm(record) && editing !== record.id"
+              class="secondary-action outlined-action"
+              type="button"
+              @click="setEditing(record.id)"
+            >
+              Уточнить тип записи
+            </button>
           </div>
           <EvidenceView
             v-if="record.evidence_claim_id"
             class="record-evidence"
             :claim-id="record.evidence_claim_id"
             :evidence-url="`/api/v1/claims/${record.evidence_claim_id}/evidence`"
-          >
-            <OfficerTypeForm
-              v-if="canConfirm(record)"
-              :investigation-id="investigationId"
-              :record-id="record.id"
-              @confirmed="loading ? load() : loadFromControl(false, record.id)"
-            />
-          </EvidenceView>
+            label="Посмотреть запись источника"
+          />
           <p v-else class="record-evidence match-note">
             Доказательство недоступно.
           </p>
+          <OfficerTypeForm
+            v-if="canConfirm(record) && editing === record.id"
+            class="record-evidence"
+            :investigation-id="investigationId"
+            :record-id="record.id"
+            :claim-id="record.evidence_claim_id ?? undefined"
+            @defer="deferEditing(record.id)"
+            @confirmed="refreshAfterConfirmation(record.id, $event)"
+          />
         </li>
       </ul>
       <LoadingState v-if="loading" label="Загружаем записи источника…" />

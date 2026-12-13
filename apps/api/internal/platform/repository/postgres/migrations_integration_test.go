@@ -2495,6 +2495,11 @@ func seedJob(t *testing.T, ctx context.Context, tx pgx.Tx) {
 
 func seedJobWithMaxAttempts(t *testing.T, ctx context.Context, tx pgx.Tx, maxAttempts int) {
 	t.Helper()
+	seedJobForSource(t, ctx, tx, maxAttempts, testSourceID)
+}
+
+func seedJobForSource(t *testing.T, ctx context.Context, tx pgx.Tx, maxAttempts int, sourceID string) {
+	t.Helper()
 	seedRunningInvestigation(t, ctx, tx, testInvestigationID, "Ada")
 	if _, err := tx.Exec(ctx, `
 		insert into source_jobs (
@@ -2504,7 +2509,7 @@ func seedJobWithMaxAttempts(t *testing.T, ctx context.Context, tx pgx.Tx, maxAtt
 			$1, $2, $3, 'collect', 'subject_discovery',
 			$4, $5, 'migration-test-job'
 		)
-	`, testJobID, testInvestigationID, testSourceID, maxAttempts, strings.Repeat("a", 64)); err != nil {
+	`, testJobID, testInvestigationID, sourceID, maxAttempts, strings.Repeat("a", 64)); err != nil {
 		t.Fatalf("insert source job: %v", err)
 	}
 	if _, err := tx.Exec(ctx, `
@@ -2539,7 +2544,12 @@ func seedRunningInvestigation(
 
 func seedIngestionChain(t *testing.T, ctx context.Context, tx pgx.Tx) {
 	t.Helper()
-	seedJob(t, ctx, tx)
+	seedIngestionChainForSource(t, ctx, tx, testSourceID)
+}
+
+func seedIngestionChainForSource(t *testing.T, ctx context.Context, tx pgx.Tx, sourceID string) {
+	t.Helper()
+	seedJobForSource(t, ctx, tx, 3, sourceID)
 	if _, err := tx.Exec(ctx, `
 		insert into source_job_results (
 			id, source_job_id, message_id, attempt_no, result_digest, applied
@@ -2557,7 +2567,7 @@ func seedIngestionChain(t *testing.T, ctx context.Context, tx pgx.Tx) {
 			$1, $2, 'raw_response', 'application/json', 'migration-test/response.json',
 			'https://example.test/fixture', $3, 2, now(), 'fixture/1'
 		)
-	`, testArtifactID, testSourceID, strings.Repeat("c", 64)); err != nil {
+	`, testArtifactID, sourceID, strings.Repeat("c", 64)); err != nil {
 		t.Fatalf("insert artifact: %v", err)
 	}
 	if _, err := tx.Exec(ctx, `

@@ -1027,11 +1027,13 @@ async def check_icij(
     """)
     before: dict[str, dict[str, Any]] = {}
     officer_ids: dict[str, str] = {}
+    officer_claim_ids: dict[str, str] = {}
     with ZipFile(io.BytesIO(original)) as archive:
         rows = list(DictReader(io.StringIO(archive.read(CSV_NAME).decode())))
     for row, line in enumerate(record_ids.splitlines(), start=6):
         claim_id, external_id, record_id = line.split("|")
         officer_ids[external_id] = str(UUID(record_id))
+        officer_claim_ids[external_id] = str(UUID(claim_id))
         _, body = stack.http(f"/api/v1/claims/{UUID(claim_id)}/evidence")
         evidence = json_object(body)
         before[claim_id] = evidence
@@ -1057,8 +1059,19 @@ async def check_icij(
         stack.download(artifact["content_url"], original, artifact, "application/zip")
 
     assert stack.status(investigation)["pending_review_count"] == 0
+    assert stack.status(investigation)["pending_officer_record_id"] in officer_ids.values()
+    person_path = (
+        f"/api/v1/investigations/{investigation}/records/{officer_ids['99000005']}/officer-type"
+    )
+    stack.http(
+        person_path,
+        data={"entity_type": "person", "basis_claim_id": officer_claim_ids["99000006"]},
+        method="PUT",
+        expected_status=400,
+    )
     await asyncio.to_thread(stack.browser, browser, "icij-confirmation", investigation)
     assert stack.status(investigation)["pending_review_count"] == 1
+    assert "pending_officer_record_id" not in stack.status(investigation)
     review = stack.review(investigation)
     assert review["status"] == "open" and review["decision"] is None
     assert review["source_record"]["id"] == officer_ids["99000005"]
@@ -1066,6 +1079,7 @@ async def check_icij(
     assert review["source_record"]["confirmed_officer_type"] == "person"
     person_reason = "Синтетическая биография подтверждает персону."
     assert review["source_record"]["officer_type_reason"] == person_reason
+    assert review["source_record"]["officer_type_basis_claim_id"] == officer_claim_ids["99000005"]
     assert any(candidate["recommendation"] == "review" for candidate in review["candidates"])
     assert all(candidate["recommendation"] != "auto_link" for candidate in review["candidates"])
     _, body = stack.http(f"/api/v1/investigations/{investigation}/records?source_code=icij")
@@ -1076,18 +1090,19 @@ async def check_icij(
     assert company["review_id"] is None and company["entity_id"] is None
     assert (
         stack.sql(f"""
-        select reason from icij_officer_type_confirmations
+        select reason is null, basis_url from icij_officer_type_confirmations
         where source_record_id = '{officer_ids["99000006"]}';
     """)
-        == "Синтетический реестр подтверждает организацию."
+        == "t|https://example.test/registry"
     )
 
-    person_path = (
-        f"/api/v1/investigations/{investigation}/records/{officer_ids['99000005']}/officer-type"
-    )
     stack.http(
         person_path,
-        data={"entity_type": "person", "reason": person_reason},
+        data={
+            "entity_type": "person",
+            "reason": person_reason,
+            "basis_claim_id": officer_claim_ids["99000005"],
+        },
         method="PUT",
         expected_status=204,
     )

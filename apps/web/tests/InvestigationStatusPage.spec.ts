@@ -160,8 +160,9 @@ describe('Статус расследования', () => {
     request
       .mockResolvedValueOnce(
         status({
-          subject_name: 'Тестовый запрос',
+          subject_name: 'Клебанов Александр Яковлевич',
           review_count: 0,
+          pending_officer_record_id: nextId,
           sources: [
             source('succeeded', {
               source_code: 'icij',
@@ -179,14 +180,23 @@ describe('Статус расследования', () => {
           claim: {
             id,
             subject_source_record_id: nextId,
-            raw_value: 'Оригинальное имя',
+            raw_value: 'ALEXANDR KLEBANOV',
+            qualifiers: {
+              icij_name_search: {
+                methods: [
+                  'transliteration',
+                  'component_order',
+                  'without_patronymic',
+                ],
+              },
+            },
           },
           source_record: {
             id: nextId,
             source_code: 'icij',
             record_type: 'Officer',
             external_id: '99000001',
-            raw_data: { node_id: '99000001', name: 'Оригинальное имя' },
+            raw_data: { node_id: '99000001', name: 'ALEXANDR KLEBANOV' },
           },
           evidence_locator: { csv_row: 2 },
           artifact: { id: nextId },
@@ -200,11 +210,10 @@ describe('Статус расследования', () => {
       )
     wrapper = mountApp()
     await flushPromises()
-    expect(wrapper.text()).toContain('Тестовый запрос')
+    expect(wrapper.text()).toContain('Клебанов Александр Яковлевич')
     expect(wrapper.text()).toContain('Найдено 3 записи')
-    expect(wrapper.text()).toContain('Нет активных заданий')
-    expect(wrapper.find('a[href$="/reviews"]').exists()).toBe(false)
-    await wrapper.get('.source-results-heading button').trigger('click')
+    expect(wrapper.text()).toContain('Нужно ваше решение')
+    await wrapper.get('.next-action button').trigger('click')
     await flushPromises()
     const recordsPath = `/api/v1/investigations/${id}/records?source_code=icij`
     expect(request.mock.calls[1]?.[0]).toBe(recordsPath)
@@ -212,21 +221,23 @@ describe('Статус расследования', () => {
       'Демонстрационная запись',
     )
     expect(wrapper.get('.record-list').text()).toContain(
-      'Тип Officer не установлен.',
+      'Уточните тип записи перед проверкой совпадения.',
     )
-    expect(wrapper.find('.officer-type-form').exists()).toBe(false)
+    expect(wrapper.find('.officer-type-form').exists()).toBe(true)
     await wrapper.get('.record-evidence button').trigger('click')
     await flushPromises()
-    expect(wrapper.get('.record-evidence').text()).toContain('Оригинальное имя')
+    expect(wrapper.get('.record-evidence').text()).not.toContain(
+      'Как найдена запись',
+    )
     expect(wrapper.get('.record-evidence').text()).toContain('csv_row')
-    expect(wrapper.get('.record-evidence').text()).toContain('Открыть оригинал')
-    expect(wrapper.get('.record-evidence').text()).toContain('Поля строки CSV')
+    expect(wrapper.get('.record-evidence').text()).toContain('Скачать оригинал')
+    expect(wrapper.get('.record-evidence').text()).toContain('Исходные поля')
     expect(wrapper.get('.record-evidence').text()).toContain(
       'International Consortium of Investigative Journalists',
     )
-    expect(
-      wrapper.get<HTMLSelectElement>('.officer-type-form select').element.value,
-    ).toBe('')
+    expect(wrapper.find('.officer-type-form input:checked').exists()).toBe(
+      false,
+    )
     expect(
       wrapper.get('.officer-type-form button').attributes('disabled'),
     ).toBeDefined()
@@ -251,21 +262,24 @@ describe('Статус расследования', () => {
           next_cursor: null,
         }),
       )
-    await wrapper.get('.officer-type-form select').setValue('person')
-    await wrapper
-      .get('.officer-type-form textarea')
-      .setValue('Сведения из биографии.')
+    await wrapper.get('.officer-type-form input[value="person"]').setValue(true)
+    await wrapper.get('.officer-type-form input[value="record"]').setValue(true)
+    await wrapper.get('.officer-type-form textarea').setValue('\u0085')
     await wrapper.get('.officer-type-form').trigger('submit')
     await flushPromises()
     expect(request.mock.calls[4]?.[0]).toBe(
       `/api/v1/investigations/${id}/records/${nextId}/officer-type`,
     )
+    expect(JSON.parse(String(request.mock.calls[4]?.[1]?.body))).toEqual({
+      entity_type: 'person',
+      basis_claim_id: id,
+    })
     expect(request.mock.calls[6]?.[0]).toBe(`${recordsPath}&cursor=${nextId}`)
     expect(wrapper.findAll('.record-row')).toHaveLength(2)
     expect(wrapper.get('.record-list').text()).toContain('Вторая запись')
     expect(
       wrapper.get('.record-list a[href^="/reviews/"]').attributes('href'),
-    ).toBe(`/reviews/${id}`)
+    ).toBe(`/reviews/${id}?source=icij&record=${nextId}`)
   })
 
   it('обновляет действие у записи после решения в другой вкладке', async () => {
@@ -310,8 +324,120 @@ describe('Статус расследования', () => {
     expect(wrapper.get('.record-actions').text()).toBe('Проверить совпадение')
     await vi.advanceTimersByTimeAsync(2_500)
     await flushPromises()
-    expect(wrapper.get('.record-actions').text()).toBe('Открыть сущность')
-    expect(wrapper.get('.state-actions').text()).toContain('Открыть сущность')
+    expect(wrapper.get('.record-actions').text()).toBe('Открыть карточку')
+    expect(wrapper.get('.next-action').text()).toContain('Открыть карточку')
+  })
+
+  it('восстанавливает страницу записи при возврате из карточки', async () => {
+    const recordsPath = `/api/v1/investigations/${id}/records?source_code=fixture`
+    const restoredId = '10000000-0000-4000-8000-00000000002a'
+    const record = {
+      id: restoredId,
+      source_code: 'fixture',
+      record_type: 'person',
+      purpose: 'subject_discovery',
+      display_name: 'Запись со второй страницы',
+      external_id_preview: 'fixture-21',
+      evidence_claim_id: null,
+      review_id: null,
+      entity_id: nextId,
+    }
+    request
+      .mockResolvedValueOnce(
+        status({
+          sources: [
+            source('succeeded', { source_code: 'fixture', record_count: 21 }),
+          ],
+        }),
+      )
+      .mockResolvedValueOnce(
+        Response.json({
+          items: Array.from({ length: 20 }, (_, index) => ({
+            ...record,
+            id: `10000000-0000-4000-8000-${String(index + 1).padStart(12, '0')}`,
+            display_name: `Запись ${index + 1}`,
+          })),
+          next_cursor: id,
+        }),
+      )
+      .mockResolvedValueOnce(
+        Response.json({ items: [record], next_cursor: null }),
+      )
+    await router.replace(
+      `${path()}?source=fixture&record=${restoredId.toUpperCase()}`,
+    )
+    wrapper = mountApp()
+    await flushPromises()
+    expect(request.mock.calls.slice(1).map(([url]) => url)).toEqual([
+      recordsPath,
+      `${recordsPath}&cursor=${id}`,
+    ])
+    expect(wrapper.findAll('.record-row')).toHaveLength(21)
+    expect(wrapper.text()).toContain('Запись со второй страницы')
+  })
+
+  it('предлагает готовую карточку, даже если у ICIJ есть записи без решения', async () => {
+    request.mockResolvedValueOnce(
+      status({
+        root_entity_id: id,
+        pending_officer_record_id: nextId,
+        sources: [
+          source('succeeded', { source_code: 'icij', record_count: 3 }),
+        ],
+      }),
+    )
+    wrapper = mountApp()
+    await flushPromises()
+    expect(wrapper.get('.next-action a').text()).toBe('Открыть карточку')
+    expect(wrapper.get('.next-action a').attributes('href')).toBe(
+      `/investigations/${id}/entities/${id}`,
+    )
+    expect(wrapper.text()).not.toContain('Нужно ваше решение')
+  })
+
+  it('открывает ожидающую запись ICIJ даже за первой страницей', async () => {
+    const record = {
+      id: nextId,
+      source_code: 'icij',
+      record_type: 'Officer',
+      purpose: 'subject_discovery',
+      display_name: 'Ожидает подтверждения',
+      external_id_preview: 'test-21',
+      evidence_claim_id: id,
+      review_id: null,
+      entity_id: null,
+    }
+    request
+      .mockResolvedValueOnce(
+        status({
+          pending_officer_record_id: nextId,
+          sources: [
+            source('succeeded', { source_code: 'icij', record_count: 21 }),
+          ],
+        }),
+      )
+      .mockResolvedValueOnce(
+        Response.json({
+          items: Array.from({ length: 20 }, (_, index) => ({
+            ...record,
+            id: `10000000-0000-4000-8000-${String(index + 1).padStart(12, '0')}`,
+            confirmed_officer_type: 'organization',
+          })),
+          next_cursor: id,
+        }),
+      )
+      .mockResolvedValueOnce(
+        Response.json({ items: [record], next_cursor: null }),
+      )
+    wrapper = mountApp()
+    await flushPromises()
+    expect(request).toHaveBeenCalledTimes(1)
+    await wrapper.get('.next-action button').trigger('click')
+    await flushPromises()
+    expect(wrapper.findAll('.record-row')).toHaveLength(21)
+    expect(wrapper.findAll('.record-row').at(-1)?.get('form').text()).toContain(
+      'Кого описывает запись?',
+    )
   })
 
   it('показывает все агрегированные состояния, результат и детали попыток до завершения', async () => {
@@ -344,7 +470,7 @@ describe('Статус расследования', () => {
     )
     wrapper = mountApp()
     await flushPromises()
-    expect(wrapper.text()).toContain('8 из 13 известных')
+    expect(wrapper.text()).toContain('8 из 13')
     expect(
       wrapper
         .get('[aria-labelledby=result-summary-title]')
@@ -370,7 +496,7 @@ describe('Статус расследования', () => {
     expect(running.findAll('time').at(1)?.attributes('datetime')).toBe(
       nextAttempt,
     )
-    expect(retryWait.findAll('dd').at(1)?.text()).toBe('2')
+    expect(retryWait.get('.technical-details').text()).toContain('Попыток: 2')
     expect(
       retryWait.findAll('time').map((time) => time.attributes('datetime')),
     ).toEqual([timestamp, nextAttempt])
@@ -417,8 +543,11 @@ describe('Статус расследования', () => {
         .findAll('dd')
         .map((item) => item.text())
         .slice(0, 3),
-    ).toEqual(['В работе', '3', '2'])
-    expect(wrapper.text()).toContain('2 из 3 известных')
+    ).toEqual(['В работе', '2', wrapper.get('.source-details time').text()])
+    expect(wrapper.get('.source-status .technical-details').text()).toContain(
+      'Попыток: 3',
+    )
+    expect(wrapper.text()).toContain('2 из 3')
   })
 
   it('сохраняет последний результат при сбоях, увеличивает задержку и сбрасывает её после ответа', async () => {
@@ -602,7 +731,7 @@ describe('Статус расследования', () => {
       expect(wrapper.get('[role=alert]').text()).toContain(
         'Не удалось обновить прогресс',
       )
-      expect(wrapper.text()).toContain('1 из 2 известных')
+      expect(wrapper.text()).toContain('1 из 2')
       expect(
         wrapper
           .get('[aria-labelledby=result-summary-title]')
@@ -613,7 +742,7 @@ describe('Статус расследования', () => {
       expect(request).toHaveBeenCalledTimes(2)
       await vi.advanceTimersByTimeAsync(1)
       expect(wrapper.find('[role=alert]').exists()).toBe(false)
-      expect(wrapper.text()).toContain('1 из 1 известных')
+      expect(wrapper.text()).toContain('1 из 1')
       await vi.advanceTimersByTimeAsync(120_000)
       expect(request).toHaveBeenCalledTimes(3)
     },

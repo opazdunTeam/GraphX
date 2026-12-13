@@ -3,7 +3,12 @@ import { computed } from 'vue'
 
 import type { InvestigationGraph } from '@/shared/api'
 
-import { edgeLabels, edgeTitle, type GraphEdge } from './graphItems'
+import {
+  edgeLabels,
+  edgeTitle,
+  edgeTypeLabel,
+  type GraphEdge,
+} from './graphItems'
 
 const props = defineProps<{
   nodes: InvestigationGraph['nodes']
@@ -59,7 +64,7 @@ function shortName(name: string) {
 
 <template>
   <div class="diagram">
-    <ul class="legend" aria-label="Обозначения связей">
+    <ul v-if="edges.length" class="legend" aria-label="Обозначения связей">
       <li v-for="(label, kind) in edgeLabels" :key="kind" :data-kind="kind">
         {{ label }}
       </li>
@@ -75,7 +80,7 @@ function shortName(name: string) {
         :key="edge.key"
         class="edge"
         :data-kind="edge.kind"
-        :aria-label="`${edgeLabels[edge.kind]} · ${edgeTitle(edge.data, names)} · ${edge.data.type}`"
+        :aria-label="`${edgeLabels[edge.kind]} · ${edgeTitle(edge.data, names)} · ${edgeTypeLabel(edge.data.type)}`"
         :aria-pressed="selected === edge.key"
         role="button"
         tabindex="0"
@@ -85,7 +90,7 @@ function shortName(name: string) {
       >
         <title>
           {{ edgeLabels[edge.kind] }} · {{ edgeTitle(edge.data, names) }} ·
-          {{ edge.data.type }}
+          {{ edgeTypeLabel(edge.data.type) }}
         </title>
         <path class="edge-hit" :d="d" />
         <path class="edge-line" :d="d" />

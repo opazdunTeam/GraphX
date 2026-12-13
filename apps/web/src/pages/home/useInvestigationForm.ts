@@ -66,7 +66,7 @@ export function useInvestigationForm() {
   const name = ref('')
   const identifierType = ref('')
   const identifier = ref('')
-  const selectedCodes = ref<string[]>([])
+  const sourceMode = ref<'fixture' | 'real'>()
   const catalog = shallowRef<SourceCatalog>()
   const catalogLoading = ref(false)
   const catalogError = shallowRef<{ requestId?: string }>()
@@ -84,6 +84,17 @@ export function useInvestigationForm() {
         source.entity_types.includes(type.value),
     ),
   )
+  const selectedCodes = computed(() =>
+    sourceMode.value
+      ? sources.value
+          .filter(
+            ({ code }) =>
+              (code === 'fixture') === (sourceMode.value === 'fixture'),
+          )
+          .map(({ code }) => code)
+          .sort()
+      : [],
+  )
 
   async function loadSources() {
     if (catalogLoading.value || submitting.value) return
@@ -93,9 +104,6 @@ export function useInvestigationForm() {
       const result = await listSources(lifetime.signal)
       if (lifetime.signal.aborted) return
       catalog.value = result
-      selectedCodes.value = selectedCodes.value.filter((code) =>
-        sources.value.some((source) => source.code === code),
-      )
       if (submitError.value?.refreshSources) submitError.value = undefined
     } catch (error) {
       if (!lifetime.signal.aborted) {
@@ -122,7 +130,7 @@ export function useInvestigationForm() {
     submitError.value = undefined
     const inputType = type.value
     if (inputType !== 'person' && inputType !== 'organization') {
-      formError.value = 'Выберите тип субъекта.'
+      formError.value = 'Выберите, кого искать: человека или организацию.'
       return
     }
     const inputName = hasText(name.value) ? name.value : undefined
@@ -154,10 +162,7 @@ export function useInvestigationForm() {
       formError.value = 'Укажите имя, название или известный идентификатор.'
       return
     }
-    const codes = sources.value
-      .filter(({ code }) => selectedCodes.value.includes(code))
-      .map(({ code }) => code)
-      .sort()
+    const codes = selectedCodes.value
     if (!codes.length) {
       formError.value = 'Выберите хотя бы один доступный источник.'
       return
@@ -191,6 +196,7 @@ export function useInvestigationForm() {
     name,
     identifierType,
     identifier,
+    sourceMode,
     selectedCodes,
     sources,
     catalogLoading,
