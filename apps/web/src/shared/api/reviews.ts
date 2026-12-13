@@ -62,12 +62,14 @@ function isReadableReview(review: MatchReview | undefined, id: string) {
 
 export async function listReviews(
   id: string,
+  status: ReviewPage['items'][number]['status'],
   cursor: string | null,
   signal: AbortSignal,
 ) {
-  const search = cursor === null ? '' : `?${new URLSearchParams({ cursor })}`
+  const search = new URLSearchParams({ status })
+  if (cursor !== null) search.set('cursor', cursor)
   const page = await apiClient.request<ReviewPage>(
-    `/investigations/${encodeURIComponent(id)}/reviews${search}`,
+    `/investigations/${encodeURIComponent(id)}/reviews?${search}`,
     { expectedStatus: 200, signal, cache: 'no-store' },
   )
   if (
@@ -78,7 +80,7 @@ export async function listReviews(
         isUuid(item?.id) &&
         isUuid(item.investigation_id) &&
         item.investigation_id.toLowerCase() === id.toLowerCase() &&
-        (item.status === 'open' || item.status === 'decided') &&
+        item.status === status &&
         isUuid(item.source_record?.id) &&
         Number.isSafeInteger(item.candidate_count) &&
         item.candidate_count >= 0,

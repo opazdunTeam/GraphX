@@ -18,6 +18,7 @@ export {
 export { createUuid, isUuid } from './uuid'
 export { decideReview, getReview, listReviews } from './reviews'
 export { getInvestigationGraph, getRelationship } from './graph'
+export { getInvestigationTimeline } from './timeline'
 export {
   getEntity,
   getClaimEvidence,
@@ -34,6 +35,7 @@ export type {
   InvestigationSourceRecordPage,
   InvestigationStatus,
   InvestigationStatusSnapshot,
+  InvestigationTimeline,
   MatchReview,
   Problem,
   RelationshipDetails,
@@ -42,4 +44,5 @@ export type {
   ReviewPage,
   SourceCatalog,
   SubjectInput,
+  TimelineItem,
 } from './types'

@@ -200,6 +200,22 @@ async function download(artifact = evidence.value?.artifact) {
               }}
             </dd>
           </div>
+          <div v-if="evidence.artifact.published_at">
+            <dt>Дата публикации материала</dt>
+            <dd>
+              <time :datetime="evidence.artifact.published_at">
+                {{ evidence.artifact.published_at }}
+              </time>
+            </dd>
+          </div>
+          <div v-if="evidence.artifact.retrieved_at">
+            <dt>Дата получения материала GraphX</dt>
+            <dd>
+              <time :datetime="evidence.artifact.retrieved_at">
+                {{ evidence.artifact.retrieved_at }}
+              </time>
+            </dd>
+          </div>
           <div>
             <dt>Место в источнике</dt>
             <dd class="evidence-value">

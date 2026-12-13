@@ -6,6 +6,7 @@ import HomePage from '@/pages/home/HomePage.vue'
 import InvestigationStatusPage from '@/pages/investigation/InvestigationStatusPage.vue'
 import ReviewDetailPage from '@/pages/reviews/ReviewDetailPage.vue'
 import ReviewListPage from '@/pages/reviews/ReviewListPage.vue'
+import InvestigationTimelinePage from '@/pages/timeline/InvestigationTimelinePage.vue'
 
 export const router = createRouter({
   history: createWebHistory(),
@@ -29,6 +30,11 @@ export const router = createRouter({
       path: '/investigations/:id/graph',
       name: 'investigation-graph',
       component: InvestigationGraphPage,
+    },
+    {
+      path: '/investigations/:id/timeline',
+      name: 'investigation-timeline',
+      component: InvestigationTimelinePage,
     },
     {
       path: '/investigations/:id/entities/:entityId',

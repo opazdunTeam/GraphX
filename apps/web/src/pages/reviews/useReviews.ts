@@ -25,7 +25,10 @@ function requestError(cause: unknown, fallback: string) {
   }
 }
 
-export function useReviewList(id: Readonly<Ref<string>>) {
+export function useReviewList(
+  id: Readonly<Ref<string>>,
+  status: ReviewPage['items'][number]['status'],
+) {
   const page = shallowRef<ReviewPage>()
   const loading = ref(false)
   const error = shallowRef<ReturnType<typeof requestError>>()
@@ -49,6 +52,7 @@ export function useReviewList(id: Readonly<Ref<string>>) {
         try {
           const next = await listReviews(
             investigationId,
+            status,
             cursor,
             requestSignal(lifetime),
           )

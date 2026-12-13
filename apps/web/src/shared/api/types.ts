@@ -58,6 +58,9 @@ export type InvestigationGraph = Omit<
   derived_edges: DerivedGraphEdge[]
 }
 export type RelationshipDetails = components['schemas']['RelationshipDetails']
+export type InvestigationTimeline =
+  components['schemas']['InvestigationTimeline']
+export type TimelineItem = components['schemas']['TimelineItem']
 export type ClaimEvidence = components['schemas']['ClaimEvidence']
 export type InvestigationSourceRecordPage =
   components['schemas']['InvestigationSourceRecordPage']

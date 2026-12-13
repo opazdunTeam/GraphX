@@ -395,7 +395,19 @@ describe('review flow', () => {
       )
       .mockResolvedValueOnce(
         Response.json({
+          items: [{ ...summary, id: entityId, status: 'decided' }],
+          next_cursor: 'decided-cursor',
+        } satisfies ReviewPage),
+      )
+      .mockResolvedValueOnce(
+        Response.json({
           items: [{ ...summary, id: recordId }],
+          next_cursor: null,
+        } satisfies ReviewPage),
+      )
+      .mockResolvedValueOnce(
+        Response.json({
+          items: [{ ...summary, id: candidateId, status: 'decided' }],
           next_cursor: null,
         } satisfies ReviewPage),
       )
@@ -421,15 +433,38 @@ describe('review flow', () => {
     await flushPromises()
     expect(wrapper.text()).toContain(record.display_name)
     expect(wrapper.text()).not.toContain('GB00012')
-    await wrapper.get('button').trigger('click')
-    await flushPromises()
-    expect(request.mock.calls[2]?.[0]).toBe(
-      `/api/v1${listPath}?cursor=cursor%2B1`,
+    const groups = wrapper.findAll('.review-section')
+    expect(groups.map((group) => group.get('h2').text())).toEqual([
+      'Нерешённые проверки',
+      'Решённые проверки',
+    ])
+    const openReviews = wrapper.get('[aria-labelledby="reviews-open"]')
+    const decidedReviews = wrapper.get('[aria-labelledby="reviews-decided"]')
+    expect(openReviews.get('.review-card').attributes('href')).toBe(detailPath)
+    expect(decidedReviews.get('.review-card').attributes('href')).toBe(
+      `/reviews/${entityId}`,
     )
+    expect(request.mock.calls.slice(1, 3).map(([url]) => url)).toEqual([
+      `/api/v1${listPath}?status=open`,
+      `/api/v1${listPath}?status=decided`,
+    ])
+    await openReviews.get('button').trigger('click')
+    await flushPromises()
+    expect(request.mock.calls[3]?.[0]).toBe(
+      `/api/v1${listPath}?status=open&cursor=cursor%2B1`,
+    )
+    expect(openReviews.findAll('.review-card')).toHaveLength(2)
+    expect(decidedReviews.findAll('.review-card')).toHaveLength(1)
+    await decidedReviews.get('button').trigger('click')
+    await flushPromises()
+    expect(request.mock.calls[4]?.[0]).toBe(
+      `/api/v1${listPath}?status=decided&cursor=decided-cursor`,
+    )
+    expect(decidedReviews.findAll('.review-card')).toHaveLength(2)
     const reviewCard = wrapper.get(`.review-card[href="${detailPath}"]`)
     await reviewCard.get('dd').trigger('click')
     await flushPromises()
-    expect(request.mock.calls[3]?.[0]).toBe(`/api/v1${detailPath}`)
+    expect(request.mock.calls[5]?.[0]).toBe(`/api/v1${detailPath}`)
     for (const value of [
       'GB00012',
       '0007',
@@ -656,21 +691,25 @@ describe('review flow', () => {
   it('finds the existing card when entering directly through the review list', async () => {
     cardLookup.enabled = true
     const snapshot = await status('analysis', 0).json()
-    request
-      .mockResolvedValueOnce(Response.json({ items: [], next_cursor: null }))
-      .mockResolvedValueOnce(
-        Response.json({ ...snapshot, root_entity_id: entityId }),
-      )
-      .mockResolvedValueOnce(
-        Response.json({
+    request.mockImplementation(async (url) => {
+      if (String(url).startsWith(`/api/v1${listPath}?status=`)) {
+        return Response.json({ items: [], next_cursor: null })
+      }
+      if (url === `/api/v1${statusPath}`) {
+        return Response.json({ ...snapshot, root_entity_id: entityId })
+      }
+      if (url === `/api/v1/entities/${entityId}`) {
+        return Response.json({
           id: entityId,
           display_name: 'Карточка расследования',
           type: 'person',
           names: [],
           identifiers: [],
           attributes: [],
-        }),
-      )
+        })
+      }
+      throw new Error(`Unexpected request ${String(url)}`)
+    })
     await router.push({ path: listPath, state: { resolvedEntityId: null } })
     await open(listPath)
     const cardPath = `/investigations/${investigationId}/entities/${entityId}`
@@ -684,12 +723,18 @@ describe('review flow', () => {
 
   it('disables the card until the investigation has a confirmed root', async () => {
     cardLookup.enabled = true
-    request
-      .mockResolvedValueOnce(Response.json({ items: [], next_cursor: null }))
-      .mockResolvedValueOnce(status('subject_resolution', 1))
+    request.mockImplementation(async (url) => {
+      if (String(url).startsWith(`/api/v1${listPath}?status=`)) {
+        return Response.json({ items: [], next_cursor: null })
+      }
+      if (url === `/api/v1${statusPath}`) return status('subject_resolution', 1)
+      throw new Error(`Unexpected request ${String(url)}`)
+    })
     await router.push({ path: listPath, state: { resolvedEntityId: null } })
     await open(listPath)
     expect(wrapper.get('nav [aria-disabled=true]').text()).toBe('Карточка')
     expect(wrapper.find('nav a[href*="open=card"]').exists()).toBe(false)
+    expect(wrapper.text()).toContain('Нерешённых проверок нет.')
+    expect(wrapper.text()).toContain('Решённых проверок нет.')
   })
 })

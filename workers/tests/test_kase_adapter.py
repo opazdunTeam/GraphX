@@ -30,6 +30,7 @@ from graphx_workers.sources.kase.parser import (
     validate_annual_cover,
 )
 from graphx_workers.sources.kase.pdf_page import MAX_STREAM_BYTES
+from graphx_workers.sources.kase.search import SEARCH_VERSION, match_issuer
 
 DISCLOSURE = f"""8 апреля 2024, г. Астана, Казахстан
 {TITLE}
@@ -55,6 +56,53 @@ def request(name: str = "kzap") -> CollectRequest:
     )
 
 
+@pytest.mark.parametrize(
+    ("name", "method"),
+    [
+        ("  kZaP  ", "ticker"),
+        ("ＫＺＡＰ", "ticker"),
+        (ORGANIZATION, "exact_name"),
+        ("АО НАК «Казатомпром»", "exact_name"),
+        ("Kazatomprom NAC JSC", "exact_name"),
+        ("Joint Stock Company Kazatomprom", "exact_name"),
+        ("Каз-Атом Пром", "exact_name"),
+        ("казатом", "name_prefix"),
+        ("NAC Kazatom", "name_prefix"),
+        ("Казатомпорм", "name_typo"),
+        ("АО «Казтомпром»", "name_typo"),
+        ("KAZATMPRM JSC", "name_typo"),
+    ],
+)
+def test_issuer_search_accepts_supported_name_variants(name: str, method: str) -> None:
+    assert match_issuer(name, None) == method
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "Каз",
+        "Национальная атомная компания",
+        "Росатом",
+        "Росатомпром",
+        "Kazatomprom Logistics",
+        "Казатомпром-Сауран",
+        "Kazatomprom LLP",
+        "KZAM",
+        "KZAP1",
+        "Kazatomprom2",
+        "Казахтелеком",
+        "а" * 500,
+    ],
+)
+def test_issuer_search_does_not_match_unrelated_or_ambiguous_names(name: str) -> None:
+    assert match_issuer(name, None) is None
+
+
+def test_issuer_search_respects_explicit_ticker() -> None:
+    assert match_issuer(None, " kzap ") == "ticker"
+    assert match_issuer("Казатомпром", "KZAM") is None
+
+
 @pytest.mark.asyncio
 async def test_discovery_recovers_the_same_immutable_pdf(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -75,6 +123,10 @@ async def test_discovery_recovers_the_same_immutable_pdf(
     assert result.outcome == "succeeded"
     assert result.records[0].record_type == "organization"
     assert result.claims[0].raw_value == ORGANIZATION
+    assert result.claims[0].qualifiers["kase_issuer_search"] == {
+        "version": SEARCH_VERSION,
+        "method": "ticker",
+    }
     path.write_bytes(b"replacement")
     assert await source.collect(request(), cast(AdapterContext, context)) == result
     not_found = await source.collect(request("different issuer"), cast(AdapterContext, context))
@@ -134,7 +186,7 @@ async def test_enrichment_maps_temporal_claims_with_pdf_locators(
         )
 
     monkeypatch.setattr(adapter, "extract_page", extract)
-    query = request().model_copy(
+    query = request("NAC Kazatom").model_copy(
         update={
             "purpose": "enrichment",
             "limits": CollectLimits(max_records=5, max_bytes=16_384, timeout_seconds=30),
@@ -142,6 +194,12 @@ async def test_enrichment_maps_temporal_claims_with_pdf_locators(
     )
     result = await KASEAdapter(tmp_path, 1024).collect(query, cast(AdapterContext, context))
     assert len(result.records) == 5 and len(result.artifacts) == 2
+    assert result.records[0].external_id == "KZAP"
+    assert result.claims[0].raw_value == ORGANIZATION
+    assert result.claims[0].qualifiers["kase_issuer_search"] == {
+        "version": SEARCH_VERSION,
+        "method": "name_prefix",
+    }
     by_predicate = {claim.predicate: claim for claim in result.claims}
     for predicate, effective_date in (
         ("role_termination", "2024-04-03"),

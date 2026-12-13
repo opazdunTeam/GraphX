@@ -20,7 +20,6 @@ from graphx_workers.sdk import (
     TransientAdapterError,
 )
 from graphx_workers.sources.kase.parser import (
-    ORGANIZATION,
     RoleStatement,
     extract_page,
     format_changed,
@@ -29,9 +28,10 @@ from graphx_workers.sources.kase.parser import (
     validate_annual_cover,
 )
 from graphx_workers.sources.kase.pdf_page import MAX_PDF_BYTES
+from graphx_workers.sources.kase.search import SEARCH_VERSION, TICKER, match_issuer
 
 KAZAKHSTAN_TIME = timezone(timedelta(hours=5))
-ORGANIZATION_REF = "issuer:KZAP"
+ORGANIZATION_REF = f"issuer:{TICKER}"
 SCHEMA_VERSION = "kase-kzap/1"
 
 
@@ -60,20 +60,8 @@ def _name_key(name: str) -> str:
     return " ".join(name.casefold().split())
 
 
-def _matches_issuer(request: CollectRequest) -> bool:
-    ticker = (request.query.identifiers or {}).get("ticker")
-    if ticker is not None:
-        return ticker.strip().upper() == "KZAP"
-    return _name_key(request.query.name or "") in {
-        "kzap",
-        "казатомпром",
-        "kazatomprom",
-        _name_key(ORGANIZATION),
-    }
-
-
 class KASEAdapter:
-    metadata = AdapterMetadata("kase", "kase-kzap-adapter/1.0.0", frozenset({"search_subject"}))
+    metadata = AdapterMetadata("kase", "kase-kzap-adapter/1.1.0", frozenset({"search_subject"}))
 
     def __init__(self, directory: Path, artifact_max_bytes: int) -> None:
         self._directory = directory
@@ -95,18 +83,31 @@ class KASEAdapter:
         records: list[SourceRecord] = []
         claims: list[Claim] = []
         warnings: list[str] = []
-        if _matches_issuer(request):
+        search_method = match_issuer(
+            request.query.name, (request.query.identifiers or {}).get("ticker")
+        )
+        if search_method is not None:
             records.append(
                 SourceRecord(
                     local_ref=ORGANIZATION_REF,
                     artifact_local_ref=notice.local_ref,
                     record_type="organization",
-                    external_id="KZAP",
+                    external_id=TICKER,
                     schema_version=SCHEMA_VERSION,
                     raw_data={"name": name},
                 )
             )
-            claims.append(_name_claim(ORGANIZATION_REF, name, NOTICE.page, fragment))
+            claims.append(
+                _name_claim(
+                    ORGANIZATION_REF,
+                    name,
+                    NOTICE.page,
+                    fragment,
+                    qualifiers={
+                        "kase_issuer_search": {"version": SEARCH_VERSION, "method": search_method}
+                    },
+                )
+            )
             if request.purpose == "enrichment":
                 annual, text = await self._page(ANNUAL, context)
                 artifacts.append(annual)
@@ -122,7 +123,7 @@ class KASEAdapter:
             outcome="succeeded" if records else "not_found",
             adapter_version=self.metadata.version,
             parser_version="kase-kzap-pdf/1.0.0",
-            mapping_version="kase-kzap-mapper/1.0.0",
+            mapping_version="kase-kzap-mapper/1.1.0",
             normalization_version="kase-kzap-name/1.0.0",
             artifacts=artifacts,
             records=records,
@@ -190,13 +191,16 @@ class KASEAdapter:
             return stream.read(self._max_bytes + 1)
 
 
-def _name_claim(ref: str, name: str, page: int, fragment: str) -> Claim:
+def _name_claim(
+    ref: str, name: str, page: int, fragment: str, *, qualifiers: dict[str, Any] | None = None
+) -> Claim:
     return Claim(
         claim_kind="attribute",
         subject_local_ref=ref,
         predicate="name",
         raw_value=name,
         normalized_value=_name_key(name),
+        qualifiers=qualifiers or {},
         evidence_locator={"page_number": page, "fragment": fragment},
         evidence_excerpt=name,
     )

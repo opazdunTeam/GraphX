@@ -9,23 +9,38 @@ import { useInvestigationCard } from './useInvestigationCard'
 
 const props = defineProps<{
   id: string
-  active: 'status' | 'reviews' | 'entity' | 'graph'
+  active: 'status' | 'reviews' | 'entity' | 'graph' | 'timeline'
   entityId?: string
 }>()
 const route = useRoute()
-const query = computed(() => ({ ...route.query, open: undefined }))
+const query = computed(() => ({
+  ...route.query,
+  open: undefined,
+  timeline_card: undefined,
+}))
+const timelineCard = computed(() => {
+  const id = route.query.timeline_card
+  return props.active === 'timeline' && isUuid(id) ? id : undefined
+})
 const { history } = useRouter().options
 const knownCard = computed(() => {
+  if (props.active === 'timeline') return timelineCard.value
   const saved = history.state.resolvedEntityId
   return props.entityId ?? (isUuid(saved) ? saved : undefined)
 })
 const root = useInvestigationCard(
   computed(() =>
-    props.active === 'reviews' && !knownCard.value ? props.id : undefined,
+    (props.active === 'reviews' || props.active === 'timeline') &&
+    !knownCard.value
+      ? props.id
+      : undefined,
   ),
 )
 const card = computed(() => knownCard.value ?? root.value)
 const state = computed(() => {
+  if (props.active === 'timeline') {
+    return root.value ? { resolvedEntityId: root.value } : undefined
+  }
   const saved = history.state.resolvedEntityId
   const resolvedEntityId = isUuid(saved)
     ? saved
@@ -89,5 +104,19 @@ const state = computed(() => {
         Граф
       </RouterLink>
     </slot>
+    <RouterLink
+      :class="{ current: active === 'timeline' }"
+      :to="{
+        name: 'investigation-timeline',
+        params: { id },
+        query: {
+          ...query,
+          timeline_card: active === 'entity' ? entityId : timelineCard,
+        },
+        state,
+      }"
+    >
+      Временная шкала
+    </RouterLink>
   </nav>
 </template>
