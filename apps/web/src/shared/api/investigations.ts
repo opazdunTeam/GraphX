@@ -134,9 +134,13 @@ function hasConsistentSourceTotals(
 export async function getInvestigationStatus(
   id: string,
   signal: AbortSignal,
+  memberEntityId?: string,
 ): Promise<InvestigationStatusSnapshot> {
+  const search = memberEntityId
+    ? `?${new URLSearchParams({ member_entity_id: memberEntityId })}`
+    : ''
   const status = await apiClient.request<InvestigationStatusSnapshot>(
-    `/investigations/${encodeURIComponent(id)}/status`,
+    `/investigations/${encodeURIComponent(id)}/status${search}`,
     { expectedStatus: 200, signal, cache: 'no-store' },
   )
   const partialResult = status?.partial_result
@@ -145,6 +149,8 @@ export async function getInvestigationStatus(
     !uuidPattern.test(status.id) ||
     status.id.toLowerCase() !== id.toLowerCase() ||
     (status.root_entity_id !== undefined && !isUuid(status.root_entity_id)) ||
+    (status.member_entity_active !== undefined &&
+      typeof status.member_entity_active !== 'boolean') ||
     (status.pending_officer_record_id !== undefined &&
       !isUuid(status.pending_officer_record_id)) ||
     (status.subject_name !== undefined &&

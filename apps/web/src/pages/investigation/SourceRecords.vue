@@ -13,7 +13,7 @@ const props = defineProps<{
   sourceCode: string
   recordCount?: number
   revision: string
-  canConfirmOfficerType: boolean
+  investigationRunning: boolean
   hasCard: boolean
   showRequest?: { id: string }
 }>()
@@ -190,7 +190,8 @@ function canConfirm(record: SourceRecord) {
   return (
     isOfficer(record) &&
     record.purpose === 'subject_discovery' &&
-    props.canConfirmOfficerType &&
+    record.source_active !== false &&
+    props.investigationRunning &&
     !record.confirmed_officer_type &&
     !record.review_id &&
     !record.entity_id
@@ -198,6 +199,7 @@ function canConfirm(record: SourceRecord) {
 }
 
 function matchingNote(record: SourceRecord) {
+  if (record.source_active === false) return 'Архивная запись источника.'
   if (isOfficer(record)) {
     if (record.confirmed_officer_type === 'organization')
       return 'Подтверждена организация. Запись исключена из поиска по человеку.'
@@ -303,7 +305,11 @@ function recordQuery(recordId: string) {
                 query: recordQuery(record.id),
               }"
             >
-              Проверить совпадение
+              {{
+                investigationRunning && record.source_active !== false
+                  ? 'Проверить совпадение'
+                  : 'Открыть проверку'
+              }}
             </RouterLink>
             <button
               v-else-if="canConfirm(record) && editing !== record.id"

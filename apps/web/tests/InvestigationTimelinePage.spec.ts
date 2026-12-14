@@ -91,8 +91,12 @@ function mountApp() {
 
 describe('Временная шкала расследования', () => {
   let wrapper: ReturnType<typeof mountApp>
+  let currentRoot: string
+  let activeMembers: string[]
 
   beforeEach(() => {
+    currentRoot = rootId
+    activeMembers = [rootId, relatedId]
     request.mockReset()
     timelineResponse.mockReset()
     timelineResponse.mockImplementation(() => page())
@@ -104,12 +108,16 @@ describe('Временная шкала расследования', () => {
         /^\/api\/v1\/investigations\/([^/]+)\/status$/,
       )?.[1]
       if (statusId) {
+        const member = url.searchParams.get('member_entity_id')
         return Response.json({
           id: statusId,
           status: 'completed',
           stage: 'completed',
           pending_review_count: 0,
-          root_entity_id: statusId === otherId ? relatedId : rootId,
+          root_entity_id: statusId === otherId ? relatedId : currentRoot,
+          ...(member !== null && {
+            member_entity_active: activeMembers.includes(member),
+          }),
           sources: [],
           progress: { known_jobs: 0, active_jobs: 0, terminal_jobs: 0 },
           partial_result: { succeeded_jobs: 0, sources_with_results: 0 },
@@ -227,6 +235,23 @@ describe('Временная шкала расследования', () => {
     expect(
       wrapper.get(`nav a[href="${otherBase}/entities/${relatedId}"]`).text(),
     ).toBe('Карточка')
+  })
+
+  it('после обновления шкалы ведёт к действующей карточке', async () => {
+    await open(`timeline?timeline_card=${rootId}`)
+    expect(wrapper.get(`nav a[href="${base}/entities/${rootId}"]`).text()).toBe(
+      'Карточка',
+    )
+    currentRoot = relatedId
+    activeMembers = [relatedId]
+    timelineResponse.mockReturnValueOnce(page([], null, 2))
+    await action('Обновить шкалу')
+    expect(
+      wrapper.get(`nav a[href="${base}/entities/${relatedId}"]`).text(),
+    ).toBe('Карточка')
+    expect(
+      wrapper.find(`nav a[href="${base}/entities/${rootId}"]`).exists(),
+    ).toBe(false)
   })
 
   it('показывает каждую версию с её точностью, границами и доказательством', async () => {

@@ -412,6 +412,26 @@ func TestFactualRelationshipsFromIngestionAndReview(t *testing.T) {
 			t.Fatalf("timeline item retained reverted mapping: %+v", item)
 		}
 	}
+	func() {
+		tx, err := pool.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = tx.Rollback(ctx) }()
+		if _, err := tx.Exec(ctx, "update processing_runs set active = false where id = $1", organization.runID); err != nil {
+			t.Fatal(err)
+		}
+		var version int
+		if err := tx.QueryRow(ctx, "select state_version from investigation_projection_versions where id = $1",
+			investigation).Scan(&version); err != nil || version <= afterRevert.Version {
+			t.Fatalf("version for a retired unmapped event object: %d → %d, %v", afterRevert.Version, version, err)
+		}
+		var events int
+		if err := tx.QueryRow(ctx, "select count(*) from ("+timelineItemsSQL+") items where kind = 'event'",
+			investigation, nil, nil, 50).Scan(&events); err != nil || events != 0 {
+			t.Fatalf("events with retired unmapped objects = %d, %v", events, err)
+		}
+	}()
 	details, err = graphStore.ReadRelationship(ctx, relationshipUUID, nil, 50)
 	if err != nil || len(details.Evidence) != 1 || details.ShareExact == nil ||
 		*details.ShareExact != "99.999999999999999" || details.Share == nil || *details.Share != 100 {
@@ -452,9 +472,17 @@ func TestFactualRelationshipsFromIngestionAndReview(t *testing.T) {
 	if _, err := stale.Exec(ctx, "select id from active_relationships where id = $1", relationshipID); err != nil {
 		t.Fatal(err)
 	}
-	// The supporting claim may be stored in a different run than its object.
+	beforeRunDeactivation, err := graphStore.ReadTimeline(ctx, investigation, nil, 50)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if _, err := pool.Exec(ctx, "update processing_runs set active = false where id = $1", organization.runID); err != nil {
 		t.Fatal(err)
+	}
+	afterRunDeactivation, err := graphStore.ReadTimeline(ctx, investigation, nil, 50)
+	if err != nil || afterRunDeactivation.Version <= beforeRunDeactivation.Version {
+		t.Fatalf("timeline version after deactivation: %d → %d, %v",
+			beforeRunDeactivation.Version, afterRunDeactivation.Version, err)
 	}
 	_, err = stale.Exec(ctx, "select materialize_relationships($1, null)", person.recordID)
 	var dbErr *pgconn.PgError

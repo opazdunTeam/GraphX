@@ -35,11 +35,23 @@ func (h *Handler) DecideReview(
 	reviewID generated.ReviewID,
 	params generated.DecideReviewParams,
 ) {
+	h.writeReviewDecision(c, uuid.UUID(reviewID), uuid.UUID(params.IdempotencyKey), false)
+}
+
+func (h *Handler) RevertReviewDecision(
+	c *gin.Context,
+	reviewID generated.ReviewID,
+	params generated.RevertReviewDecisionParams,
+) {
+	h.writeReviewDecision(c, uuid.UUID(reviewID), uuid.UUID(params.IdempotencyKey), true)
+}
+
+func (h *Handler) writeReviewDecision(c *gin.Context, reviewID, idempotencyKey uuid.UUID, revert bool) {
 	if h.reviewDecisions == nil {
 		h.notImplemented(c)
 		return
 	}
-	input, err := bindReviewDecisionRequest(c)
+	input, err := bindReviewDecisionRequest(c, revert)
 	if err != nil {
 		status, code, title, detail := http.StatusBadRequest, "INVALID_REQUEST", "Invalid request",
 			"The request body does not match the HTTP API contract."
@@ -57,8 +69,8 @@ func (h *Handler) DecideReview(
 	}
 
 	body, err := h.reviewDecisions.DecideReview(c.Request.Context(), investigations.ReviewDecisionCommand{
-		ReviewID:        uuid.UUID(reviewID).String(),
-		IdempotencyKey:  uuid.UUID(params.IdempotencyKey).String(),
+		ReviewID:        reviewID.String(),
+		IdempotencyKey:  idempotencyKey.String(),
 		RequestHash:     input.RequestHash,
 		ExpectedVersion: input.ExpectedVersion,
 		Decision:        input.Decision,
@@ -76,6 +88,12 @@ func (h *Handler) DecideReview(
 		case errors.Is(err, investigations.ErrReviewAlreadyDecided):
 			utils.WriteProblem(c, http.StatusConflict, "REVIEW_ALREADY_DECIDED", "Review is already decided",
 				"The review is no longer open.")
+		case errors.Is(err, investigations.ErrReviewNotDecided):
+			utils.WriteProblem(c, http.StatusConflict, "REVIEW_NOT_DECIDED", "Review is open",
+				"There is no current decision to revert.")
+		case errors.Is(err, investigations.ErrReviewSourceInactive):
+			utils.WriteProblem(c, http.StatusConflict, "REVIEW_SOURCE_INACTIVE", "Source run is inactive",
+				"The source record is historical and cannot be linked again.")
 		case errors.Is(err, investigations.ErrInvestigationClosed):
 			utils.WriteProblem(c, http.StatusConflict, "INVESTIGATION_NOT_RUNNING", "Investigation is not running",
 				"The review cannot be changed because its investigation is not running.")
@@ -97,7 +115,7 @@ func (h *Handler) DecideReview(
 	c.Data(http.StatusOK, "application/json; charset=utf-8", body)
 }
 
-func bindReviewDecisionRequest(c *gin.Context) (reviewDecisionRequest, error) {
+func bindReviewDecisionRequest(c *gin.Context, revert bool) (reviewDecisionRequest, error) {
 	if err := requireJSONContentType(c.GetHeader("Content-Type")); err != nil {
 		return reviewDecisionRequest{}, err
 	}
@@ -115,17 +133,17 @@ func bindReviewDecisionRequest(c *gin.Context) (reviewDecisionRequest, error) {
 	if err := json.Unmarshal(rawBody, &fields); err != nil || fields == nil {
 		return reviewDecisionRequest{}, errors.New("request body must be an object")
 	}
-	for key := range fields {
-		switch key {
-		case "expected_version", "decision", "candidate_id", "reason":
-		default:
-			return reviewDecisionRequest{}, fmt.Errorf("unknown request field %q", key)
-		}
+	required := []string{"expected_version", "reason"}
+	if !revert {
+		required = append(required, "decision", "candidate_id")
 	}
-	for _, key := range []string{"expected_version", "decision", "candidate_id", "reason"} {
+	for _, key := range required {
 		if _, ok := fields[key]; !ok {
 			return reviewDecisionRequest{}, fmt.Errorf("required request field %q is missing", key)
 		}
+	}
+	if len(fields) != len(required) {
+		return reviewDecisionRequest{}, errors.New("request includes unknown fields")
 	}
 
 	var decoded struct {
@@ -146,12 +164,14 @@ func bindReviewDecisionRequest(c *gin.Context) (reviewDecisionRequest, error) {
 		!isExactReviewVersion(string(fields["expected_version"]), decoded.ExpectedVersion) {
 		return reviewDecisionRequest{}, errors.New("expected_version must be a positive safe integer")
 	}
-	if decoded.Decision != "select_candidate" && decoded.Decision != "none_of_above" {
+	if revert {
+		decoded.Decision = "revert"
+	} else if decoded.Decision != "select_candidate" && decoded.Decision != "none_of_above" {
 		return reviewDecisionRequest{}, errors.New("decision is not supported")
 	}
 
 	var candidateID *string
-	if bytes.Equal(bytes.TrimSpace(decoded.CandidateID), []byte("null")) {
+	if revert || bytes.Equal(bytes.TrimSpace(decoded.CandidateID), []byte("null")) {
 		if decoded.Decision == "select_candidate" {
 			return reviewDecisionRequest{}, errors.New("select_candidate requires candidate_id")
 		}
@@ -181,6 +201,9 @@ func bindReviewDecisionRequest(c *gin.Context) (reviewDecisionRequest, error) {
 			return reviewDecisionRequest{}, errors.New("reason must contain between 1 and 2000 characters and no NUL")
 		}
 		reason = &value
+	}
+	if revert && reason == nil {
+		return reviewDecisionRequest{}, errors.New("reason is required for revert")
 	}
 
 	hash := sha256.Sum256(canonicalBody)

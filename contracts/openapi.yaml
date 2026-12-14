@@ -134,6 +134,12 @@ paths:
       parameters:
         - $ref: "#/components/parameters/InvestigationID"
         - $ref: "#/components/parameters/RequestID"
+        - name: member_entity_id
+          in: query
+          schema:
+            type: string
+            format: uuid
+          description: Проверить актуальное членство указанной сущности
       responses:
         "200":
           description: Состояние расследования
@@ -354,6 +360,50 @@ paths:
           $ref: "#/components/responses/ProblemResponse"
         "500":
           $ref: "#/components/responses/ProblemResponse"
+  /reviews/{review_id}/history:
+    get:
+      operationId: listReviewHistory
+      summary: Получить страницу истории решений проверки
+      tags: [reviews]
+      parameters:
+        - $ref: "#/components/parameters/ReviewID"
+        - $ref: "#/components/parameters/RequestID"
+        - $ref: "#/components/parameters/ReviewContextCursor"
+      responses:
+        "200":
+          description: До 20 решений от более новых к более старым
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ReviewHistoryPage"
+        "400":
+          $ref: "#/components/responses/ProblemResponse"
+        "404":
+          $ref: "#/components/responses/ProblemResponse"
+        "500":
+          $ref: "#/components/responses/ProblemResponse"
+  /reviews/{review_id}/related-evidence:
+    get:
+      operationId: listReviewRelatedEvidence
+      summary: Получить ссылки на исходные утверждения о связях и событиях
+      tags: [reviews]
+      parameters:
+        - $ref: "#/components/parameters/ReviewID"
+        - $ref: "#/components/parameters/RequestID"
+        - $ref: "#/components/parameters/ReviewContextCursor"
+      responses:
+        "200":
+          description: До 20 ссылок по UUID утверждения в порядке возрастания
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ReviewRelatedEvidencePage"
+        "400":
+          $ref: "#/components/responses/ProblemResponse"
+        "404":
+          $ref: "#/components/responses/ProblemResponse"
+        "500":
+          $ref: "#/components/responses/ProblemResponse"
   /reviews/{review_id}/decision:
     post:
       operationId: decideReview
@@ -415,12 +465,28 @@ paths:
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/MatchReview"
+                allOf:
+                  - $ref: "#/components/schemas/MatchReview"
+                  - type: object
+                    required: [decision_history]
+                    properties:
+                      decision_history:
+                        type: array
+                        minItems: 1
+                        maxItems: 20
+                        items:
+                          $ref: "#/components/schemas/ReviewDecisionHistoryEntry"
         "400":
           $ref: "#/components/responses/ProblemResponse"
         "404":
           $ref: "#/components/responses/ProblemResponse"
         "409":
+          $ref: "#/components/responses/ProblemResponse"
+        "413":
+          $ref: "#/components/responses/ProblemResponse"
+        "415":
+          $ref: "#/components/responses/ProblemResponse"
+        "500":
           $ref: "#/components/responses/ProblemResponse"
   /investigations/{investigation_id}/entities:
     get:
@@ -760,6 +826,13 @@ components:
         type: string
         minLength: 1
         maxLength: 512
+    ReviewContextCursor:
+      name: cursor
+      in: query
+      description: UUID последнего элемента предыдущей страницы
+      schema:
+        type: string
+        format: uuid
     PageLimit:
       name: limit
       in: query
@@ -990,10 +1063,11 @@ components:
             $ref: "#/components/schemas/SourceStatus"
         requires_action:
           type: boolean
-          description: Есть открытый review или действие по источнику
+          description: Есть проверка, доступная для решения, или действие по источнику
         pending_review_count:
           type: integer
           minimum: 0
+          description: Число открытых проверок действующих записей активного расследования
         pending_officer_record_id:
           type: string
           format: uuid
@@ -1007,10 +1081,13 @@ components:
         root_entity_id:
           type: string
           format: uuid
+        member_entity_active:
+          type: boolean
+          description: Актуальное членство указанной в запросе сущности
         reviews_url:
           type: [string, "null"]
           format: uri-reference
-          description: Список reviews расследования; null, если открытых reviews нет
+          description: Путь к списку проверок при положительном pending_review_count
         source_actions:
           type: array
           items:
@@ -1116,6 +1193,9 @@ components:
           description: Отображаемый идентификатор. Длинные значения сокращаются с многоточием.
         confirmed_officer_type:
           $ref: "#/components/schemas/OfficerEntityType"
+        source_active:
+          type: boolean
+          description: Запись относится к действующему результату обработки
         evidence_claim_id:
           type: [string, "null"]
           format: uuid
@@ -1277,6 +1357,9 @@ components:
         lock_version:
           type: integer
           minimum: 1
+        source_active:
+          type: boolean
+          description: Запись относится к действующему результату обработки
         candidate_count:
           type: integer
           minimum: 0
@@ -1405,6 +1488,25 @@ components:
           oneOf:
             - $ref: "#/components/schemas/ReviewDecision"
             - type: "null"
+        decision_history:
+          type: array
+          maxItems: 20
+          description: Последние решения в порядке возрастания версии
+          items:
+            $ref: "#/components/schemas/ReviewDecisionHistoryEntry"
+        decision_history_cursor:
+          type: [string, "null"]
+          format: uuid
+          description: Указатель для чтения более ранних решений
+        has_related_evidence:
+          type: boolean
+          description: Для исходной записи есть утверждения о связях или событиях
+        investigation_running:
+          type: boolean
+          description: Расследование активно и допускает новые решения по действующим записям
+        source_active:
+          type: boolean
+          description: Запись относится к действующему результату обработки и может участвовать в новом сопоставлении
         created_at:
           type: string
           format: date-time
@@ -1510,10 +1612,80 @@ components:
         expected_version:
           type: integer
           minimum: 1
+          maximum: 9007199254740991
         reason:
           type: string
           minLength: 1
           maxLength: 2000
+          pattern: '^[^\x00]*[^\x00\x09-\x0D\x20\x85\xA0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000][^\x00]*$'
+    ReviewDecisionHistoryEntry:
+      type: object
+      additionalProperties: false
+      required: [id, decision, entity_id, supersedes_decision_id, reason, created_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        decision:
+          type: string
+          enum: [select_candidate, none_of_above, revert]
+        entity_id:
+          type: [string, "null"]
+          format: uuid
+        supersedes_decision_id:
+          type: [string, "null"]
+          format: uuid
+        reason:
+          type: [string, "null"]
+          maxLength: 2000
+        created_at:
+          type: string
+          format: date-time
+    ReviewHistoryPage:
+      type: object
+      additionalProperties: false
+      required: [items, next_cursor]
+      properties:
+        items:
+          type: array
+          maxItems: 20
+          items:
+            $ref: "#/components/schemas/ReviewDecisionHistoryEntry"
+        next_cursor:
+          type: [string, "null"]
+          format: uuid
+    ReviewRelatedEvidencePage:
+      type: object
+      additionalProperties: false
+      required: [items, next_cursor]
+      properties:
+        items:
+          type: array
+          maxItems: 20
+          items:
+            $ref: "#/components/schemas/ReviewRelatedEvidence"
+        next_cursor:
+          type: [string, "null"]
+          format: uuid
+    ReviewRelatedEvidence:
+      type: object
+      additionalProperties: false
+      required: [claim_id, kind, predicate, evidence_url]
+      properties:
+        claim_id:
+          type: string
+          format: uuid
+        kind:
+          type: string
+          enum: [relationship, event]
+        predicate:
+          type: string
+          minLength: 1
+          maxLength: 500
+        evidence_url:
+          type: string
+          pattern: '^/api/v1/claims/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/evidence$'
+          description: Путь к доказательству для того же claim_id
     ReviewDecision:
       type: object
       additionalProperties: false

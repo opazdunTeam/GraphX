@@ -54,6 +54,9 @@ func (s *Store) applyAutomaticReviewDecision(
 	if review.InvestigationStatus != "running" {
 		return investigations.ErrInvestigationClosed
 	}
+	if !review.SourceActive {
+		return investigations.ErrReviewSourceInactive
+	}
 	var candidateVersion string
 	if err := s.db.QueryRow(ctx, `
 		select algorithm_version
@@ -72,24 +75,27 @@ func (s *Store) applyAutomaticReviewDecision(
 		insert into match_decisions (
 			id, match_review_id, candidate_set_version, selected_candidate_id,
 			resolved_entity_id, expected_lock_version, decision, actor_type,
-			actor_id, algorithm_version
-		) values ($1, $2, $3, $4, $5, $6, 'select_candidate', 'system', $7, $8)
+			actor_id, algorithm_version, created_at
+		) values ($1, $2, $3, $4, $5, $6, 'select_candidate', 'system', $7, $8, clock_timestamp())
 	`, decisionID, reviewID, review.CandidateSetVersion, candidateID, entityID,
 		review.LockVersion, matching.AutoLinkRuleVersion, candidateVersion+"+"+matching.AutoLinkRuleVersion); err != nil {
 		return fmt.Errorf("append automatic review decision: %w", err)
 	}
+	root, err := ensureInvestigationMembership(ctx, tx, review, entityID)
+	if err != nil {
+		return err
+	}
 	if _, err := s.db.Exec(ctx, `
 		insert into entity_records (
-			id, entity_id, source_record_id, match_decision_id, link_method
-		) values ($1, $2, $3, $4, 'automatic')
+			id, entity_id, source_record_id, match_decision_id, link_method, linked_at
+		) values ($1, $2, $3, $4, 'automatic', clock_timestamp())
 	`, uuid.NewString(), entityID, review.SourceRecordID, decisionID); err != nil {
 		return fmt.Errorf("link source record by automatic decision: %w", err)
 	}
 	if err := materializeEntityProjections(ctx, tx, entityID, review.SourceRecordID); err != nil {
 		return err
 	}
-	root, err := ensureInvestigationMembership(ctx, tx, review, entityID)
-	if err != nil {
+	if err := refreshPersonDisplayName(ctx, tx, entityID); err != nil {
 		return err
 	}
 	if root {
@@ -120,7 +126,11 @@ func (s *Store) DecideReview(
 	if command.ExpectedVersion < 1 {
 		return nil, errors.New("expected review version must be positive")
 	}
-	if command.Decision != "select_candidate" && command.Decision != "none_of_above" {
+	revert := command.Decision == "revert"
+	if !revert && command.Decision != "select_candidate" && command.Decision != "none_of_above" {
+		return nil, investigations.ErrDecisionInvalid
+	}
+	if revert && command.Reason == nil {
 		return nil, investigations.ErrDecisionInvalid
 	}
 	if (command.Decision == "select_candidate") != (command.CandidateID != nil) {
@@ -204,13 +214,105 @@ func (s *Store) DecideReview(
 	if review.LockVersion != command.ExpectedVersion {
 		return nil, investigations.ErrReviewVersionStale
 	}
-	if review.Status != "open" {
+	if revert && review.Status != "decided" {
+		return nil, investigations.ErrReviewNotDecided
+	}
+	if !revert && review.Status != "open" {
 		return nil, investigations.ErrReviewAlreadyDecided
 	}
-	if review.InvestigationStatus != "running" {
+	if !revert && review.InvestigationStatus != "running" {
 		return nil, investigations.ErrInvestigationClosed
 	}
+	if !revert && !review.SourceActive {
+		return nil, investigations.ErrReviewSourceInactive
+	}
 
+	var headID, previousEntityID *string
+	if err := tx.QueryRow(ctx, `
+		select decision.id::text, decision.resolved_entity_id::text
+		from (select 1) as base
+		left join lateral (
+			select id, resolved_entity_id from match_decisions
+			where match_review_id = $1
+			order by expected_lock_version desc limit 1
+		) decision on true
+	`, command.ReviewID).Scan(&headID, &previousEntityID); err != nil {
+		return nil, fmt.Errorf("read current review decision: %w", err)
+	}
+
+	var body []byte
+	if revert {
+		if err := appendReviewRevert(ctx, tx, command, review, headID, previousEntityID); err != nil {
+			return nil, err
+		}
+		body, err = queryReviewJSON(ctx, tx, reviewDetailSQL, command.ReviewID, nameBlankCharacters)
+	} else {
+		body, err = s.applyManualReviewDecision(ctx, tx, command, review, headID)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if _, err := tx.Exec(ctx, `
+		update api_idempotency_keys
+		set response_status = 200, response_body = $3::jsonb
+		where scope = $1 and idempotency_key = $2
+	`, reviewDecisionIdempotencyScope(command.ReviewID), command.IdempotencyKey, string(body)); err != nil {
+		return nil, fmt.Errorf("store review decision replay response: %w", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, fmt.Errorf("commit review decision transaction: %w", err)
+	}
+	return body, nil
+}
+
+func appendReviewRevert(
+	ctx context.Context,
+	tx pgx.Tx,
+	command investigations.ReviewDecisionCommand,
+	review reviewDecisionContext,
+	headID, entityID *string,
+) error {
+	if headID == nil || entityID == nil {
+		return errors.New("decided review has no resolution decision")
+	}
+	if _, err := tx.Exec(ctx, `
+		insert into match_decisions (
+			id, match_review_id, candidate_set_version, supersedes_decision_id,
+			expected_lock_version, decision, actor_type, reason, created_at
+		) values ($1, $2, $3, $4, $5, 'revert', 'user', $6, clock_timestamp())
+	`, uuid.NewString(), command.ReviewID, review.CandidateSetVersion, *headID,
+		command.ExpectedVersion, command.Reason); err != nil {
+		return fmt.Errorf("append review revert: %w", err)
+	}
+	if err := refreshPersonDisplayName(ctx, tx, *entityID); err != nil {
+		return err
+	}
+	return bumpReviewProjectionVersions(ctx, tx, review.InvestigationID, *entityID)
+}
+
+func bumpReviewProjectionVersions(ctx context.Context, tx pgx.Tx, investigationID, entityID string) error {
+	if _, err := tx.Exec(ctx, `
+		update entities set resolution_revision = resolution_revision + 1 where id = $1
+	`, entityID); err != nil {
+		return fmt.Errorf("advance shared entity projection version: %w", err)
+	}
+	if _, err := tx.Exec(ctx, `
+		update investigations
+		set state_version = state_version + 1, updated_at = greatest(updated_at, clock_timestamp())
+		where id = $1
+	`, investigationID); err != nil {
+		return fmt.Errorf("advance investigation version after review change: %w", err)
+	}
+	return nil
+}
+
+func (s *Store) applyManualReviewDecision(
+	ctx context.Context,
+	tx pgx.Tx,
+	command investigations.ReviewDecisionCommand,
+	review reviewDecisionContext,
+	headID *string,
+) ([]byte, error) {
 	var entityID, algorithmVersion string
 	if command.Decision == "select_candidate" {
 		if err := tx.QueryRow(ctx, `
@@ -260,49 +362,44 @@ func (s *Store) DecideReview(
 		insert into match_decisions (
 			id, match_review_id, candidate_set_version, selected_candidate_id,
 			resolved_entity_id, expected_lock_version, decision, actor_type,
-			reason, algorithm_version
-		) values ($1, $2, $3, $4, $5, $6, $7, 'user', $8, $9)
+			reason, algorithm_version, supersedes_decision_id, created_at
+		) values ($1, $2, $3, $4, $5, $6, $7, 'user', $8, $9, $10, clock_timestamp())
 	`, decisionID, command.ReviewID, review.CandidateSetVersion, selectedCandidate,
-		entityID, command.ExpectedVersion, command.Decision, command.Reason, algorithmVersion); err != nil {
+		entityID, command.ExpectedVersion, command.Decision, command.Reason, algorithmVersion, headID); err != nil {
 		return nil, fmt.Errorf("append review decision: %w", err)
+	}
+	root, err := ensureInvestigationMembership(ctx, tx, review, entityID)
+	if err != nil {
+		return nil, err
 	}
 	if _, err := tx.Exec(ctx, `
 		insert into entity_records (
-			id, entity_id, source_record_id, match_decision_id, link_method
-		) values ($1, $2, $3, $4, 'manual')
+			id, entity_id, source_record_id, match_decision_id, link_method, linked_at
+		) values ($1, $2, $3, $4, 'manual', clock_timestamp())
 	`, uuid.NewString(), entityID, review.SourceRecordID, decisionID); err != nil {
 		return nil, fmt.Errorf("link source record to resolved entity: %w", err)
 	}
 	if err := materializeEntityProjections(ctx, tx, entityID, review.SourceRecordID); err != nil {
 		return nil, err
 	}
-
-	root, err := ensureInvestigationMembership(ctx, tx, review, entityID)
-	if err != nil {
+	if err := refreshPersonDisplayName(ctx, tx, entityID); err != nil {
 		return nil, err
 	}
+
 	enrichmentScheduled := false
 	if root {
+		var err error
 		enrichmentScheduled, err = s.scheduleEnrichment(ctx, tx, review, entityID, decisionID)
 		if err != nil {
 			return nil, err
 		}
 	}
-	body, err := buildReviewDecisionResponse(ctx, tx, command.ReviewID, entityID, enrichmentScheduled)
-	if err != nil {
-		return nil, err
+	if headID != nil {
+		if err := bumpReviewProjectionVersions(ctx, tx, review.InvestigationID, entityID); err != nil {
+			return nil, err
+		}
 	}
-	if _, err := tx.Exec(ctx, `
-		update api_idempotency_keys
-		set response_status = 200, response_body = $3::jsonb
-		where scope = $1 and idempotency_key = $2
-	`, reviewDecisionIdempotencyScope(command.ReviewID), command.IdempotencyKey, string(body)); err != nil {
-		return nil, fmt.Errorf("store review decision replay response: %w", err)
-	}
-	if err := tx.Commit(ctx); err != nil {
-		return nil, fmt.Errorf("commit review decision transaction: %w", err)
-	}
-	return body, nil
+	return buildReviewDecisionResponse(ctx, tx, command.ReviewID, entityID, enrichmentScheduled)
 }
 
 type reviewDecisionContext struct {
@@ -315,6 +412,7 @@ type reviewDecisionContext struct {
 	DisplayName         string
 	Status              string
 	InvestigationStatus string
+	SourceActive        bool
 	CandidateSetVersion int
 	LockVersion         int64
 	AlgorithmVersion    string
@@ -330,7 +428,7 @@ func lockReviewForDecision(
 		select review.source_record_id::text, job.investigation_id::text,
 			coalesce(confirmation.entity_type, record.record_type), investigation.subject_type, job.purpose, source.code,
 			coalesce(`+reviewSourceNameSQL+`, '') as display_name,
-			review.status, investigation.status, review.candidate_set_version,
+			review.status, investigation.status, run.active and result.applied, review.candidate_set_version,
 			review.lock_version, review.algorithm_version
 		from match_reviews review
 		join source_records record on record.id = review.source_record_id
@@ -343,10 +441,11 @@ func lockReviewForDecision(
 		join investigations investigation on investigation.id = job.investigation_id
 		where review.id = $1
 		for update of review, investigation
+		for share of run
 	`, reviewID, nameBlankCharacters).Scan(
 		&review.SourceRecordID, &review.InvestigationID, &review.RecordType, &review.SubjectType,
 		&review.JobPurpose, &review.SourceCode,
-		&review.DisplayName, &review.Status, &review.InvestigationStatus,
+		&review.DisplayName, &review.Status, &review.InvestigationStatus, &review.SourceActive,
 		&review.CandidateSetVersion, &review.LockVersion, &review.AlgorithmVersion,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -440,6 +539,13 @@ func materializeEntityProjections(ctx context.Context, tx pgx.Tx, entityID, reco
 	return nil
 }
 
+func refreshPersonDisplayName(ctx context.Context, tx pgx.Tx, entityID string) error {
+	if _, err := tx.Exec(ctx, "select refresh_person_resolution_name($1)", entityID); err != nil {
+		return fmt.Errorf("refresh person display name from active mappings: %w", err)
+	}
+	return nil
+}
+
 func ensureInvestigationMembership(
 	ctx context.Context,
 	tx pgx.Tx,
@@ -450,7 +556,7 @@ func ensureInvestigationMembership(
 	if review.JobPurpose == "subject_discovery" && review.RecordType == review.SubjectType {
 		if err := tx.QueryRow(ctx, `
 			select not exists (
-				select 1 from investigation_entities
+				select 1 from active_investigation_entities
 				where investigation_id = $1 and inclusion_reason = 'root'
 			)
 		`, review.InvestigationID).Scan(&isRoot); err != nil {
@@ -517,8 +623,8 @@ func (s *Store) scheduleEnrichment(
 	var resolvedName string
 	err := tx.QueryRow(ctx, `
 		select raw_name
-		from entity_names
-		where entity_id = $1 and active and char_length(raw_name) <= 500
+		from active_resolution_names
+		where entity_id = $1 and char_length(raw_name) <= 500
 			and length(btrim(raw_name, $2)) > 0
 		order by normalized_name, raw_name, claim_id
 		limit 1
@@ -530,8 +636,8 @@ func (s *Store) scheduleEnrichment(
 	}
 	identifierRows, err := tx.Query(ctx, `
 		select identifier_type, array_agg(distinct normalized_value order by normalized_value)
-		from entity_identifiers
-		where entity_id = $1 and active
+		from active_resolution_identifiers
+		where entity_id = $1
 		group by identifier_type
 		order by identifier_type
 	`, entityID)

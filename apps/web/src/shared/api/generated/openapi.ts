@@ -194,6 +194,40 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/reviews/{review_id}/history": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Получить страницу истории решений проверки */
+        get: operations["listReviewHistory"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/reviews/{review_id}/related-evidence": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Получить ссылки на исходные утверждения о связях и событиях */
+        get: operations["listReviewRelatedEvidence"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/reviews/{review_id}/decision": {
         parameters: {
             query?: never;
@@ -454,8 +488,9 @@ export interface components {
                 sources_with_results: number;
             };
             sources: components["schemas"]["SourceStatus"][];
-            /** @description Есть открытый review или действие по источнику */
+            /** @description Есть проверка, доступная для решения, или действие по источнику */
             requires_action: boolean;
+            /** @description Число открытых проверок действующих записей активного расследования */
             pending_review_count: number;
             /**
              * Format: uuid
@@ -466,9 +501,11 @@ export interface components {
             subject_name?: string;
             /** Format: uuid */
             root_entity_id?: string;
+            /** @description Актуальное членство указанной в запросе сущности */
+            member_entity_active?: boolean;
             /**
              * Format: uri-reference
-             * @description Список reviews расследования; null, если открытых reviews нет
+             * @description Путь к списку проверок при положительном pending_review_count
              */
             reviews_url: string | null;
             source_actions: components["schemas"]["SourceAction"][];
@@ -514,6 +551,8 @@ export interface components {
             /** @description Отображаемый идентификатор. Длинные значения сокращаются с многоточием. */
             external_id_preview: string | null;
             confirmed_officer_type?: components["schemas"]["OfficerEntityType"];
+            /** @description Запись относится к действующему результату обработки */
+            source_active?: boolean;
             /**
              * Format: uuid
              * @description Утверждение об отображаемом имени или первое утверждение об атрибуте
@@ -584,6 +623,8 @@ export interface components {
             source_record: components["schemas"]["SourceRecordSummary"];
             status: components["schemas"]["ReviewState"];
             lock_version: number;
+            /** @description Запись относится к действующему результату обработки */
+            source_active?: boolean;
             candidate_count: number;
             /** Format: date-time */
             created_at: string;
@@ -641,6 +682,19 @@ export interface components {
             algorithm_version: string;
             candidates: components["schemas"]["MatchCandidate"][];
             decision: components["schemas"]["ReviewDecision"] | null;
+            /** @description Последние решения в порядке возрастания версии */
+            decision_history?: components["schemas"]["ReviewDecisionHistoryEntry"][];
+            /**
+             * Format: uuid
+             * @description Указатель для чтения более ранних решений
+             */
+            decision_history_cursor?: string | null;
+            /** @description Для исходной записи есть утверждения о связях или событиях */
+            has_related_evidence?: boolean;
+            /** @description Расследование активно и допускает новые решения по действующим записям */
+            investigation_running?: boolean;
+            /** @description Запись относится к действующему результату обработки и может участвовать в новом сопоставлении */
+            source_active?: boolean;
             /** Format: date-time */
             created_at: string;
             /** Format: date-time */
@@ -691,6 +745,38 @@ export interface components {
         RevertReviewDecisionRequest: {
             expected_version: number;
             reason: string;
+        };
+        ReviewDecisionHistoryEntry: {
+            /** Format: uuid */
+            id: string;
+            /** @enum {string} */
+            decision: "select_candidate" | "none_of_above" | "revert";
+            /** Format: uuid */
+            entity_id: string | null;
+            /** Format: uuid */
+            supersedes_decision_id: string | null;
+            reason: string | null;
+            /** Format: date-time */
+            created_at: string;
+        };
+        ReviewHistoryPage: {
+            items: components["schemas"]["ReviewDecisionHistoryEntry"][];
+            /** Format: uuid */
+            next_cursor: string | null;
+        };
+        ReviewRelatedEvidencePage: {
+            items: components["schemas"]["ReviewRelatedEvidence"][];
+            /** Format: uuid */
+            next_cursor: string | null;
+        };
+        ReviewRelatedEvidence: {
+            /** Format: uuid */
+            claim_id: string;
+            /** @enum {string} */
+            kind: "relationship" | "event";
+            predicate: string;
+            /** @description Путь к доказательству для того же claim_id */
+            evidence_url: string;
         };
         ReviewDecision: {
             /** Format: uuid */
@@ -1058,6 +1144,8 @@ export interface components {
         RelationshipID: string;
         /** @description Непрозрачный указатель на следующую страницу */
         Cursor: string;
+        /** @description UUID последнего элемента предыдущей страницы */
+        ReviewContextCursor: string;
         PageLimit: number;
         /** @description UUID одной пользовательской команды */
         IdempotencyKey: string;
@@ -1185,7 +1273,10 @@ export interface operations {
     };
     getInvestigationStatus: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description Проверить актуальное членство указанной сущности */
+                member_entity_id?: string;
+            };
             header?: {
                 /** @description Диагностический идентификатор клиента. Если значение отсутствует или не проходит безопасную проверку, API создаёт новый идентификатор и возвращает его в одноимённом заголовке ответа. */
                 "X-Request-ID"?: components["parameters"]["RequestID"];
@@ -1413,6 +1504,68 @@ export interface operations {
             500: components["responses"]["ProblemResponse"];
         };
     };
+    listReviewHistory: {
+        parameters: {
+            query?: {
+                /** @description UUID последнего элемента предыдущей страницы */
+                cursor?: components["parameters"]["ReviewContextCursor"];
+            };
+            header?: {
+                /** @description Диагностический идентификатор клиента. Если значение отсутствует или не проходит безопасную проверку, API создаёт новый идентификатор и возвращает его в одноимённом заголовке ответа. */
+                "X-Request-ID"?: components["parameters"]["RequestID"];
+            };
+            path: {
+                review_id: components["parameters"]["ReviewID"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description До 20 решений от более новых к более старым */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ReviewHistoryPage"];
+                };
+            };
+            400: components["responses"]["ProblemResponse"];
+            404: components["responses"]["ProblemResponse"];
+            500: components["responses"]["ProblemResponse"];
+        };
+    };
+    listReviewRelatedEvidence: {
+        parameters: {
+            query?: {
+                /** @description UUID последнего элемента предыдущей страницы */
+                cursor?: components["parameters"]["ReviewContextCursor"];
+            };
+            header?: {
+                /** @description Диагностический идентификатор клиента. Если значение отсутствует или не проходит безопасную проверку, API создаёт новый идентификатор и возвращает его в одноимённом заголовке ответа. */
+                "X-Request-ID"?: components["parameters"]["RequestID"];
+            };
+            path: {
+                review_id: components["parameters"]["ReviewID"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description До 20 ссылок по UUID утверждения в порядке возрастания */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ReviewRelatedEvidencePage"];
+                };
+            };
+            400: components["responses"]["ProblemResponse"];
+            404: components["responses"]["ProblemResponse"];
+            500: components["responses"]["ProblemResponse"];
+        };
+    };
     decideReview: {
         parameters: {
             query?: never;
@@ -1478,12 +1631,17 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["MatchReview"];
+                    "application/json": components["schemas"]["MatchReview"] & {
+                        decision_history: components["schemas"]["ReviewDecisionHistoryEntry"][];
+                    };
                 };
             };
             400: components["responses"]["ProblemResponse"];
             404: components["responses"]["ProblemResponse"];
             409: components["responses"]["ProblemResponse"];
+            413: components["responses"]["ProblemResponse"];
+            415: components["responses"]["ProblemResponse"];
+            500: components["responses"]["ProblemResponse"];
         };
     };
     listInvestigationEntities: {

@@ -59,8 +59,8 @@ const entityDetailsSQL = `
 				'claim_id', name.claim_id,
 				'evidence_url', '/api/v1/claims/' || name.claim_id || '/evidence'
 			) order by name.raw_name, name.claim_id)
-			from entity_names name
-			where name.entity_id = entity.id and name.active
+			from active_resolution_names name
+			where name.entity_id = entity.id
 		), '[]'::jsonb),
 		coalesce((
 			select jsonb_agg(jsonb_build_object(
@@ -71,8 +71,8 @@ const entityDetailsSQL = `
 				'claim_id', identifier.claim_id,
 				'evidence_url', '/api/v1/claims/' || identifier.claim_id || '/evidence'
 			) order by identifier.identifier_type, identifier.raw_value, identifier.claim_id)
-			from entity_identifiers identifier
-			where identifier.entity_id = entity.id and identifier.active
+			from active_resolution_identifiers identifier
+			where identifier.entity_id = entity.id
 		), '[]'::jsonb)
 	from entities entity
 	where entity.id = $1
@@ -82,7 +82,7 @@ const entityAttributesSQL = `
 	select claim.id, claim.predicate, source.code, display.value,
 		claim.valid_from, claim.valid_to, claim.valid_from_precision,
 		claim.valid_to_precision, claim.temporal_basis, claim.snapshot_at
-	from entity_records link
+	from active_resolution_mappings link
 	join claims claim on claim.subject_source_record_id = link.source_record_id
 	join source_records record on record.id = link.source_record_id
 	join processing_runs run on run.id = record.processing_run_id

@@ -107,7 +107,7 @@ func TestBindReviewDecisionRequest(t *testing.T) {
 			c, _ := gin.CreateTestContext(recorder)
 			c.Request = httptest.NewRequest(http.MethodPost, "/", strings.NewReader(tt.body))
 			c.Request.Header.Set("Content-Type", "application/json")
-			got, err := bindReviewDecisionRequest(c)
+			got, err := bindReviewDecisionRequest(c, false)
 			if (err != nil) != tt.wantErr {
 				t.Fatalf("bindReviewDecisionRequest() error = %v, wantErr %v", err, tt.wantErr)
 			}

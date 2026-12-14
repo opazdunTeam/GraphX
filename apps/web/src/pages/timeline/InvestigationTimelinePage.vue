@@ -24,7 +24,11 @@ const { timeline, pending, error, refresh, loadMore, retry } =
     <InvestigationHeading>
       <h1 id="page-title">Временная шкала</h1>
     </InvestigationHeading>
-    <InvestigationNavigation :id="id" active="timeline" />
+    <InvestigationNavigation
+      :id="id"
+      active="timeline"
+      :revision="timeline?.state_version"
+    />
 
     <LoadingState
       v-if="pending"

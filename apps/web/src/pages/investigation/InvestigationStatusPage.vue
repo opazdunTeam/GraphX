@@ -2,7 +2,7 @@
 import { computed, ref, watch } from 'vue'
 import { RouterLink, useRoute, useRouter } from 'vue-router'
 
-import { isUuid, type InvestigationStatusSnapshot } from '@/shared/api'
+import type { InvestigationStatusSnapshot } from '@/shared/api'
 import {
   EmptyState,
   ErrorState,
@@ -76,10 +76,7 @@ function formatDateTime(value: string) {
   return Number.isNaN(timestamp) ? value : dateTimeFormat.format(timestamp)
 }
 
-const resolvedEntityId = computed(() => {
-  const saved = options.history.state.resolvedEntityId
-  return isUuid(saved) ? saved : snapshot.value?.root_entity_id
-})
+const resolvedEntityId = computed(() => snapshot.value?.root_entity_id)
 const needsOfficerType = computed(
   () => !!pendingType.value && !resolvedEntityId.value,
 )
@@ -88,7 +85,7 @@ watch(
   ([open, current]) => {
     if (open !== 'card' || !current || route.name !== 'investigation-status')
       return
-    const entityId = current.root_entity_id ?? resolvedEntityId.value
+    const entityId = current.root_entity_id
     if (!entityId) return
     void router.replace({
       name: 'entity-detail',
@@ -375,7 +372,7 @@ const statusLabel = computed(() => {
               :source-code="source.source_code"
               :record-count="source.record_count"
               :revision="sourceRevision(source.record_count)"
-              :can-confirm-officer-type="snapshot.status === 'running'"
+              :investigation-running="snapshot.status === 'running'"
               :has-card="!!resolvedEntityId"
               :show-request="
                 source.source_code === 'icij' ? showIciJ : undefined

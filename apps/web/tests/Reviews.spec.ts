@@ -8,7 +8,9 @@ import type {
   InvestigationStatus,
   MatchReview,
   ReviewDecisionResult,
+  ReviewHistoryPage,
   ReviewPage,
+  ReviewRelatedEvidencePage,
 } from '@/shared/api'
 
 const cardLookup = vi.hoisted(() => ({ enabled: false }))
@@ -214,6 +216,267 @@ describe('review flow', () => {
     await flushPromises()
   }
 
+  it('reopens a decided review and keeps its history and source evidence visible', async () => {
+    const saved: ReviewDecisionResult = await decisionResult(candidateId).json()
+    const reason = 'Запись относится к другому человеку'
+    const reopened: MatchReview = {
+      ...detail,
+      lock_version: 9,
+      decision_history: [
+        {
+          id: recordId,
+          decision: 'select_candidate',
+          entity_id: entityId,
+          supersedes_decision_id: null,
+          created_at: timestamp,
+          reason: null,
+        },
+        {
+          id: candidateId,
+          decision: 'revert',
+          entity_id: null,
+          supersedes_decision_id: recordId,
+          created_at: timestamp,
+          reason,
+        },
+      ],
+    }
+    request
+      .mockResolvedValueOnce(Response.json(saved.review))
+      .mockRejectedValueOnce(new TypeError('network failure'))
+      .mockResolvedValueOnce(Response.json(reopened))
+    await open(detailPath)
+    await wrapper.get('button.secondary-action').trigger('click')
+    const confirm = wrapper.get<HTMLButtonElement>(
+      '.revert-form button[type=submit]',
+    )
+    await wrapper.get('textarea').setValue('\u0085')
+    expect(confirm.element.disabled).toBe(true)
+    await wrapper.get('textarea').setValue(reason)
+    expect(confirm.element.disabled).toBe(false)
+    await wrapper.get('.revert-form').trigger('submit')
+    await flushPromises()
+    expect(wrapper.get('[role="alert"]').text()).toContain('Повторите отправку')
+    await wrapper.get('.revert-form').trigger('submit')
+    await flushPromises()
+    const [, first, replay] = request.mock.calls
+    expect(first?.[0]).toBe(`/api/v1${detailPath}/decision/revert`)
+    expect(JSON.parse(String(first?.[1]?.body))).toEqual({
+      expected_version: 8,
+      reason,
+    })
+    const key = new Headers(first?.[1]?.headers).get('Idempotency-Key')
+    expect(key).toMatch(/^[\da-f-]{36}$/)
+    expect(new Headers(replay?.[1]?.headers).get('Idempotency-Key')).toBe(key)
+    expect(wrapper.get('#decision-reverted').text()).toContain(
+      'Проверка снова открыта',
+    )
+    expect(wrapper.get('.decision-history').text()).toContain(reason)
+    expect(wrapper.get('.review-attributes').text()).toContain('GB00012')
+    expect(wrapper.find('input[value="none_of_above"]').exists()).toBe(true)
+    expect(wrapper.find('.decision-result').exists()).toBe(false)
+  })
+
+  it('reloads a stale revert and requires a fresh confirmation', async () => {
+    const saved: ReviewDecisionResult = await decisionResult(candidateId).json()
+    const changed: ReviewDecisionResult = await decisionResult(null, 10).json()
+    request
+      .mockResolvedValueOnce(Response.json(saved.review))
+      .mockResolvedValueOnce(problem('STALE_REVIEW_VERSION'))
+      .mockResolvedValueOnce(Response.json(changed.review))
+    await open(detailPath)
+    await wrapper.get('button.secondary-action').trigger('click')
+    await wrapper.get('textarea').setValue('Старое решение')
+    await wrapper.get('.revert-form').trigger('submit')
+    await flushPromises()
+    expect(request.mock.calls[2]?.[0]).toBe(`/api/v1${detailPath}`)
+    expect(wrapper.get('.decision-result').text()).toContain(
+      'Создана новая карточка',
+    )
+    expect(wrapper.find('.revert-form').exists()).toBe(false)
+    await wrapper.get('button.secondary-action').trigger('click')
+    expect(wrapper.get<HTMLTextAreaElement>('textarea').element.value).toBe('')
+  })
+
+  it('keeps archive evidence visible without offering a new match', async () => {
+    request.mockResolvedValueOnce(
+      Response.json({ ...detail, source_active: false }),
+    )
+    await open(detailPath)
+    expect(wrapper.text()).toContain('архивному результату обработки')
+    expect(wrapper.get('.review-attributes').text()).toContain('GB00012')
+    expect(wrapper.find('input[value="none_of_above"]').exists()).toBe(false)
+  })
+
+  it('keeps a reopened review readable when its investigation has ended', async () => {
+    request.mockResolvedValueOnce(
+      Response.json({
+        ...detail,
+        source_active: true,
+        investigation_running: false,
+      }),
+    )
+    await open(detailPath)
+    expect(wrapper.text()).toContain('Расследование завершилось')
+    expect(wrapper.get('.review-attributes').text()).toContain('GB00012')
+    expect(wrapper.find('input[value="none_of_above"]').exists()).toBe(false)
+  })
+
+  it('loads older decision pages without growing the rendered history', async () => {
+    type Entry = ReviewHistoryPage['items'][number]
+    const latest: Entry = {
+      id: recordId,
+      decision: 'revert',
+      entity_id: null,
+      supersedes_decision_id: candidateId,
+      created_at: timestamp,
+      reason: 'Последняя отмена',
+    }
+    const older: Entry = {
+      id: candidateId,
+      decision: 'select_candidate',
+      entity_id: entityId,
+      supersedes_decision_id: reviewId,
+      created_at: timestamp,
+      reason: 'Предыдущее решение',
+    }
+    const oldest: Entry = {
+      id: reviewId,
+      decision: 'none_of_above',
+      entity_id: entityId,
+      supersedes_decision_id: null,
+      created_at: timestamp,
+      reason: 'Первое решение',
+    }
+    request
+      .mockResolvedValueOnce(
+        Response.json({
+          ...detail,
+          decision_history: [latest],
+          decision_history_cursor: latest.id,
+        } satisfies MatchReview),
+      )
+      .mockResolvedValueOnce(
+        Response.json({
+          items: [older],
+          next_cursor: older.id,
+        } satisfies ReviewHistoryPage),
+      )
+      .mockResolvedValueOnce(
+        Response.json({
+          items: [oldest],
+          next_cursor: null,
+        } satisfies ReviewHistoryPage),
+      )
+    await open(detailPath)
+    const history = wrapper.get('.decision-history')
+    await history.get('summary').trigger('click')
+    expect(history.text()).toContain(latest.reason)
+    await history.get('button').trigger('click')
+    await flushPromises()
+    expect(request.mock.calls[1]?.[0]).toBe(
+      `/api/v1${detailPath}/history?cursor=${latest.id}`,
+    )
+    expect(history.text()).toContain(older.reason)
+    expect(history.text()).not.toContain(latest.reason)
+    await history.get('button').trigger('click')
+    await flushPromises()
+    expect(request.mock.calls[2]?.[0]).toBe(
+      `/api/v1${detailPath}/history?cursor=${older.id}`,
+    )
+    expect(history.text()).toContain(oldest.reason)
+    expect(history.text()).not.toContain(older.reason)
+    await history.get('button').trigger('click')
+    expect(history.text()).toContain(latest.reason)
+  })
+
+  it('opens the evidence of a superseded relationship from its object review with no attributes', async () => {
+    const saved: ReviewDecisionResult = await decisionResult(null).json()
+    const reason = 'Не та организация'
+    const evidenceUrl = `/api/v1/claims/${claimId}/evidence`
+    const rawRecord = { ...record, record_type: 'organization', attributes: [] }
+    request
+      .mockResolvedValueOnce(
+        Response.json({
+          ...saved.review,
+          source_record: rawRecord,
+          has_related_evidence: true,
+          source_active: false,
+        }),
+      )
+      .mockResolvedValueOnce(
+        Response.json({
+          ...detail,
+          source_record: rawRecord,
+          has_related_evidence: true,
+          source_active: false,
+          lock_version: 9,
+          decision_history: [
+            {
+              id: candidateId,
+              decision: 'revert',
+              entity_id: null,
+              supersedes_decision_id: recordId,
+              reason,
+              created_at: timestamp,
+            },
+          ],
+        } satisfies MatchReview),
+      )
+      .mockResolvedValueOnce(
+        Response.json({
+          items: [
+            {
+              claim_id: claimId,
+              kind: 'relationship',
+              predicate: 'organization_role',
+              evidence_url: evidenceUrl,
+            },
+          ],
+          next_cursor: null,
+        } satisfies ReviewRelatedEvidencePage),
+      )
+      .mockResolvedValueOnce(
+        Response.json({
+          claim: {
+            id: claimId,
+            kind: 'relationship',
+            subject_source_record_id: candidateId,
+            object_source_record_id: recordId,
+            raw_value: 'Director',
+          },
+          source_record: { ...record, id: candidateId },
+          evidence_locator: { json_pointer: '/role' },
+          artifact: {
+            id: recordId,
+            byte_size: 4,
+            content_url: `/api/v1/artifacts/${recordId}/content`,
+          },
+        }),
+      )
+    await open(detailPath)
+    await wrapper.get('button.secondary-action').trigger('click')
+    expect(wrapper.get('.revert-form').text()).toContain('архивной записи')
+    expect(wrapper.get('.revert-form').text()).not.toContain(
+      'выбрать карточку заново',
+    )
+    await wrapper.get('textarea').setValue(reason)
+    await wrapper.get('.revert-form').trigger('submit')
+    await flushPromises()
+    expect(wrapper.find('.review-attributes').exists()).toBe(false)
+    const related = wrapper.get('[aria-labelledby="related-evidence-title"]')
+    await related.get('button').trigger('click')
+    await flushPromises()
+    expect(request.mock.calls[2]?.[0]).toBe(
+      `/api/v1${detailPath}/related-evidence`,
+    )
+    await related.get('button[aria-expanded]').trigger('click')
+    await flushPromises()
+    expect(request.mock.calls[3]?.[0]).toBe(evidenceUrl)
+    expect(related.text()).toContain('Director')
+    expect(related.text()).toContain('/role')
+  })
+
   it('shows a loading error when required entity time metadata is missing', async () => {
     request.mockResolvedValueOnce(
       Response.json({
@@ -401,7 +664,7 @@ describe('review flow', () => {
       )
       .mockResolvedValueOnce(
         Response.json({
-          items: [{ ...summary, id: recordId }],
+          items: [{ ...summary, id: recordId, source_active: false }],
           next_cursor: null,
         } satisfies ReviewPage),
       )
@@ -454,6 +717,9 @@ describe('review flow', () => {
       `/api/v1${listPath}?status=open&cursor=cursor%2B1`,
     )
     expect(openReviews.findAll('.review-card')).toHaveLength(2)
+    expect(openReviews.get(`a[href="/reviews/${recordId}"]`).text()).toContain(
+      'Архивная запись',
+    )
     expect(decidedReviews.findAll('.review-card')).toHaveLength(1)
     await decidedReviews.get('button').trigger('click')
     await flushPromises()

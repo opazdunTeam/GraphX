@@ -17,12 +17,16 @@ func (s *Store) ConfirmOfficerType(ctx context.Context, investigationID, recordI
 	defer cancel()
 	return s.withinCandidateSnapshot(ctx, func(tx *Store) error {
 		var status string
+		var sourceActive bool
 		err := tx.db.QueryRow(ctx, `
-			select investigation.status
+			select investigation.status, run.active
 			from investigations investigation
+			join source_records record on record.id = $2
+			join processing_runs run on run.id = record.processing_run_id
 			where investigation.id = $1 and investigation.id = icij_officer_discovery_investigation($2)
-			for update
-		`, investigationID, recordID).Scan(&status)
+			for update of investigation
+			for share of run
+		`, investigationID, recordID).Scan(&status, &sourceActive)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return apperrors.ErrNotFound
 		}
@@ -43,7 +47,7 @@ func (s *Store) ConfirmOfficerType(ctx context.Context, investigationID, recordI
 			return investigations.ErrOfficerTypeConflict
 		case !errors.Is(err, pgx.ErrNoRows):
 			return fmt.Errorf("read Officer type confirmation: %w", err)
-		case status != "running":
+		case status != "running" || !sourceActive:
 			return investigations.ErrOfficerTypeConflict
 		}
 

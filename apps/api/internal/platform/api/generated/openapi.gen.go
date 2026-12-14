@@ -404,6 +404,27 @@ func (e ReviewDecisionDecision) Valid() bool {
 	}
 }
 
+// Defines values for ReviewDecisionHistoryEntryDecision.
+const (
+	ReviewDecisionHistoryEntryDecisionNoneOfAbove     ReviewDecisionHistoryEntryDecision = "none_of_above"
+	ReviewDecisionHistoryEntryDecisionRevert          ReviewDecisionHistoryEntryDecision = "revert"
+	ReviewDecisionHistoryEntryDecisionSelectCandidate ReviewDecisionHistoryEntryDecision = "select_candidate"
+)
+
+// Valid indicates whether the value is a known member of the ReviewDecisionHistoryEntryDecision enum.
+func (e ReviewDecisionHistoryEntryDecision) Valid() bool {
+	switch e {
+	case ReviewDecisionHistoryEntryDecisionNoneOfAbove:
+		return true
+	case ReviewDecisionHistoryEntryDecisionRevert:
+		return true
+	case ReviewDecisionHistoryEntryDecisionSelectCandidate:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for ReviewDecisionRequestDecision.
 const (
 	ReviewDecisionRequestDecisionNoneOfAbove     ReviewDecisionRequestDecision = "none_of_above"
@@ -416,6 +437,24 @@ func (e ReviewDecisionRequestDecision) Valid() bool {
 	case ReviewDecisionRequestDecisionNoneOfAbove:
 		return true
 	case ReviewDecisionRequestDecisionSelectCandidate:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for ReviewRelatedEvidenceKind.
+const (
+	ReviewRelatedEvidenceKindEvent        ReviewRelatedEvidenceKind = "event"
+	ReviewRelatedEvidenceKindRelationship ReviewRelatedEvidenceKind = "relationship"
+)
+
+// Valid indicates whether the value is a known member of the ReviewRelatedEvidenceKind enum.
+func (e ReviewRelatedEvidenceKind) Valid() bool {
+	switch e {
+	case ReviewRelatedEvidenceKindEvent:
+		return true
+	case ReviewRelatedEvidenceKindRelationship:
 		return true
 	default:
 		return false
@@ -937,7 +976,10 @@ type InvestigationSourceRecord struct {
 	Purpose           InvestigationSourceRecordPurpose `json:"purpose"`
 	RecordType        string                           `json:"record_type"`
 	ReviewId          *openapi_types.UUID              `json:"review_id"`
-	SourceCode        string                           `json:"source_code"`
+
+	// SourceActive Запись относится к действующему результату обработки
+	SourceActive *bool  `json:"source_active,omitempty"`
+	SourceCode   string `json:"source_code"`
 }
 
 // InvestigationSourceRecordPurpose defines model for InvestigationSourceRecord.Purpose.
@@ -959,6 +1001,9 @@ type InvestigationState string
 type InvestigationStatus struct {
 	Id openapi_types.UUID `json:"id"`
 
+	// MemberEntityActive Актуальное членство указанной в запросе сущности
+	MemberEntityActive *bool `json:"member_entity_active,omitempty"`
+
 	// PartialResult Сводка уже полученных результатов, доступная во время работы
 	PartialResult struct {
 		// SourcesWithResults Число источников хотя бы с одним успешным заданием
@@ -970,8 +1015,10 @@ type InvestigationStatus struct {
 
 	// PendingOfficerRecordId Первая запись ICIJ, чей тип можно уточнить. Поле отсутствует, когда таких записей нет.
 	PendingOfficerRecordId *openapi_types.UUID `json:"pending_officer_record_id,omitempty"`
-	PendingReviewCount     int                 `json:"pending_review_count"`
-	Progress               struct {
+
+	// PendingReviewCount Число открытых проверок действующих записей активного расследования
+	PendingReviewCount int `json:"pending_review_count"`
+	Progress           struct {
 		// ActiveJobs Число заданий в незавершённых состояниях
 		ActiveJobs int `json:"active_jobs"`
 
@@ -982,11 +1029,11 @@ type InvestigationStatus struct {
 		TerminalJobs int `json:"terminal_jobs"`
 	} `json:"progress"`
 
-	// RequiresAction Есть открытый review или действие по источнику
+	// RequiresAction Есть проверка, доступная для решения, или действие по источнику
 	RequiresAction bool `json:"requires_action"`
 	ReviewCount    *int `json:"review_count,omitempty"`
 
-	// ReviewsUrl Список reviews расследования; null, если открытых reviews нет
+	// ReviewsUrl Путь к списку проверок при положительном pending_review_count
 	ReviewsUrl    *string             `json:"reviews_url"`
 	RootEntityId  *openapi_types.UUID `json:"root_entity_id,omitempty"`
 	SourceActions []SourceAction      `json:"source_actions"`
@@ -1047,16 +1094,31 @@ type MatchFeatureStrength string
 
 // MatchReview defines model for MatchReview.
 type MatchReview struct {
-	AlgorithmVersion string             `json:"algorithm_version"`
-	Candidates       []MatchCandidate   `json:"candidates"`
-	CreatedAt        time.Time          `json:"created_at"`
-	Decision         *ReviewDecision    `json:"decision"`
-	Id               openapi_types.UUID `json:"id"`
-	InvestigationId  openapi_types.UUID `json:"investigation_id"`
-	LockVersion      int                `json:"lock_version"`
-	SourceRecord     SourceRecordReview `json:"source_record"`
-	Status           ReviewState        `json:"status"`
-	UpdatedAt        time.Time          `json:"updated_at"`
+	AlgorithmVersion string           `json:"algorithm_version"`
+	Candidates       []MatchCandidate `json:"candidates"`
+	CreatedAt        time.Time        `json:"created_at"`
+	Decision         *ReviewDecision  `json:"decision"`
+
+	// DecisionHistory Последние решения в порядке возрастания версии
+	DecisionHistory *[]ReviewDecisionHistoryEntry `json:"decision_history,omitempty"`
+
+	// DecisionHistoryCursor Указатель для чтения более ранних решений
+	DecisionHistoryCursor *openapi_types.UUID `json:"decision_history_cursor,omitempty"`
+
+	// HasRelatedEvidence Для исходной записи есть утверждения о связях или событиях
+	HasRelatedEvidence *bool              `json:"has_related_evidence,omitempty"`
+	Id                 openapi_types.UUID `json:"id"`
+	InvestigationId    openapi_types.UUID `json:"investigation_id"`
+
+	// InvestigationRunning Расследование активно и допускает новые решения по действующим записям
+	InvestigationRunning *bool `json:"investigation_running,omitempty"`
+	LockVersion          int   `json:"lock_version"`
+
+	// SourceActive Запись относится к действующему результату обработки и может участвовать в новом сопоставлении
+	SourceActive *bool              `json:"source_active,omitempty"`
+	SourceRecord SourceRecordReview `json:"source_record"`
+	Status       ReviewState        `json:"status"`
+	UpdatedAt    time.Time          `json:"updated_at"`
 }
 
 // NamedSubjectInput defines model for NamedSubjectInput.
@@ -1171,6 +1233,19 @@ type ReviewDecision1 struct {
 	Decision    interface{} `json:"decision"`
 }
 
+// ReviewDecisionHistoryEntry defines model for ReviewDecisionHistoryEntry.
+type ReviewDecisionHistoryEntry struct {
+	CreatedAt            time.Time                          `json:"created_at"`
+	Decision             ReviewDecisionHistoryEntryDecision `json:"decision"`
+	EntityId             *openapi_types.UUID                `json:"entity_id"`
+	Id                   openapi_types.UUID                 `json:"id"`
+	Reason               *string                            `json:"reason"`
+	SupersedesDecisionId *openapi_types.UUID                `json:"supersedes_decision_id"`
+}
+
+// ReviewDecisionHistoryEntryDecision defines model for ReviewDecisionHistoryEntry.Decision.
+type ReviewDecisionHistoryEntryDecision string
+
 // ReviewDecisionRequest defines model for ReviewDecisionRequest.
 type ReviewDecisionRequest struct {
 	CandidateId     *openapi_types.UUID           `json:"candidate_id"`
@@ -1202,10 +1277,35 @@ type ReviewDecisionResult struct {
 	Review              MatchReview         `json:"review"`
 }
 
+// ReviewHistoryPage defines model for ReviewHistoryPage.
+type ReviewHistoryPage struct {
+	Items      []ReviewDecisionHistoryEntry `json:"items"`
+	NextCursor *openapi_types.UUID          `json:"next_cursor"`
+}
+
 // ReviewPage defines model for ReviewPage.
 type ReviewPage struct {
 	Items      []ReviewSummary `json:"items"`
 	NextCursor *string         `json:"next_cursor"`
+}
+
+// ReviewRelatedEvidence defines model for ReviewRelatedEvidence.
+type ReviewRelatedEvidence struct {
+	ClaimId openapi_types.UUID `json:"claim_id"`
+
+	// EvidenceUrl Путь к доказательству для того же claim_id
+	EvidenceUrl string                    `json:"evidence_url"`
+	Kind        ReviewRelatedEvidenceKind `json:"kind"`
+	Predicate   string                    `json:"predicate"`
+}
+
+// ReviewRelatedEvidenceKind defines model for ReviewRelatedEvidence.Kind.
+type ReviewRelatedEvidenceKind string
+
+// ReviewRelatedEvidencePage defines model for ReviewRelatedEvidencePage.
+type ReviewRelatedEvidencePage struct {
+	Items      []ReviewRelatedEvidence `json:"items"`
+	NextCursor *openapi_types.UUID     `json:"next_cursor"`
 }
 
 // ReviewState defines model for ReviewState.
@@ -1213,14 +1313,17 @@ type ReviewState string
 
 // ReviewSummary defines model for ReviewSummary.
 type ReviewSummary struct {
-	CandidateCount  int                 `json:"candidate_count"`
-	CreatedAt       time.Time           `json:"created_at"`
-	Id              openapi_types.UUID  `json:"id"`
-	InvestigationId openapi_types.UUID  `json:"investigation_id"`
-	LockVersion     int                 `json:"lock_version"`
-	SourceRecord    SourceRecordSummary `json:"source_record"`
-	Status          ReviewState         `json:"status"`
-	UpdatedAt       time.Time           `json:"updated_at"`
+	CandidateCount  int                `json:"candidate_count"`
+	CreatedAt       time.Time          `json:"created_at"`
+	Id              openapi_types.UUID `json:"id"`
+	InvestigationId openapi_types.UUID `json:"investigation_id"`
+	LockVersion     int                `json:"lock_version"`
+
+	// SourceActive Запись относится к действующему результату обработки
+	SourceActive *bool               `json:"source_active,omitempty"`
+	SourceRecord SourceRecordSummary `json:"source_record"`
+	Status       ReviewState         `json:"status"`
+	UpdatedAt    time.Time           `json:"updated_at"`
 }
 
 // SourceAction defines model for SourceAction.
@@ -1403,6 +1506,9 @@ type RelationshipID = openapi_types.UUID
 // RequestID defines model for RequestID.
 type RequestID = string
 
+// ReviewContextCursor defines model for ReviewContextCursor.
+type ReviewContextCursor = openapi_types.UUID
+
 // ReviewID defines model for ReviewID.
 type ReviewID = openapi_types.UUID
 
@@ -1525,6 +1631,9 @@ type ListInvestigationReviewsParams struct {
 
 // GetInvestigationStatusParams defines parameters for GetInvestigationStatus.
 type GetInvestigationStatusParams struct {
+	// MemberEntityId Проверить актуальное членство указанной сущности
+	MemberEntityId *openapi_types.UUID `form:"member_entity_id,omitempty" json:"member_entity_id,omitempty"`
+
 	// XRequestID Диагностический идентификатор клиента. Если значение отсутствует или не проходит безопасную проверку, API создаёт новый идентификатор и возвращает его в одноимённом заголовке ответа.
 	XRequestID *RequestID `json:"X-Request-ID,omitempty"`
 }
@@ -1573,6 +1682,24 @@ type RevertReviewDecisionParams struct {
 
 	// IdempotencyKey UUID одной пользовательской команды
 	IdempotencyKey IdempotencyKey `json:"Idempotency-Key"`
+}
+
+// ListReviewHistoryParams defines parameters for ListReviewHistory.
+type ListReviewHistoryParams struct {
+	// Cursor UUID последнего элемента предыдущей страницы
+	Cursor *ReviewContextCursor `form:"cursor,omitempty" json:"cursor,omitempty"`
+
+	// XRequestID Диагностический идентификатор клиента. Если значение отсутствует или не проходит безопасную проверку, API создаёт новый идентификатор и возвращает его в одноимённом заголовке ответа.
+	XRequestID *RequestID `json:"X-Request-ID,omitempty"`
+}
+
+// ListReviewRelatedEvidenceParams defines parameters for ListReviewRelatedEvidence.
+type ListReviewRelatedEvidenceParams struct {
+	// Cursor UUID последнего элемента предыдущей страницы
+	Cursor *ReviewContextCursor `form:"cursor,omitempty" json:"cursor,omitempty"`
+
+	// XRequestID Диагностический идентификатор клиента. Если значение отсутствует или не проходит безопасную проверку, API создаёт новый идентификатор и возвращает его в одноимённом заголовке ответа.
+	XRequestID *RequestID `json:"X-Request-ID,omitempty"`
 }
 
 // ListSourcesParams defines parameters for ListSources.
@@ -2342,6 +2469,12 @@ type ServerInterface interface {
 	// RevertReviewDecision Отменить последнее решение о совпадении
 	// (POST /reviews/{review_id}/decision/revert)
 	RevertReviewDecision(c *gin.Context, reviewId ReviewID, params RevertReviewDecisionParams)
+	// ListReviewHistory Получить страницу истории решений проверки
+	// (GET /reviews/{review_id}/history)
+	ListReviewHistory(c *gin.Context, reviewId ReviewID, params ListReviewHistoryParams)
+	// ListReviewRelatedEvidence Получить ссылки на исходные утверждения о связях и событиях
+	// (GET /reviews/{review_id}/related-evidence)
+	ListReviewRelatedEvidence(c *gin.Context, reviewId ReviewID, params ListReviewRelatedEvidenceParams)
 	// ListSources Получить доступные источники
 	// (GET /sources)
 	ListSources(c *gin.Context, params ListSourcesParams)
@@ -3116,6 +3249,14 @@ func (siw *ServerInterfaceWrapper) GetInvestigationStatus(c *gin.Context) {
 	// Parameter object where we will unmarshal all parameters from the context
 	var params GetInvestigationStatusParams
 
+	// ------------- Optional query parameter "member_entity_id" -------------
+
+	err = runtime.BindQueryParameterWithOptions("form", true, false, "member_entity_id", c.Request.URL.Query(), &params.MemberEntityId, runtime.BindQueryParameterOptions{Type: "string", Format: "uuid"})
+	if err != nil {
+		siw.ErrorHandler(c, fmt.Errorf("Invalid format for parameter member_entity_id: %w", err), http.StatusBadRequest)
+		return
+	}
+
 	headers := c.Request.Header
 
 	// ------------- Optional header parameter "X-Request-ID" -------------
@@ -3468,6 +3609,120 @@ func (siw *ServerInterfaceWrapper) RevertReviewDecision(c *gin.Context) {
 	siw.Handler.RevertReviewDecision(c, reviewId, params)
 }
 
+// ListReviewHistory operation middleware
+func (siw *ServerInterfaceWrapper) ListReviewHistory(c *gin.Context) {
+
+	var err error
+	_ = err
+
+	// ------------- Path parameter "review_id" -------------
+	var reviewId ReviewID
+
+	err = runtime.BindStyledParameterWithOptions("simple", "review_id", c.Param("review_id"), &reviewId, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true, Type: "string", Format: "uuid", ValueIsUnescaped: true})
+	if err != nil {
+		siw.ErrorHandler(c, fmt.Errorf("Invalid format for parameter review_id: %w", err), http.StatusBadRequest)
+		return
+	}
+
+	// Parameter object where we will unmarshal all parameters from the context
+	var params ListReviewHistoryParams
+
+	// ------------- Optional query parameter "cursor" -------------
+
+	err = runtime.BindQueryParameterWithOptions("form", true, false, "cursor", c.Request.URL.Query(), &params.Cursor, runtime.BindQueryParameterOptions{Type: "string", Format: "uuid"})
+	if err != nil {
+		siw.ErrorHandler(c, fmt.Errorf("Invalid format for parameter cursor: %w", err), http.StatusBadRequest)
+		return
+	}
+
+	headers := c.Request.Header
+
+	// ------------- Optional header parameter "X-Request-ID" -------------
+	if valueList, found := headers[http.CanonicalHeaderKey("X-Request-ID")]; found {
+		var XRequestID RequestID
+		n := len(valueList)
+		if n != 1 {
+			siw.ErrorHandler(c, fmt.Errorf("Expected one value for X-Request-ID, got %d", n), http.StatusBadRequest)
+			return
+		}
+
+		err = runtime.BindStyledParameterWithOptions("simple", "X-Request-ID", valueList[0], &XRequestID, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""})
+		if err != nil {
+			siw.ErrorHandler(c, fmt.Errorf("Invalid format for parameter X-Request-ID: %w", err), http.StatusBadRequest)
+			return
+		}
+
+		params.XRequestID = &XRequestID
+
+	}
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		middleware(c)
+		if c.IsAborted() {
+			return
+		}
+	}
+
+	siw.Handler.ListReviewHistory(c, reviewId, params)
+}
+
+// ListReviewRelatedEvidence operation middleware
+func (siw *ServerInterfaceWrapper) ListReviewRelatedEvidence(c *gin.Context) {
+
+	var err error
+	_ = err
+
+	// ------------- Path parameter "review_id" -------------
+	var reviewId ReviewID
+
+	err = runtime.BindStyledParameterWithOptions("simple", "review_id", c.Param("review_id"), &reviewId, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true, Type: "string", Format: "uuid", ValueIsUnescaped: true})
+	if err != nil {
+		siw.ErrorHandler(c, fmt.Errorf("Invalid format for parameter review_id: %w", err), http.StatusBadRequest)
+		return
+	}
+
+	// Parameter object where we will unmarshal all parameters from the context
+	var params ListReviewRelatedEvidenceParams
+
+	// ------------- Optional query parameter "cursor" -------------
+
+	err = runtime.BindQueryParameterWithOptions("form", true, false, "cursor", c.Request.URL.Query(), &params.Cursor, runtime.BindQueryParameterOptions{Type: "string", Format: "uuid"})
+	if err != nil {
+		siw.ErrorHandler(c, fmt.Errorf("Invalid format for parameter cursor: %w", err), http.StatusBadRequest)
+		return
+	}
+
+	headers := c.Request.Header
+
+	// ------------- Optional header parameter "X-Request-ID" -------------
+	if valueList, found := headers[http.CanonicalHeaderKey("X-Request-ID")]; found {
+		var XRequestID RequestID
+		n := len(valueList)
+		if n != 1 {
+			siw.ErrorHandler(c, fmt.Errorf("Expected one value for X-Request-ID, got %d", n), http.StatusBadRequest)
+			return
+		}
+
+		err = runtime.BindStyledParameterWithOptions("simple", "X-Request-ID", valueList[0], &XRequestID, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""})
+		if err != nil {
+			siw.ErrorHandler(c, fmt.Errorf("Invalid format for parameter X-Request-ID: %w", err), http.StatusBadRequest)
+			return
+		}
+
+		params.XRequestID = &XRequestID
+
+	}
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		middleware(c)
+		if c.IsAborted() {
+			return
+		}
+	}
+
+	siw.Handler.ListReviewRelatedEvidence(c, reviewId, params)
+}
+
 // ListSources operation middleware
 func (siw *ServerInterfaceWrapper) ListSources(c *gin.Context) {
 
@@ -3544,6 +3799,8 @@ func RegisterHandlersWithOptions(router gin.IRouter, si ServerInterface, options
 	router.GET(options.BaseURL+"/sources", wrapper.ListSources)
 	router.GET(options.BaseURL+"/investigations/:investigation_id/reviews", wrapper.ListInvestigationReviews)
 	router.GET(options.BaseURL+"/reviews/:review_id", wrapper.GetReview)
+	router.GET(options.BaseURL+"/reviews/:review_id/history", wrapper.ListReviewHistory)
+	router.GET(options.BaseURL+"/reviews/:review_id/related-evidence", wrapper.ListReviewRelatedEvidence)
 	router.POST(options.BaseURL+"/reviews/:review_id/decision", wrapper.DecideReview)
 	router.POST(options.BaseURL+"/reviews/:review_id/decision/revert", wrapper.RevertReviewDecision)
 	router.GET(options.BaseURL+"/investigations/:investigation_id/entities", wrapper.ListInvestigationEntities)

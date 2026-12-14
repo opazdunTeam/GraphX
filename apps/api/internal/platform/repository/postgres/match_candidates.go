@@ -25,7 +25,7 @@ const exactIdentifierCandidatesQuery = `
 	)
 	select identifier.entity_id::text
 	from query_identifiers query
-	join entity_identifiers identifier
+	join active_resolution_identifiers identifier
 		on identifier.identifier_type = query.type
 		and identifier.normalized_value = query.value
 		and coalesce(btrim(identifier.jurisdiction, $4), '') = query.jurisdiction
@@ -45,7 +45,7 @@ const exactNameCandidatesQuery = `
 	from (
 		select distinct on (name.entity_id)
 			name.entity_id, name.normalized_name
-		from entity_names name
+		from active_resolution_names name
 		join entities entity on entity.id = name.entity_id
 		where name.active
 			and entity.status = 'active'
@@ -55,7 +55,7 @@ const exactNameCandidatesQuery = `
 				$3 = ''
 				or exists (
 					select 1
-					from entity_identifiers identifier
+					from active_resolution_identifiers identifier
 					where identifier.entity_id = entity.id
 						and identifier.active
 						and btrim(identifier.jurisdiction, $5) = $3
@@ -74,7 +74,7 @@ const exactDateCandidatesQuery = `
 	)
 	select distinct link.entity_id::text
 	from query_dates query
-	join entity_records link on link.active
+	join active_resolution_mappings link on link.active
 	join claims claim
 		on claim.subject_source_record_id = link.source_record_id
 		and claim.predicate = query.predicate
@@ -89,7 +89,7 @@ const exactDateCandidatesQuery = `
 			$3 = ''
 			or exists (
 				select 1
-				from entity_identifiers identifier
+				from active_resolution_identifiers identifier
 				where identifier.entity_id = entity.id
 					and identifier.active
 					and btrim(identifier.jurisdiction, $5) = $3
@@ -101,7 +101,7 @@ const exactDateCandidatesQuery = `
 
 const candidateExactNameEvidenceQuery = `
 	select distinct on (name.entity_id) name.entity_id::text, name.normalized_name
-	from entity_names name
+	from active_resolution_names name
 	join entities entity on entity.id = name.entity_id
 	where name.active
 		and entity.status = 'active'
@@ -113,7 +113,7 @@ const candidateExactNameEvidenceQuery = `
 const candidateFullNameEvidenceQuery = `
 	select distinct name.entity_id::text, name.raw_name, name.normalized_name,
 		coalesce(claim.raw_value #>> '{}', ''), claim.normalized_value #>> '{}'
-	from entity_names name
+	from active_resolution_names name
 	join claims claim on claim.id = name.claim_id and claim.kind = 'attribute' and claim.predicate = 'name'
 	join source_records record on record.id = claim.subject_source_record_id and record.record_type = 'person'
 	where name.active and name.variant_type is null
@@ -127,7 +127,7 @@ const candidateFullNameEvidenceQuery = `
 const candidateIdentifiersQuery = `
 	select entity_id::text, identifier_type, normalized_value,
 		coalesce(btrim(jurisdiction, $2), ''), coalesce(btrim(issuer, $2), '')
-	from entity_identifiers
+	from active_resolution_identifiers
 	where active and entity_id = any($1::text[]::uuid[])
 	order by entity_id::text, identifier_type, jurisdiction nulls first,
 		issuer nulls first, normalized_value
@@ -138,7 +138,7 @@ const candidateDatesQuery = `
 		case when $2::boolean and claim.predicate = 'date_of_birth' and jsonb_typeof(claim.raw_value) = 'string'
 			then claim.raw_value #>> '{}' else '' end,
 		coalesce(confirmation.entity_type, record.record_type) = entity.entity_type
-	from entity_records link
+	from active_resolution_mappings link
 	join entities entity on entity.id = link.entity_id
 	join source_records record on record.id = link.source_record_id
 	left join icij_officer_type_confirmations confirmation on confirmation.source_record_id = record.id

@@ -8,7 +8,7 @@ const icijOfficerDuplicatesSQL = `
 			           partition by case when coverage.year is null then record.raw_data - 'node_id'
 			                             else record.raw_data - 'node_id' - 'valid_until' end,
 			                        coverage.year is not null
-			           order by coverage.year desc nulls last, record.created_at desc,
+			           order by run.active desc, coverage.year desc nulls last, record.created_at desc,
 			                    exists (select 1 from entity_records link
 			                            where link.source_record_id = record.id and link.active) desc,
 			                    length(record.external_id) desc, record.external_id desc, record.id desc

@@ -22,10 +22,32 @@
     ]
   },
   "status": "open",
-  "lock_version": 1,
+  "source_active": true,
+  "investigation_running": true,
+  "has_related_evidence": true,
+  "decision_history_cursor": null,
+  "lock_version": 3,
   "algorithm_version": "entity-resolution/4",
   "candidates": [],
   "decision": null,
+  "decision_history": [
+    {
+      "id": "60000000-0000-4000-8000-000000000036",
+      "decision": "none_of_above",
+      "entity_id": "60000000-0000-4000-8000-000000000037",
+      "supersedes_decision_id": null,
+      "reason": null,
+      "created_at": "2026-11-28T08:45:00Z"
+    },
+    {
+      "id": "60000000-0000-4000-8000-000000000038",
+      "decision": "revert",
+      "entity_id": null,
+      "supersedes_decision_id": "60000000-0000-4000-8000-000000000036",
+      "reason": "The original record was matched to the wrong entity.",
+      "created_at": "2026-11-28T09:00:00Z"
+    }
+  ],
   "created_at": "2026-11-28T08:30:00Z",
-  "updated_at": "2026-11-28T08:30:00Z"
+  "updated_at": "2026-11-28T09:00:00Z"
 }

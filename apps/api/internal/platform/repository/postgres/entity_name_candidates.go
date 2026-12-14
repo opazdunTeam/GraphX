@@ -26,7 +26,7 @@ const nameCandidatesQuery = nameSearchTermsSQL + `, matching_names as materializ
 		from query_names
 		cross join lateral (
 			select name.entity_id, name.normalized_name
-			from entity_names name
+			from active_resolution_names name
 			where name.active
 				and name.normalized_name % query_names.query_name
 				and similarity(name.normalized_name, query_names.query_name) > $7::real
@@ -48,7 +48,7 @@ const nameCandidatesQuery = nameSearchTermsSQL + `, matching_names as materializ
 				$5 = ''
 				or exists (
 					select 1
-					from entity_identifiers identifier
+					from active_resolution_identifiers identifier
 					where identifier.entity_id = entity.id
 						and identifier.active
 						and btrim(identifier.jurisdiction, $9) = $5
@@ -106,7 +106,7 @@ const shortlistedNameEvidenceQuery = nameSearchTermsSQL + `
 	select distinct on (name.entity_id, query_names.variant_type)
 		name.entity_id, name.normalized_name, similarity_score.value,
 		query_names.variant_type, query_names.variant_version
-	from entity_names name
+	from active_resolution_names name
 	cross join query_names
 	cross join lateral (select similarity(name.normalized_name, query_names.query_name) as value) similarity_score
 	where name.active and name.entity_id = any($5::text[]::uuid[])

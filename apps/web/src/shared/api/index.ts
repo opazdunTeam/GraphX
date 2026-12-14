@@ -16,7 +16,14 @@ export {
   listSources,
 } from './investigations'
 export { createUuid, isUuid } from './uuid'
-export { decideReview, getReview, listReviews } from './reviews'
+export {
+  decideReview,
+  getReview,
+  listReviews,
+  listReviewHistory,
+  listReviewRelatedEvidence,
+  revertReviewDecision,
+} from './reviews'
 export { getInvestigationGraph, getRelationship } from './graph'
 export { getInvestigationTimeline } from './timeline'
 export {
@@ -39,9 +46,12 @@ export type {
   MatchReview,
   Problem,
   RelationshipDetails,
+  RevertReviewDecisionRequest,
   ReviewDecisionRequest,
   ReviewDecisionResult,
   ReviewPage,
+  ReviewHistoryPage,
+  ReviewRelatedEvidencePage,
   SourceCatalog,
   SubjectInput,
   TimelineItem,

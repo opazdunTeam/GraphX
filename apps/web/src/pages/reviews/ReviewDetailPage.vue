@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick } from 'vue'
+import { computed, nextTick, ref, watch } from 'vue'
 import { RouterLink, useRoute } from 'vue-router'
 
 import { isUuid, type MatchReview } from '@/shared/api'
@@ -13,6 +13,7 @@ import {
 } from '@/shared/ui'
 
 import { useReviewDetail } from './useReviews'
+import ReviewContext from './ReviewContext.vue'
 
 const route = useRoute()
 const id = computed(() => String(route.params.reviewId))
@@ -27,7 +28,23 @@ const {
   submitError,
   load,
   submit,
+  revert,
 } = useReviewDetail(id)
+const showRevertForm = ref(false)
+const revertReason = ref('')
+watch([id, () => review.value?.lock_version], () => {
+  showRevertForm.value = false
+  revertReason.value = ''
+})
+const canSubmitRevert = computed(
+  () =>
+    !submitting.value &&
+    !needsReload.value &&
+    versionCanBeSubmitted.value &&
+    /[^\p{White_Space}]/u.test(revertReason.value) &&
+    !revertReason.value.includes('\0') &&
+    Array.from(revertReason.value).length <= 2000,
+)
 const selectedName = computed(
   () =>
     review.value?.candidates.find(
@@ -40,6 +57,8 @@ const versionCanBeSubmitted = computed(() =>
 const canDecide = computed(
   () =>
     review.value?.status === 'open' &&
+    review.value.source_active !== false &&
+    review.value.investigation_running !== false &&
     versionCanBeSubmitted.value &&
     !investigationClosed.value,
 )
@@ -53,6 +72,9 @@ const statusLinkLabel = computed(() =>
 )
 const confirmedEntity = computed(
   () => review.value?.decision?.entity_id ?? undefined,
+)
+const lastDecisionWasRevert = computed(
+  () => review.value?.decision_history?.at(-1)?.decision === 'revert',
 )
 const reviewTitle = computed(() => {
   const record = review.value?.source_record
@@ -135,6 +157,14 @@ async function save() {
     document.getElementById('decision-saved')?.focus()
   }
 }
+
+async function undo() {
+  if (!canSubmitRevert.value) return
+  if (await revert(revertReason.value)) {
+    await nextTick()
+    document.getElementById('decision-reverted')?.focus()
+  }
+}
 </script>
 
 <template>
@@ -175,7 +205,11 @@ async function save() {
     />
     <ErrorState
       v-if="submitError"
-      title="Не удалось сохранить решение"
+      :title="
+        review?.status === 'decided'
+          ? 'Не удалось отменить решение'
+          : 'Не удалось сохранить решение'
+      "
       :description="submitError.description"
       :request-id="submitError.requestId"
     />
@@ -207,7 +241,69 @@ async function save() {
         >
           Открыть карточку
         </RouterLink>
+        <button
+          v-if="!showRevertForm"
+          class="secondary-action"
+          type="button"
+          :disabled="submitting || needsReload || !versionCanBeSubmitted"
+          @click="showRevertForm = true"
+        >
+          Отменить решение
+        </button>
+        <form v-else class="revert-form" @submit.prevent="undo">
+          <p>
+            Запись будет отвязана от карточки. Данные с другими подтверждениями
+            останутся.
+            {{
+              review.source_active === false
+                ? 'Исходные доказательства архивной записи останутся доступны.'
+                : review.investigation_running === false
+                  ? 'Исходные доказательства останутся доступны в завершённом расследовании.'
+                  : 'В активном расследовании можно будет выбрать карточку заново.'
+            }}
+          </p>
+          <label for="revert-reason">Причина отмены (до 2000 символов)</label>
+          <textarea
+            id="revert-reason"
+            v-model="revertReason"
+            required
+            rows="3"
+            :disabled="submitting"
+          />
+          <div class="form-actions-row">
+            <button
+              type="submit"
+              class="primary-action"
+              :disabled="!canSubmitRevert"
+            >
+              {{ submitting ? 'Отменяем…' : 'Подтвердить отмену' }}
+            </button>
+            <button
+              type="button"
+              class="secondary-action"
+              :disabled="submitting"
+              @click="showRevertForm = false"
+            >
+              Сохранить решение
+            </button>
+          </div>
+        </form>
       </section>
+      <p v-if="lastDecisionWasRevert" id="decision-reverted" tabindex="-1">
+        Решение отменено. Проверка снова открыта.
+      </p>
+      <p v-if="review.status === 'open' && review.source_active === false">
+        Запись относится к архивному результату обработки. Её доказательства
+        доступны на этой странице.
+      </p>
+      <p
+        v-else-if="
+          review.status === 'open' && review.investigation_running === false
+        "
+      >
+        Расследование завершилось. Исходные доказательства доступны на этой
+        странице.
+      </p>
       <section class="panel" aria-labelledby="record-title">
         <h2 id="record-title">Исходная запись</h2>
         <dl class="status-details">
@@ -282,6 +378,10 @@ async function save() {
         </dl>
       </section>
 
+      <ReviewContext
+        :key="`${review.id}:${review.lock_version}`"
+        :review="review"
+      />
       <form class="review-form" @submit.prevent="save">
         <fieldset :disabled="decisionDisabled">
           <legend>Сравните с существующими карточками</legend>
@@ -509,5 +609,10 @@ async function save() {
   justify-content: space-between;
   flex-wrap: wrap;
   margin-bottom: 1rem;
+}
+.revert-form {
+  display: grid;
+  gap: 0.75rem;
+  width: 100%;
 }
 </style>

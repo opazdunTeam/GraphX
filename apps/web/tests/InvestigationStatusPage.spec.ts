@@ -145,6 +145,20 @@ describe('Статус расследования', () => {
     expect(request.mock.calls.map(([url]) => url)).toEqual([`/api/v1${path()}`])
   })
 
+  it('после отмены не открывает карточку из устаревшей истории навигации', async () => {
+    await router.replace({
+      path: path(),
+      query: { open: 'card' },
+      state: { resolvedEntityId: nextId },
+    })
+    request.mockResolvedValueOnce(status({ pending_review_count: 1 }))
+    wrapper = mountApp()
+    await flushPromises()
+    expect(router.currentRoute.value.name).toBe('investigation-status')
+    expect(wrapper.find(`a[href*="/entities/${nextId}"]`).exists()).toBe(false)
+    expect(request).toHaveBeenCalledTimes(1)
+  })
+
   it('показывает найденную запись ICIJ с доказательством до сопоставления', async () => {
     const record = {
       id: nextId,

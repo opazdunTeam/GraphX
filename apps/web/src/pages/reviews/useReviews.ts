@@ -6,9 +6,10 @@ import {
   decideReview,
   getReview,
   listReviews,
+  revertReviewDecision,
   type MatchReview,
+  type RevertReviewDecisionRequest,
   type ReviewDecisionRequest,
-  type ReviewDecisionResult,
   type ReviewPage,
 } from '@/shared/api'
 
@@ -91,8 +92,9 @@ export function useReviewDetail(id: Readonly<Ref<string>>) {
   const loadError = shallowRef<ReturnType<typeof requestError>>()
   const submitError = shallowRef<ReturnType<typeof requestError>>()
   let load = () => {}
-  let submit: () => Promise<ReviewDecisionResult | undefined> = async () =>
-    undefined
+  let submit: (
+    reason?: string,
+  ) => Promise<MatchReview | undefined> = async () => undefined
 
   watch(
     id,
@@ -115,6 +117,7 @@ export function useReviewDetail(id: Readonly<Ref<string>>) {
         try {
           const current = await getReview(reviewId, requestSignal(lifetime))
           if (lifetime.signal.aborted) return
+          if (review.value?.lock_version !== current.lock_version) keys.clear()
           review.value = current
           needsReload.value = false
         } catch (cause) {
@@ -129,22 +132,34 @@ export function useReviewDetail(id: Readonly<Ref<string>>) {
         }
       }
 
-      submit = async () => {
+      submit = async (reason) => {
+        const reverting = reason !== undefined
+        const current = review.value
         if (
           lifetime.signal.aborted ||
           submitting.value ||
           needsReload.value ||
-          investigationClosed.value ||
-          review.value?.status !== 'open'
+          !current ||
+          current.status !== (reverting ? 'decided' : 'open') ||
+          (!reverting &&
+            (investigationClosed.value ||
+              current.investigation_running === false ||
+              current.source_active === false))
         )
           return
         const chosen = selection.value
-        const current = review.value
         const version = current.lock_version
         if (!Number.isSafeInteger(version)) return
         const base = { expected_version: version, reason: null }
-        let body: ReviewDecisionRequest
-        if (chosen === 'none_of_above') {
+        let body: ReviewDecisionRequest | RevertReviewDecisionRequest
+        if (reverting) {
+          if (
+            !/[^\p{White_Space}]/u.test(reason) ||
+            Array.from(reason).length > 2000
+          )
+            return
+          body = { expected_version: version, reason }
+        } else if (chosen === 'none_of_above') {
           body = { ...base, decision: 'none_of_above', candidate_id: null }
         } else if (
           chosen &&
@@ -166,14 +181,15 @@ export function useReviewDetail(id: Readonly<Ref<string>>) {
         try {
           const key = keys.get(fingerprint) ?? createUuid()
           keys.set(fingerprint, key)
-          const result = await decideReview(
-            current,
-            body,
-            key,
-            requestSignal(lifetime),
-          )
+          const signal = requestSignal(lifetime)
+          const result =
+            'decision' in body
+              ? (await decideReview(current, body, key, signal)).review
+              : await revertReviewDecision(current, body, key, signal)
           if (lifetime.signal.aborted) return
-          review.value = result.review
+          keys.clear()
+          review.value = result
+          selection.value = undefined
           return result
         } catch (cause) {
           if (lifetime.signal.aborted) return
@@ -191,7 +207,7 @@ export function useReviewDetail(id: Readonly<Ref<string>>) {
                 ? 'Расследование завершилось. Принять решение больше нельзя.'
                 : cause.code === 'INVALID_DECISION'
                   ? 'Сервер отклонил выбор. Сверьте актуальные данные проверки.'
-                  : 'Сверьте актуальные данные проверки перед новым решением.',
+                  : 'Проверка обновилась. Сверьте её актуальное состояние.',
               requestId: cause.requestId,
             }
             selection.value = undefined
@@ -200,7 +216,9 @@ export function useReviewDetail(id: Readonly<Ref<string>>) {
           } else {
             submitError.value = requestError(
               cause,
-              'Не удалось подтвердить сохранение решения. Повторите отправку, чтобы уточнить результат.',
+              reverting
+                ? 'Не удалось подтвердить отмену. Повторите отправку, чтобы уточнить результат.'
+                : 'Не удалось подтвердить сохранение решения. Повторите отправку, чтобы уточнить результат.',
             )
           }
         } finally {
@@ -224,5 +242,6 @@ export function useReviewDetail(id: Readonly<Ref<string>>) {
     submitError,
     load: () => load(),
     submit: () => submit(),
+    revert: (reason: string) => submit(reason),
   }
 }

@@ -418,11 +418,3 @@ func (h *Handler) ListInvestigationEntities(
 ) {
 	h.notImplemented(c)
 }
-
-func (h *Handler) RevertReviewDecision(
-	c *gin.Context,
-	_ generated.ReviewID,
-	_ generated.RevertReviewDecisionParams,
-) {
-	h.notImplemented(c)
-}

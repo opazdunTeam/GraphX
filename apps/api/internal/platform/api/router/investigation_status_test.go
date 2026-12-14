@@ -27,7 +27,7 @@ import (
 
 type statusReaderFunc func(context.Context, uuid.UUID) (investigations.StatusSnapshot, error)
 
-func (read statusReaderFunc) ReadStatus(ctx context.Context, id uuid.UUID) (investigations.StatusSnapshot, error) {
+func (read statusReaderFunc) ReadStatus(ctx context.Context, id uuid.UUID, _ *uuid.UUID) (investigations.StatusSnapshot, error) {
 	return read(ctx, id)
 }
 

@@ -50,7 +50,7 @@ func (s *Store) ListReviews(ctx context.Context, investigationID uuid.UUID, quer
 	var body []byte
 	err := s.db.QueryRow(ctx, `
 		with page as materialized (
-			select review.*, source.code as source_code
+			select review.*, source.code as source_code, run.active and result.applied as source_active
 			from source_jobs job
 			join sources source on source.id = job.source_id
 			join source_job_results result on result.source_job_id = job.id
@@ -72,6 +72,7 @@ func (s *Store) ListReviews(ctx context.Context, investigationID uuid.UUID, quer
 					'display_name', `+reviewDisplayNameSQL+`
 				),
 				'status', review.status,
+				'source_active', review.source_active,
 				'lock_version', review.lock_version,
 				'candidate_count', (
 					select count(*)
@@ -80,7 +81,10 @@ func (s *Store) ListReviews(ctx context.Context, investigationID uuid.UUID, quer
 						and candidate.candidate_set_version = review.candidate_set_version
 				),
 				'created_at', review.created_at,
-				'updated_at', coalesce(review.resolved_at, review.created_at)
+				'updated_at', greatest(review.created_at, (
+					select created_at from match_decisions where match_review_id = review.id
+					order by expected_lock_version desc limit 1
+				))
 			) as item
 			from (select * from page order by id limit $5) review
 			join source_records record on record.id = review.source_record_id
@@ -110,6 +114,8 @@ const reviewDetailSQL = `
 				confirmation.basis_claim_id as officer_type_basis_claim_id,
 				confirmation.basis_url as officer_type_basis_url,
 				record.external_id,
+				run.active and result.applied as source_active,
+				investigation.status = 'running' as investigation_running,
 				source.code as source_code,
 				` + reviewDisplayNameSQL + ` as display_name,
 				job.investigation_id
@@ -120,6 +126,7 @@ const reviewDetailSQL = `
 			join processing_runs run on run.id = record.processing_run_id
 			join source_job_results result on result.id = run.source_job_result_id
 			join source_jobs job on job.id = result.source_job_id
+			join investigations investigation on investigation.id = job.investigation_id
 			join sources source on source.id = job.source_id
 			where review.id = $1
 		),
@@ -235,6 +242,7 @@ const reviewDetailSQL = `
 						'officer_type_basis_url', review.officer_type_basis_url
 					)) end,
 				'status', review.status,
+				'source_active', review.source_active,
 				'lock_version', review.lock_version,
 				'algorithm_version', review.algorithm_version,
 				'candidates', coalesce(candidate_data.candidates, '[]'::jsonb),
@@ -244,22 +252,40 @@ const reviewDetailSQL = `
 						'decision', decision.decision,
 						'candidate_id', decision.selected_candidate_id,
 						'entity_id', decision.resolved_entity_id,
-						'reason', decision.reason,
+						'reason', ` + reviewReasonSQL + `,
 						'created_at', decision.created_at
 					)
-					from match_decisions decision
-					where decision.match_review_id = review.id
-						and decision.decision <> 'revert'
-						and not exists (
-							select 1 from match_decisions child
-							where child.supersedes_decision_id = decision.id
-						)
+					from (select * from match_decisions where match_review_id = review.id
+						order by expected_lock_version desc limit 1) decision
+					where decision.decision <> 'revert'
+				),
+				'decision_history', history.entries,
+				'decision_history_cursor', history.next_cursor,
+				'investigation_running', review.investigation_running,
+				'has_related_evidence', exists (
+					select 1 from claims where subject_source_record_id = review.source_record_id
+						and kind in ('relationship', 'event')
+				) or exists (
+					select 1 from claims where object_source_record_id = review.source_record_id
+						and kind in ('relationship', 'event')
 				),
 				'created_at', review.created_at,
-				'updated_at', coalesce(review.resolved_at, review.created_at)
+				'updated_at', greatest(review.created_at, history.updated_at)
 		)
 		from review_data review
 		left join candidate_data on candidate_data.match_review_id = review.id
+		cross join lateral (
+			with page as materialized (
+				select * from match_decisions where match_review_id = review.id
+				order by expected_lock_version desc limit (` + reviewContextPageSize + ` + 1)
+			)
+			select coalesce(jsonb_agg(` + reviewHistoryEntrySQL + `
+				order by decision.expected_lock_version), '[]'::jsonb) as entries,
+				(select created_at from page order by expected_lock_version desc limit 1) as updated_at,
+				case when (select count(*) from page) > ` + reviewContextPageSize + `
+					then (array_agg(decision.id order by decision.expected_lock_version))[1] end as next_cursor
+			from (select * from page order by expected_lock_version desc limit ` + reviewContextPageSize + `) decision
+		) history
 `
 
 func queryReviewJSON(ctx context.Context, db DBTX, query string, args ...any) ([]byte, error) {

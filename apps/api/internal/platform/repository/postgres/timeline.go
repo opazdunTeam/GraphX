@@ -14,7 +14,7 @@ import (
 
 const timelineItemsSQL = `
 	with members as materialized (
-		select entity_id from investigation_entities where investigation_id = $1
+		select entity_id from active_investigation_entities where investigation_id = $1
 	), observations as (
 	select claim.id, catalog.code, left(claim.evidence_excerpt, 240) as excerpt,
 		case
@@ -88,7 +88,7 @@ func (s *InvestigationStore) ReadTimeline(ctx context.Context, id uuid.UUID, aft
 	err := pgx.BeginTxFunc(ctx, s.pool, pgx.TxOptions{
 		IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly,
 	}, func(tx pgx.Tx) error {
-		if err := tx.QueryRow(ctx, "select state_version from investigations where id = $1", id).
+		if err := tx.QueryRow(ctx, "select state_version from investigation_projection_versions where id = $1", id).
 			Scan(&timeline.Version); err != nil {
 			return err
 		}

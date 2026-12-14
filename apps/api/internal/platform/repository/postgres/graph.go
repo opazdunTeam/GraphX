@@ -14,7 +14,7 @@ import (
 const graphEvidenceLimit = 3
 
 const graphStatusSQL = `
-	select i.state_version, transaction_timestamp(),
+	select version.state_version, transaction_timestamp(),
 		i.status <> 'completed'
 		or exists (select 1 from source_jobs job where job.investigation_id = i.id
 			and job.status not in ('succeeded', 'not_found'))
@@ -26,7 +26,7 @@ const graphStatusSQL = `
 			join match_reviews review on review.source_record_id = record.id and review.status = 'open'
 			where job.investigation_id = i.id
 		)
-		or exists (select 1 from investigation_entities membership
+		or exists (select 1 from active_investigation_entities membership
 			where membership.investigation_id = i.id and membership.depth > $2),
 		array(
 			select distinct source.code from source_jobs job
@@ -35,13 +35,15 @@ const graphStatusSQL = `
 				and job.status in ('failed', 'unavailable', 'action_required')
 			order by source.code
 		)
-	from investigations i where i.id = $1
+	from investigations i
+	join investigation_projection_versions version on version.id = i.id
+	where i.id = $1
 `
 
 const graphNodesSQL = `
 	with selected as materialized (
 		select entity_id, depth, inclusion_reason, added_at
-		from investigation_entities
+		from active_investigation_entities
 		where investigation_id = $1 and depth <= $2
 		order by depth, (inclusion_reason = 'root') desc, added_at, entity_id
 		limit $3

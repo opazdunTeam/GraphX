@@ -55,10 +55,7 @@ const cardId = computed(() => {
   if (nodeId && names.value.has(nodeId)) return nodeId
   if (isUuid(route.query.entity) && names.value.has(route.query.entity))
     return route.query.entity
-  return (
-    graph.value?.nodes.find((node) => node.root)?.entity.id ??
-    (graph.value ? undefined : historyState()?.resolvedEntityId)
-  )
+  return graph.value?.nodes.find((node) => node.root)?.entity.id
 })
 
 function historyState() {
@@ -76,21 +73,11 @@ function updateQuery(change: LocationQueryRaw) {
 }
 
 function cardLocation(id: string) {
-  const node = graph.value?.nodes.find(({ entity }) => entity.id === id)
   return {
     name: 'entity-detail',
     params: { id: investigationId.value, entityId: id },
     query: route.query,
-    state: {
-      ...historyState(),
-      graphNodeEvidence: node
-        ? {
-            investigationId: investigationId.value,
-            entityId: id,
-            claims: node.evidence,
-          }
-        : undefined,
-    },
+    state: { ...historyState(), fromInvestigationGraph: true },
   }
 }
 

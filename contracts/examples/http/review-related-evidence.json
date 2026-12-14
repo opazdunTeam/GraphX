@@ -1,0 +1,11 @@
+{
+  "items": [
+    {
+      "claim_id": "60000000-0000-4000-8000-000000000035",
+      "kind": "relationship",
+      "predicate": "organization_role",
+      "evidence_url": "/api/v1/claims/60000000-0000-4000-8000-000000000035/evidence"
+    }
+  ],
+  "next_cursor": null
+}

@@ -62,7 +62,7 @@ func TestReadInvestigationStatus(t *testing.T) {
 		}
 
 		id := uuid.MustParse(testInvestigationID)
-		snapshot, err := readInvestigationStatus(ctx, tx, id)
+		snapshot, err := readInvestigationStatus(ctx, tx, id, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -98,15 +98,15 @@ func TestReadInvestigationStatus(t *testing.T) {
 			summary.Sources[0].NextAttemptAt == nil || summary.Sources[0].ErrorCode == nil || *summary.Sources[0].ErrorCode != "SOURCE_TIMEOUT" {
 			t.Fatalf("snapshot = %+v, summary = %+v", snapshot, summary)
 		}
-		other, err := readInvestigationStatus(ctx, tx, uuid.MustParse(otherInvestigation))
+		other, err := readInvestigationStatus(ctx, tx, uuid.MustParse(otherInvestigation), nil)
 		if err != nil || len(other.Jobs) != 1 || other.PendingReviewCount != 0 {
 			t.Fatalf("other investigation = %+v, %v", other, err)
 		}
-		empty, err := readInvestigationStatus(ctx, tx, uuid.MustParse(emptyInvestigation))
+		empty, err := readInvestigationStatus(ctx, tx, uuid.MustParse(emptyInvestigation), nil)
 		if err != nil || empty.Status != "running" || len(empty.Jobs) != 0 || empty.PendingReviewCount != 0 {
 			t.Fatalf("empty investigation = %+v, %v", empty, err)
 		}
-		if _, err := readInvestigationStatus(ctx, tx, uuid.Nil); !errors.Is(err, apperrors.ErrNotFound) {
+		if _, err := readInvestigationStatus(ctx, tx, uuid.Nil, nil); !errors.Is(err, apperrors.ErrNotFound) {
 			t.Fatalf("missing investigation error = %v", err)
 		}
 		if _, err := tx.Exec(ctx, `
@@ -121,7 +121,7 @@ func TestReadInvestigationStatus(t *testing.T) {
 		`); err != nil {
 			t.Fatal(err)
 		}
-		reopened, err := readInvestigationStatus(ctx, tx, id)
+		reopened, err := readInvestigationStatus(ctx, tx, id, nil)
 		if err != nil || reopened.PendingReviewCount != 2 || !reopened.UpdatedAt.Equal(snapshot.UpdatedAt.Add(time.Minute)) {
 			t.Fatalf("reopened investigation = %+v, %v", reopened, err)
 		}
@@ -164,7 +164,7 @@ func TestICIJDiscoveryShowsLatestOfficerVersion(t *testing.T) {
 		}
 
 		id := uuid.MustParse(testInvestigationID)
-		snapshot, err := readInvestigationStatus(ctx, tx, id)
+		snapshot, err := readInvestigationStatus(ctx, tx, id, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -203,7 +203,7 @@ func TestStatusKeepsErrorTimeWhenRetryIsQueued(t *testing.T) {
 		}
 		errorTime := func() time.Time {
 			t.Helper()
-			snapshot, err := readInvestigationStatus(ctx, tx, uuid.MustParse(testInvestigationID))
+			snapshot, err := readInvestigationStatus(ctx, tx, uuid.MustParse(testInvestigationID), nil)
 			if err != nil || len(snapshot.Jobs) != 1 || snapshot.Jobs[0].ErrorAt == nil {
 				t.Fatalf("missing error time: %+v, %v", snapshot, err)
 			}
@@ -235,7 +235,7 @@ func assertStatusIndexPaths(t *testing.T, ctx context.Context, tx pgx.Tx, id uui
 	if _, err := tx.Exec(ctx, "set local enable_seqscan = off"); err != nil {
 		t.Fatal(err)
 	}
-	rows, err := tx.Query(ctx, "explain (costs off) "+investigationStatusSQL, id)
+	rows, err := tx.Query(ctx, "explain (costs off) "+investigationStatusSQL, id, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

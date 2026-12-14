@@ -1,0 +1,13 @@
+{
+  "items": [
+    {
+      "id": "60000000-0000-4000-8000-000000000036",
+      "decision": "none_of_above",
+      "entity_id": "60000000-0000-4000-8000-000000000037",
+      "supersedes_decision_id": null,
+      "reason": null,
+      "created_at": "2026-11-28T08:45:00Z"
+    }
+  ],
+  "next_cursor": null
+}

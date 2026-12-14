@@ -19,8 +19,9 @@ import (
 )
 
 type reviewReaderStub struct {
-	list func(uuid.UUID, investigations.ReviewPageQuery) ([]byte, error)
-	read func(uuid.UUID) ([]byte, error)
+	list              func(uuid.UUID, investigations.ReviewPageQuery) ([]byte, error)
+	read              func(uuid.UUID) ([]byte, error)
+	history, evidence func(uuid.UUID, *uuid.UUID) ([]byte, error)
 }
 
 func (s reviewReaderStub) ListReviews(_ context.Context, id uuid.UUID, query investigations.ReviewPageQuery) ([]byte, error) {
@@ -29,6 +30,14 @@ func (s reviewReaderStub) ListReviews(_ context.Context, id uuid.UUID, query inv
 
 func (s reviewReaderStub) ReadReview(_ context.Context, id uuid.UUID) ([]byte, error) {
 	return s.read(id)
+}
+
+func (s reviewReaderStub) ReadReviewHistory(_ context.Context, id uuid.UUID, cursor *uuid.UUID) ([]byte, error) {
+	return s.history(id, cursor)
+}
+
+func (s reviewReaderStub) ReadReviewRelatedEvidence(_ context.Context, id uuid.UUID, cursor *uuid.UUID) ([]byte, error) {
+	return s.evidence(id, cursor)
 }
 
 func TestReviewRoutes(t *testing.T) {
@@ -103,6 +112,61 @@ func TestReviewRoutes(t *testing.T) {
 				t.Fatal(err)
 			}
 			validateStatusJSON(t, schema, response.Body.Bytes())
+		})
+	}
+}
+
+func TestReviewContextRoutes(t *testing.T) {
+	compiler, contracts := statusOpenAPICompiler(t)
+	id, cursor := uuid.New(), uuid.New()
+	for _, test := range []struct {
+		path, schema, example string
+	}{
+		{"history", "ReviewHistoryPage", "review-history.json"},
+		{"related-evidence", "ReviewRelatedEvidencePage", "review-related-evidence.json"},
+	} {
+		t.Run(test.path, func(t *testing.T) {
+			example, err := os.ReadFile(filepath.Join(contracts, "examples", "http", test.example))
+			if err != nil {
+				t.Fatal(err)
+			}
+			read := func(got uuid.UUID, after *uuid.UUID) ([]byte, error) {
+				if got != id {
+					return nil, investigations.ErrReviewNotFound
+				}
+				if after == nil || *after != cursor {
+					t.Fatalf("cursor = %v, want %s", after, cursor)
+				}
+				return example, nil
+			}
+			reader := reviewReaderStub{history: read, evidence: read}
+			handler := handlers.New(&readinessStub{}, time.Second, config.Investigation{}, nil, nil, nil, nil).WithReviews(reader)
+			router := NewRouter(slog.New(slog.NewTextHandler(io.Discard, nil)), handler)
+			for _, request := range []struct {
+				id     uuid.UUID
+				cursor string
+				status int
+			}{
+				{id, cursor.String(), http.StatusOK},
+				{id, "invalid", http.StatusBadRequest},
+				{uuid.New(), cursor.String(), http.StatusNotFound},
+			} {
+				path := businessBaseURL + "/reviews/" + request.id.String() + "/" + test.path + "?cursor=" + request.cursor
+				response := httptest.NewRecorder()
+				router.ServeHTTP(response, httptest.NewRequest(http.MethodGet, path, nil))
+				if response.Code != request.status {
+					t.Fatalf("status = %d, want %d: %s", response.Code, request.status, response.Body)
+				}
+				schema := "Problem"
+				if request.status == http.StatusOK {
+					schema = test.schema
+				}
+				compiled, err := compiler.Compile("https://example.test/openapi#/components/schemas/" + schema)
+				if err != nil {
+					t.Fatal(err)
+				}
+				validateStatusJSON(t, compiled, response.Body.Bytes())
+			}
 		})
 	}
 }

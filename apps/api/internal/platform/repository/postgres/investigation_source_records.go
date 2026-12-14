@@ -15,7 +15,7 @@ const investigationSourceRecordsSQL = `
 		from source_jobs job join sources source on source.id = job.source_id
 		where job.investigation_id = $1 and source.code = $3
 	), page as materialized (
-		select record.id, record.record_type, record.external_id, record.raw_data, jobs.purpose
+		select record.id, record.record_type, record.external_id, record.raw_data, jobs.purpose, run.active
 		from jobs
 		join source_job_results result on result.source_job_id = jobs.id and result.applied
 		join processing_runs run on run.source_job_result_id = result.id
@@ -29,7 +29,7 @@ const investigationSourceRecordsSQL = `
 	       left(coalesce(evidence.name, ` + reviewRawDataNameSQL + `), 500),
 	       case when length(record.external_id) > 500
 	           then left(record.external_id, 499) || '…' else record.external_id end,
-	       evidence.id, review.id, link.entity_id, confirmation.entity_type
+	       evidence.id, review.id, link.entity_id, confirmation.entity_type, record.active
 	from (select 1 from jobs limit 1) source
 	left join page record on true
 	left join lateral (
@@ -53,7 +53,7 @@ const investigationSourceRecordsSQL = `
 		order by (status = 'open') desc, created_at desc, id desc
 		limit 1
 	) review on true
-	left join entity_records link on link.source_record_id = record.id and link.active
+	left join active_resolution_mappings link on link.source_record_id = record.id
 	left join icij_officer_type_confirmations confirmation on confirmation.source_record_id = record.id
 	order by record.id
 `
@@ -77,7 +77,7 @@ func listInvestigationSourceRecords(ctx context.Context, db DBTX, id uuid.UUID, 
 		var recordID *uuid.UUID
 		var recordType, purpose *string
 		if err := rows.Scan(&recordID, &recordType, &purpose, &record.Name, &record.ExternalIDPreview,
-			&record.EvidenceClaimID, &record.ReviewID, &record.EntityID, &record.ConfirmedOfficerType); err != nil {
+			&record.EvidenceClaimID, &record.ReviewID, &record.EntityID, &record.ConfirmedOfficerType, &record.SourceActive); err != nil {
 			return nil, fmt.Errorf("scan investigation source record: %w", err)
 		}
 		if recordID != nil {

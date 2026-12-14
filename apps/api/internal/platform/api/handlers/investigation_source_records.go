@@ -50,6 +50,7 @@ func (h *Handler) ListInvestigationSourceRecords(c *gin.Context, id generated.In
 			DisplayName: record.Name, ExternalIdPreview: record.ExternalIDPreview,
 			EvidenceClaimId: record.EvidenceClaimID, ReviewId: record.ReviewID, EntityId: record.EntityID,
 			ConfirmedOfficerType: confirmedType,
+			SourceActive:         record.SourceActive,
 		})
 	}
 	if len(records) > size {

@@ -84,7 +84,13 @@ function recordName({
             <div>
               <dt>Состояние</dt>
               <dd>
-                {{ item.status === 'open' ? 'Открыта' : 'Решение принято' }}
+                {{
+                  item.status === 'open'
+                    ? item.source_active === false
+                      ? 'Архивная запись'
+                      : 'Открыта'
+                    : 'Решение принято'
+                }}
               </dd>
             </div>
           </dl>

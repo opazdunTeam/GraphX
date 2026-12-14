@@ -13,7 +13,7 @@ import (
 func (h *Handler) GetInvestigationStatus(
 	c *gin.Context,
 	id generated.InvestigationID,
-	_ generated.GetInvestigationStatusParams,
+	params generated.GetInvestigationStatusParams,
 ) {
 	if h.status == nil {
 		h.notImplemented(c)
@@ -23,7 +23,7 @@ func (h *Handler) GetInvestigationStatus(
 		maperrors.HandleError(c, apperrors.ErrInvalidInput)
 		return
 	}
-	snapshot, err := h.status.ReadStatus(c.Request.Context(), id)
+	snapshot, err := h.status.ReadStatus(c.Request.Context(), id, params.MemberEntityId)
 	if err != nil {
 		maperrors.HandleError(c, err)
 		return
@@ -42,6 +42,7 @@ func (h *Handler) GetInvestigationStatus(
 		UpdatedAt:              summary.UpdatedAt.UTC(),
 		SubjectName:            snapshot.SubjectName,
 		RootEntityId:           snapshot.RootEntityID,
+		MemberEntityActive:     snapshot.MemberEntityActive,
 		PendingOfficerRecordId: snapshot.PendingOfficerRecordID,
 	}
 	dto.Progress.ActiveJobs = summary.ActiveJobs

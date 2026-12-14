@@ -11,7 +11,7 @@ import (
 )
 
 type StatusReader interface {
-	ReadStatus(context.Context, uuid.UUID) (StatusSnapshot, error)
+	ReadStatus(context.Context, uuid.UUID, *uuid.UUID) (StatusSnapshot, error)
 }
 
 type StatusSnapshot struct {
@@ -24,6 +24,7 @@ type StatusSnapshot struct {
 	Jobs                   []StatusJob
 	SubjectName            *string
 	RootEntityID           *uuid.UUID
+	MemberEntityActive     *bool
 	PendingOfficerRecordID *uuid.UUID
 }
 

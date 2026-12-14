@@ -10,6 +10,8 @@ var (
 	ErrReviewNotFound       = errors.New("review not found")
 	ErrReviewVersionStale   = errors.New("review version is stale")
 	ErrReviewAlreadyDecided = errors.New("review is not open")
+	ErrReviewNotDecided     = errors.New("review is not decided")
+	ErrReviewSourceInactive = errors.New("review source run is inactive")
 	ErrDecisionInvalid      = errors.New("review decision is invalid")
 	ErrInvestigationClosed  = errors.New("investigation is not running")
 	ErrIdempotencyConflict  = errors.New("idempotency key was used with a different request")

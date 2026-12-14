@@ -18,6 +18,7 @@ export type InvestigationStatusSnapshot = Pick<
   | 'review_count'
   | 'subject_name'
   | 'root_entity_id'
+  | 'member_entity_active'
   | 'updated_at'
 > & {
   sources: Pick<
@@ -41,9 +42,14 @@ export type Problem = components['schemas']['Problem']
 export type SourceCatalog = components['schemas']['SourceCatalog']
 export type SubjectInput = components['schemas']['SubjectInput']
 export type ReviewPage = components['schemas']['ReviewPage']
+export type ReviewHistoryPage = components['schemas']['ReviewHistoryPage']
+export type ReviewRelatedEvidencePage =
+  components['schemas']['ReviewRelatedEvidencePage']
 export type MatchReview = components['schemas']['MatchReview']
 export type ReviewDecisionRequest =
   components['schemas']['ReviewDecisionRequest']
+export type RevertReviewDecisionRequest =
+  components['schemas']['RevertReviewDecisionRequest']
 export type ReviewDecisionResult = components['schemas']['ReviewDecisionResult']
 export type EntityDetails = components['schemas']['EntityDetails']
 // The generator emits the anyOf support clauses as alternatives to the required fields.

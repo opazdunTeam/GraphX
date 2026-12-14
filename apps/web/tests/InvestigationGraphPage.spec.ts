@@ -297,6 +297,37 @@ describe('Компактный граф расследования', () => {
     expect(router.currentRoute.value.query.selected).toBe(`node:${person}`)
   })
 
+  it('карточка после перечитывания берёт доказательства из актуального ответа', async () => {
+    await router.replace({
+      path: `${base}/entities/${person}`,
+      state: {
+        fromInvestigationGraph: true,
+        graphNodeEvidence: {
+          investigationId: id,
+          entityId: person,
+          claims: [evidence],
+        },
+      },
+    })
+    const graph = snapshot()
+    graph.nodes[0]!.evidence = []
+    graph.factual_edges = []
+    request.mockImplementation(async (input) => responseFor(input, graph))
+    wrapper = mountApp()
+    await flushPromises()
+    expect(wrapper.text()).toContain('Нет данных об именах в источниках')
+    expect(wrapper.find('#graph-node-evidence').exists()).toBe(false)
+    expect(request).toHaveBeenCalledWith(
+      `/api/v1${base}/graph?limit=50&depth=2`,
+      expect.any(Object),
+    )
+    expect(
+      wrapper
+        .findAll('button')
+        .some((button) => button.text() === 'Доказательство'),
+    ).toBe(false)
+  })
+
   it('демо #47 на синтетических данных: разделяет три уровня и открывает доказательство из опорного факта', async () => {
     const graph = syntheticAnalysis()
     request.mockImplementation(async (input) => responseFor(input, graph))

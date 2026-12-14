@@ -32,5 +32,6 @@ type SourceRecordSummary struct {
 	Name, ExternalIDPreview *string
 	EvidenceClaimID         *uuid.UUID
 	ConfirmedOfficerType    *string
+	SourceActive            *bool
 	ReviewID, EntityID      *uuid.UUID
 }
