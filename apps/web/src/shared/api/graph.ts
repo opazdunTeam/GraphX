@@ -87,7 +87,11 @@ export async function getInvestigationGraph(
       (edge) => readableEdge(edge, nodes) && isUuid(edge.relationship_id),
     ) ||
     !graph.derived_edges.every(
-      (edge) => readableEdge(edge, nodes) && readableRule(edge),
+      (edge) =>
+        readableEdge(edge, nodes) &&
+        readableRule(edge) &&
+        Array.isArray(edge.supporting_relationship_ids) &&
+        edge.supporting_relationship_ids.every(isUuid),
     ) ||
     !graph.hypotheses.every(
       (edge) =>

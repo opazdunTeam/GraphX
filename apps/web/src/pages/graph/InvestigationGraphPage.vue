@@ -284,7 +284,9 @@ watch(graph, (snapshot) => {
             :key="selectedEdge.key"
             :edge="selectedEdge"
             :names="names"
+            :factual-edges="graph.factual_edges"
             :revision="revision"
+            @fact="openEdge(`factual:${$event}`)"
           />
           <GraphDiagram
             v-if="!list"

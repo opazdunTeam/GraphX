@@ -4,6 +4,7 @@ import { computed, onScopeDispose, ref, shallowRef, watch } from 'vue'
 import {
   ApiError,
   getRelationship,
+  type InvestigationGraph,
   type RelationshipDetails,
 } from '@/shared/api'
 import { ErrorState, EvidenceView, LoadingState } from '@/shared/ui'
@@ -18,8 +19,10 @@ import {
 const props = defineProps<{
   edge: GraphEdge
   names: ReadonlyMap<string, string>
+  factualEdges: InvestigationGraph['factual_edges']
   revision: number
 }>()
+const emit = defineEmits<{ fact: [relationshipId: string] }>()
 const details = shallowRef<RelationshipDetails>()
 const loading = ref(false)
 const error = shallowRef<{ description: string; requestId?: string }>()
@@ -29,6 +32,19 @@ const factual = computed(() =>
 const evidence = computed(
   () => details.value?.evidence ?? props.edge.data.evidence,
 )
+const supportingFacts = computed(() => {
+  if (props.edge.kind !== 'derived') return []
+  const facts = new Map(
+    props.factualEdges.map((edge) => [
+      edge.relationship_id.toLowerCase(),
+      edge,
+    ]),
+  )
+  return props.edge.data.supporting_relationship_ids.map((id) => ({
+    id,
+    fact: facts.get(id.toLowerCase()),
+  }))
+})
 const lifetime = new AbortController()
 onScopeDispose(() => lifetime.abort())
 let failedCursor: string | undefined
@@ -102,6 +118,7 @@ watch(
     </h2>
     <p>{{ edgeTypeLabel(edge.data.type) }}</p>
     <template v-if="factual">
+      <p>Связь подтверждена утверждениями из источников.</p>
       <dl class="status-details">
         <div v-if="(details ?? factual).source_role">
           <dt>Роль первой стороны</dt>
@@ -123,12 +140,34 @@ watch(
         Правило {{ edge.data.rule_code }} · версия {{ edge.data.rule_version }}
       </p>
     </template>
-    <ul v-if="edge.kind === 'hypothesis'">
-      <li v-for="limitation in edge.data.limitations" :key="limitation">
-        {{ limitation }}
-      </li>
-    </ul>
-    <h3>Доказательства</h3>
+    <template v-if="supportingFacts.length">
+      <h3>Опорные факты</h3>
+      <ul class="claims">
+        <li v-for="{ id, fact } in supportingFacts" :key="id">
+          <button
+            v-if="fact"
+            class="secondary-action"
+            type="button"
+            @click="emit('fact', fact.relationship_id)"
+          >
+            Открыть факт: {{ edgeTitle(fact, names) }} ·
+            {{ edgeTypeLabel(fact.type) }}
+          </button>
+          <span v-else>Связь {{ id }} недоступна в текущем графе.</span>
+        </li>
+      </ul>
+    </template>
+    <template v-if="edge.kind === 'hypothesis'">
+      <h3>Ограничения гипотезы</h3>
+      <ul>
+        <li v-for="limitation in edge.data.limitations" :key="limitation">
+          {{ limitation }}
+        </li>
+      </ul>
+    </template>
+    <h3>
+      {{ factual ? 'Утверждения источников' : 'Доказательства оснований' }}
+    </h3>
     <ul class="claims">
       <li v-for="claim in evidence" :key="claim.claim_id">
         <p>{{ claim.source_code }}</p>

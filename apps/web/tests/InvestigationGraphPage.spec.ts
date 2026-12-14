@@ -19,6 +19,8 @@ const claim = '10000000-0000-4000-8000-000000000049'
 const secondClaim = '10000000-0000-4000-8000-000000000050'
 const record = '10000000-0000-4000-8000-000000000051'
 const addedClaim = '10000000-0000-4000-8000-000000000042'
+const otherPerson = '10000000-0000-4000-8000-000000000053'
+const otherRelationship = '10000000-0000-4000-8000-000000000054'
 const timestamp = '2026-11-28T08:30:00Z'
 const base = `/investigations/${id}`
 const temporal = {
@@ -59,18 +61,6 @@ const factual = {
   temporal,
   evidence: [evidence],
 }
-const analytical = {
-  key: 'shared-key',
-  source_entity_id: person,
-  target_entity_id: organization,
-  type: 'shared_organization',
-  rule_code: 'shared_organization',
-  rule_version: '1',
-  explanation: 'Общая организация',
-  supporting_claim_ids: [claim],
-  evidence: [evidence],
-}
-
 function snapshot(
   overrides: Partial<InvestigationGraph> = {},
 ): InvestigationGraph {
@@ -91,16 +81,82 @@ function snapshot(
   }
 }
 
+function syntheticAnalysis() {
+  const otherEvidence = {
+    ...evidence,
+    claim_id: addedClaim,
+    evidence_url: `/api/v1/claims/${addedClaim}/evidence`,
+    source_code: 'fixture-second-role',
+  }
+  const grounds = {
+    source_entity_id: person,
+    target_entity_id: otherPerson,
+    rule_version: '1',
+    supporting_claim_ids: [claim, addedClaim],
+    evidence: [evidence, otherEvidence],
+  }
+  const graph = snapshot({
+    factual_edges: [
+      {
+        ...factual,
+        temporal: {
+          ...temporal,
+          snapshot_at: '2021-12-31T00:00:00Z',
+          temporal_basis: 'snapshot',
+        },
+      },
+    ],
+    derived_edges: [
+      {
+        ...grounds,
+        key: 'shared-organization-fixture',
+        type: 'shared_organization',
+        rule_code: 'shared_organization',
+        explanation:
+          'У обеих персон есть подтверждённая роль в одной организации.',
+        supporting_relationship_ids: [relationship, otherRelationship],
+      },
+    ],
+    hypotheses: [
+      {
+        ...grounds,
+        key: 'undated-roles-fixture',
+        type: 'possible_role_overlap',
+        rule_code: 'undated_roles',
+        explanation: 'Роли в общей организации могли пересекаться во времени.',
+        limitations: ['Для одной роли отсутствуют датированные основания.'],
+      },
+    ],
+  })
+  graph.nodes.push({
+    entity: {
+      ...personSummary,
+      id: otherPerson,
+      display_name: 'Павел Соколов',
+    },
+    root: false,
+    depth: 2,
+    evidence: [otherEvidence],
+  })
+  graph.factual_edges.push({
+    ...factual,
+    source_entity_id: otherPerson,
+    relationship_id: otherRelationship,
+    evidence: [otherEvidence],
+  })
+  return graph
+}
+
 function responseFor(input: Parameters<typeof fetch>[0], graph = snapshot()) {
   const { pathname, searchParams } = new URL(String(input), 'http://localhost')
   if (pathname === `/api/v1${base}/graph`) {
     return Response.json({
       ...graph,
       derived_edges: searchParams.has('include_derived')
-        ? [{ ...analytical, supporting_relationship_ids: [relationship] }]
+        ? graph.derived_edges
         : [],
       hypotheses: searchParams.has('include_hypotheses')
-        ? [{ ...analytical, limitations: ['Период пересечения неизвестен'] }]
+        ? graph.hypotheses
         : [],
     })
   }
@@ -124,16 +180,26 @@ function responseFor(input: Parameters<typeof fetch>[0], graph = snapshot()) {
       attributes: [],
     })
   }
-  if (pathname === `/api/v1/relationships/${relationship}`) {
+  const fact = graph.factual_edges.find(
+    (edge) => pathname === `/api/v1/relationships/${edge.relationship_id}`,
+  )
+  if (fact) {
+    const source = graph.nodes.find(
+      ({ entity }) => entity.id === fact.source_entity_id,
+    )!.entity
+    const target = graph.nodes.find(
+      ({ entity }) => entity.id === fact.target_entity_id,
+    )!.entity
     const cursor = searchParams.get('cursor')
+    const pagination = fact.relationship_id === relationship
     return Response.json({
-      ...factual,
-      id: relationship,
-      source: personSummary,
-      target: organizationSummary,
+      ...fact,
+      id: fact.relationship_id,
+      source,
+      target,
       attributes: {},
-      projection_claim_id: claim,
-      next_cursor: cursor ? null : claim,
+      projection_claim_id: fact.evidence[0]!.claim_id,
+      next_cursor: pagination && !cursor ? claim : null,
       evidence: cursor
         ? [
             {
@@ -143,10 +209,10 @@ function responseFor(input: Parameters<typeof fetch>[0], graph = snapshot()) {
               evidence_url: `/api/v1/claims/${secondClaim}/evidence`,
             },
           ]
-        : [evidence],
+        : fact.evidence,
     } satisfies RelationshipDetails)
   }
-  const requestedClaim = [claim, secondClaim].find(
+  const requestedClaim = [claim, secondClaim, addedClaim].find(
     (item) => pathname === `/api/v1/claims/${item}/evidence`,
   )
   if (requestedClaim) {
@@ -154,7 +220,10 @@ function responseFor(input: Parameters<typeof fetch>[0], graph = snapshot()) {
       claim: {
         id: requestedClaim,
         subject_source_record_id: record,
-        raw_value: 'Фрагмент из оригинала',
+        raw_value:
+          requestedClaim === addedClaim
+            ? 'Подтверждение роли Павла Соколова'
+            : 'Фрагмент из оригинала',
       },
       source_record: { id: record, source_code: 'fixture', record_type: 'row' },
       artifact: { id: record },
@@ -228,25 +297,160 @@ describe('Компактный граф расследования', () => {
     expect(router.currentRoute.value.query.selected).toBe(`node:${person}`)
   })
 
-  it('показывает три типа ребра, детали, страницы подтверждений и общий просмотр', async () => {
+  it('демо #47 на синтетических данных: разделяет три уровня и открывает доказательство из опорного факта', async () => {
+    const graph = syntheticAnalysis()
+    request.mockImplementation(async (input) => responseFor(input, graph))
     await open('graph')
+    const graphQueries = () =>
+      request.mock.calls
+        .map(([input]) => new URL(String(input), 'http://localhost'))
+        .filter(({ pathname }) => pathname.endsWith('/graph'))
+        .map(({ search }) => search)
+    expect(graphQueries()).toEqual(['?limit=50&depth=2'])
+    expect(wrapper.findAll('svg .edge[data-kind="factual"]')).toHaveLength(2)
+    expect(wrapper.find('svg .edge[data-kind="derived"]').exists()).toBe(false)
+    expect(wrapper.find('svg .edge[data-kind="hypothesis"]').exists()).toBe(
+      false,
+    )
+
     await action('Список')
     expect(wrapper.get('#graph-edges').text()).toBe('Связи')
-    expect(
-      wrapper.findAll('section[aria-labelledby="graph-edges"] button'),
-    ).toHaveLength(1)
-    const toggles = wrapper.findAll('input[type="checkbox"]')
-    await toggles[0]!.setValue(true)
+    const nodes = () =>
+      wrapper.findAll('section[aria-labelledby="graph-nodes"] button')
+    const links = () =>
+      wrapper.findAll('section[aria-labelledby="graph-edges"] button')
+    const [derived, hypotheses] = wrapper.findAll('input[type="checkbox"]')
+    expect(links()).toHaveLength(2)
+    expect(nodes()).toHaveLength(3)
+
+    await derived!.setValue(true)
     await flushPromises()
-    await toggles[1]!.setValue(true)
-    await flushPromises()
+    expect(graphQueries().at(-1)).toBe('?limit=50&depth=2&include_derived=true')
+    expect(links().map((link) => link.text().split(' · ')[0])).toEqual([
+      'Факт',
+      'Факт',
+      'Вычисленная связь',
+    ])
     await action('Вычисленная связь ·')
     expect(wrapper.text()).toContain('Правило shared_organization · версия 1')
-    await action('Гипотеза ·')
-    expect(wrapper.text()).toContain('Период пересечения неизвестен')
+    expect(wrapper.text()).toContain('подтверждённая роль в одной организации')
+    const facts = wrapper
+      .get('.edge-details')
+      .findAll('button')
+      .filter((button) => button.text().startsWith('Открыть факт:'))
+    expect(facts.map((button) => button.text())).toEqual([
+      'Открыть факт: Ирина Волкова → Организация Восток · Роль в организации',
+      'Открыть факт: Павел Соколов → Организация Восток · Роль в организации',
+    ])
+    await facts[0]!.trigger('click')
+    await flushPromises()
     expect(router.currentRoute.value.query.selected).toBe(
-      'hypothesis:shared-key',
+      `factual:${relationship}`,
     )
+    expect(wrapper.text()).toContain('Утверждения источников')
+    expect(wrapper.text()).toContain('12.5000 %')
+    await action('Доказательство')
+    expect(wrapper.text()).toContain('Фрагмент из оригинала')
+    expect(wrapper.text()).toContain('Скачать оригинал')
+
+    await action('Вычисленная связь ·')
+    await action('Открыть факт: Павел Соколов')
+    expect(router.currentRoute.value.query.selected).toBe(
+      `factual:${otherRelationship}`,
+    )
+    expect(
+      request.mock.calls.some(
+        ([input]) =>
+          String(input) === `/api/v1/relationships/${otherRelationship}`,
+      ),
+    ).toBe(true)
+    await action('Доказательство')
+    expect(wrapper.text()).toContain('Подтверждение роли Павла Соколова')
+
+    await derived!.setValue(false)
+    await flushPromises()
+    await hypotheses!.setValue(true)
+    await flushPromises()
+    expect(graphQueries().at(-1)).toBe(
+      '?limit=50&depth=2&include_hypotheses=true',
+    )
+    await action('Гипотеза ·')
+    expect(wrapper.text()).toContain('Ограничения гипотезы')
+    expect(wrapper.text()).toContain(
+      'Роли в общей организации могли пересекаться',
+    )
+    expect(wrapper.text()).toContain(
+      'Для одной роли отсутствуют датированные основания.',
+    )
+    expect(wrapper.text()).toContain('Доказательства оснований')
+    expect(links().map((link) => link.text().split(' · ')[0])).toEqual([
+      'Факт',
+      'Факт',
+      'Гипотеза',
+    ])
+    expect(nodes()).toHaveLength(3)
+    expect(
+      request.mock.calls.some(
+        ([, options]) =>
+          options?.method !== undefined && options.method !== 'GET',
+      ),
+    ).toBe(false)
+
+    await derived!.setValue(true)
+    await flushPromises()
+    expect(graphQueries().at(-1)).toBe(
+      '?limit=50&depth=2&include_derived=true&include_hypotheses=true',
+    )
+    expect(links()).toHaveLength(4)
+    expect(wrapper.get('#graph-edge-title').text()).toContain('Гипотеза')
+  })
+
+  it('открывает доказательство вычисленной связи с основанием только на утверждениях', async () => {
+    const graph = syntheticAnalysis()
+    graph.derived_edges[0]!.supporting_relationship_ids = []
+    request.mockImplementation(async (input) => responseFor(input, graph))
+    await open('graph?view=list&derived=1')
+    await action('Вычисленная связь ·')
+    expect(wrapper.text()).toContain('Доказательства оснований')
+    await action('Доказательство')
+    expect(wrapper.text()).toContain('Фрагмент из оригинала')
+  })
+
+  it('оставляет доказательства доступными, если опорного ребра нет в текущем снимке', async () => {
+    const graph = syntheticAnalysis()
+    graph.factual_edges.pop()
+    request.mockImplementation(async (input) => responseFor(input, graph))
+    await open('graph?view=list&derived=1')
+    await action('Вычисленная связь ·')
+    expect(wrapper.text()).toContain(
+      `Связь ${otherRelationship} недоступна в текущем графе.`,
+    )
+    const otherClaim = wrapper
+      .findAll('.edge-details .claims li')
+      .find((item) => item.text().includes('fixture-second-role'))
+    await otherClaim!.get('button').trigger('click')
+    await flushPromises()
+    expect(
+      request.mock.calls.some(
+        ([input]) => String(input) === `/api/v1/claims/${addedClaim}/evidence`,
+      ),
+    ).toBe(true)
+    expect(otherClaim!.text()).toContain('Подтверждение роли Павла Соколова')
+  })
+
+  it('сохраняет последний снимок при некорректной ссылке на опорный факт', async () => {
+    const graph = syntheticAnalysis()
+    request.mockImplementation(async (input) => responseFor(input, graph))
+    await open('graph?view=list&derived=1')
+    await action('Вычисленная связь ·')
+    graph.derived_edges[0]!.supporting_relationship_ids = ['invalid-id']
+    await action('Обновить граф')
+    expect(wrapper.text()).toContain('Не удалось обновить граф')
+    expect(wrapper.text()).toContain('Открыть факт: Ирина Волкова')
+  })
+
+  it('сохраняет страницы подтверждений и выбранный факт при возврате из карточки', async () => {
+    await open('graph?view=list')
     await action('Факт ·')
     expect(wrapper.text()).toContain('12.5000 %')
     await action('Доказательство')
