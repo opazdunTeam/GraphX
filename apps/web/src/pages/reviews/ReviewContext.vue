@@ -88,6 +88,11 @@ const decisionLabels = {
   none_of_above: 'Создана карточка',
   revert: 'Решение отменено',
 }
+const relatedClaimLabels: Readonly<Record<string, string>> = {
+  organization_role: 'Роль в организации',
+  role_appointment: 'Назначение на должность',
+  role_termination: 'Прекращение полномочий',
+}
 </script>
 
 <template>
@@ -139,8 +144,7 @@ const decisionLabels = {
     <h2 id="related-evidence-title">Связи и события исходной записи</h2>
     <ul v-if="related?.items.length">
       <li v-for="claim in related.items" :key="claim.claim_id">
-        {{ claim.kind === 'relationship' ? 'Связь' : 'Событие' }} ·
-        {{ claim.predicate }}
+        {{ relatedClaimLabels[claim.predicate] ?? claim.predicate }}
         <EvidenceView
           :claim-id="claim.claim_id"
           :evidence-url="claim.evidence_url"

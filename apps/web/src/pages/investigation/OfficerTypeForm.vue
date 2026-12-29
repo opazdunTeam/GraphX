@@ -96,7 +96,7 @@ async function submit(event: SubmitEvent) {
   <form class="officer-type-form" @submit.prevent="submit" @input="error = ''">
     <p>
       В ICIJ одна и та же метка Officer используется для людей и организаций.
-      Определите тип по материалу источника.
+      Для подтверждения найденной записи уточните её тип.
     </p>
     <fieldset class="choice" :disabled="busy">
       <legend>Кого описывает запись?</legend>
@@ -120,7 +120,7 @@ async function submit(event: SubmitEvent) {
       </label>
     </fieldset>
     <p v-if="officerType === 'person'">
-      После сохранения откроется возможность проверить совпадение.
+      После сохранения GraphX проверит совпадения с существующими карточками.
     </p>
     <p v-else-if="officerType === 'organization'">
       Эта запись не будет сопоставляться с человеком в текущем расследовании.
@@ -162,12 +162,12 @@ async function submit(event: SubmitEvent) {
     <details>
       <summary>Добавить комментарий</summary>
       <label class="officer-field">
-        Что в материале подтверждает тип?
+        Кратко опишите основание решения
         <textarea v-model="reason" maxlength="1000" :disabled="busy" rows="2" />
       </label>
     </details>
     <p v-if="error" role="alert">{{ error }}</p>
-    <div class="state-actions">
+    <div class="form-actions-row officer-actions">
       <button
         class="primary-action"
         type="submit"
@@ -201,6 +201,13 @@ async function submit(event: SubmitEvent) {
   display: grid;
   gap: 0.35rem;
   width: min(100%, 34rem);
+}
+.officer-actions {
+  width: min(100%, 22rem);
+}
+.officer-actions button {
+  flex: 1 1 10rem;
+  min-height: 48px;
 }
 .officer-type-form summary {
   cursor: pointer;

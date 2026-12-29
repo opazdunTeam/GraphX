@@ -14,6 +14,7 @@ const batchSize = 6
 const open = ref(false)
 const loading = ref(false)
 const until = ref(0)
+const visibleCount = ref(0)
 const loaded = shallowRef(new Map<string, ClaimEvidence>())
 const failed = shallowRef(new Set<string>())
 const lifetime = new AbortController()
@@ -30,12 +31,16 @@ const groups = computed(() => {
       ? JSON.stringify([
           record.source_code,
           record.record_type,
-          record.external_id ?? record.id,
+          record.external_id,
           artifact.sha256.toLowerCase(),
           artifact.media_type,
           artifact.byte_size,
+          artifact.source_uri,
+          artifact.published_at,
           item.evidence_locator,
+          item.claim.predicate,
           item.claim.raw_value,
+          item.claim.temporal,
           item.evidence_excerpt,
           record.raw_data,
         ])
@@ -47,8 +52,7 @@ const groups = computed(() => {
   return [...materials.values()]
 })
 
-async function load(retry = false) {
-  if (loading.value || lifetime.signal.aborted) return
+async function loadBatch(signal: AbortSignal, retry: boolean) {
   const batch = retry
     ? props.references
         .filter((item) => failed.value.has(item.claimId))
@@ -56,33 +60,47 @@ async function load(retry = false) {
     : props.references.slice(until.value, until.value + batchSize)
   if (!batch.length) return
   if (!retry) until.value += batch.length
+  const results = await Promise.allSettled(
+    batch.map(({ claimId, url }) => {
+      if (!hasEvidenceLink(claimId, url))
+        return Promise.reject(new Error('Invalid evidence URL'))
+      return getClaimEvidence(claimId, signal)
+    }),
+  )
+  if (lifetime.signal.aborted) return
+  const next = new Map(loaded.value)
+  const errors = new Set(failed.value)
+  for (const [index, result] of results.entries()) {
+    const { claimId } = batch[index]!
+    if (result.status === 'fulfilled') {
+      next.set(claimId, result.value)
+      errors.delete(claimId)
+    } else {
+      errors.add(claimId)
+    }
+  }
+  loaded.value = next
+  failed.value = errors
+}
+
+async function load(retry = false) {
+  if (loading.value || lifetime.signal.aborted) return
   loading.value = true
   try {
     const signal = AbortSignal.any([
       lifetime.signal,
       AbortSignal.timeout(15_000),
     ])
-    const results = await Promise.allSettled(
-      batch.map(({ claimId, url }) => {
-        if (!hasEvidenceLink(claimId, url))
-          return Promise.reject(new Error('Invalid evidence URL'))
-        return getClaimEvidence(claimId, signal)
-      }),
-    )
+    if (!until.value || retry) await loadBatch(signal, retry)
     if (lifetime.signal.aborted) return
-    const next = new Map(loaded.value)
-    const errors = new Set(failed.value)
-    for (const [index, result] of results.entries()) {
-      const { claimId } = batch[index]!
-      if (result.status === 'fulfilled') {
-        next.set(claimId, result.value)
-        errors.delete(claimId)
-      } else {
-        errors.add(claimId)
-      }
+    visibleCount.value = groups.value.length
+    while (
+      visibleCount.value === groups.value.length &&
+      until.value < props.references.length &&
+      !signal.aborted
+    ) {
+      await loadBatch(signal, false)
     }
-    loaded.value = next
-    failed.value = errors
   } finally {
     if (!lifetime.signal.aborted) loading.value = false
   }
@@ -105,7 +123,10 @@ function toggle() {
       Доказательства
     </button>
     <div v-if="open">
-      <template v-for="group in groups" :key="group[0]?.claim.id">
+      <template
+        v-for="group in groups.slice(0, visibleCount)"
+        :key="group[0]?.claim.id"
+      >
         <EvidenceView
           v-if="group[0]"
           :claim-id="group[0].claim.id"
@@ -127,13 +148,21 @@ function toggle() {
         </button>
       </div>
       <button
-        v-if="until < references.length"
+        v-if="visibleCount < groups.length"
         class="secondary-action"
         type="button"
         :disabled="loading"
         @click="load()"
       >
         Ещё доказательства
+      </button>
+      <button
+        v-else-if="!loading && until < references.length"
+        class="secondary-action"
+        type="button"
+        @click="load()"
+      >
+        Продолжить проверку материалов
       </button>
     </div>
   </div>

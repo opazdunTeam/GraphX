@@ -141,15 +141,15 @@ func TestICIJDiscoveryShowsLatestOfficerVersion(t *testing.T) {
 			with inserted as (
 				insert into source_records (id, processing_run_id, local_ref, external_id,
 				                            record_type, schema_version, raw_data, created_at)
-				select version.id, $1, version.node, version.node, 'Officer', 'icij-officer/1',
+			select version.id, $1, version.id::text, version.node, 'Officer', 'icij-officer/1',
 				       jsonb_build_object('name', 'Alex', 'sourceID', 'Test provider',
 				                          'node_id', version.node, 'countries', version.country,
 				                          'valid_until', 'Provider data is current through ' || version.year),
 				       now() - version.import_age
-				from (values ($2::uuid, '40', 'GB', '2017', interval '0 days'),
+			from (values ($2::uuid, '20', 'GB', '2017', interval '0 days'),
 				             ($3::uuid, '20', 'GB', '2018', interval '1 day'),
-				             ($4::uuid, '30', 'GB', '2018', interval '1 day'),
-				             ($5::uuid, '50', 'US', '2018', interval '2 days'))
+			             ($4::uuid, '20', 'GB', '2018', interval '1 hour'),
+			             ($5::uuid, '50', 'GB', '2018', interval '2 days'))
 					as version(id, node, country, year, import_age)
 				returning id
 			)

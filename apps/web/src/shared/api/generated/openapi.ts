@@ -116,7 +116,7 @@ export interface paths {
         get?: never;
         /**
          * Подтвердить тип записи ICIJ Officer вручную
-         * @description Повтор команды с тем же типом и обоснованием безопасен. Для персоны создаётся ручная проверка.
+         * @description Повтор команды с тем же типом и обоснованием безопасен. Для персоны открывается проверка либо автоматически используется однозначная привязка той же строки снимка.
          */
         put: operations["confirmOfficerType"];
         post?: never;
@@ -494,7 +494,7 @@ export interface components {
             pending_review_count: number;
             /**
              * Format: uuid
-             * @description Первая запись ICIJ, чей тип можно уточнить. Поле отсутствует, когда таких записей нет.
+             * @description Первая запись ICIJ, тип которой нужно уточнить при поиске исходного человека. После привязки исходного человека поле отсутствует.
              */
             pending_officer_record_id?: string;
             review_count?: number;
@@ -946,7 +946,7 @@ export interface components {
             factual_edges: components["schemas"]["FactualGraphEdge"][];
             derived_edges: components["schemas"]["DerivedGraphEdge"][];
             hypotheses: components["schemas"]["HypothesisGraphEdge"][];
-            /** @description Расследование ещё не завершилось успешно, остались задания или проверки либо выдача ограничена параметрами запроса */
+            /** @description Расследование готовится, отменено или завершилось с ошибками, есть открытые проверки, требуется уточнение типа записи ICIJ, есть незавершённые либо неуспешные задания, либо граф ограничен глубиной или размером */
             incomplete: boolean;
             unavailable_sources: string[];
         };

@@ -14,10 +14,15 @@ import (
 const graphEvidenceLimit = 3
 
 const graphStatusSQL = `
+	with ` + icijOfficerDuplicatesSQL + `
 	select version.state_version, transaction_timestamp(),
-		i.status <> 'completed'
+		i.status not in ('running', 'completed')
+		or (i.status = 'running' and not exists (
+			select 1 from source_jobs job where job.investigation_id = i.id
+		))
 		or exists (select 1 from source_jobs job where job.investigation_id = i.id
 			and job.status not in ('succeeded', 'not_found'))
+		or exists (` + pendingICIJOfficerSQL + `)
 		or exists (
 			select 1 from source_jobs job
 			join source_job_results result on result.source_job_id = job.id and result.applied

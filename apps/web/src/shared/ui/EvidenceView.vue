@@ -42,6 +42,40 @@ const csvLocation = computed(() => {
   return undefined
 })
 
+const pdfLocation = computed(() => {
+  const page = evidence.value?.evidence_locator?.page_number
+  if (typeof page === 'number') return `Страница ${page}`
+  return undefined
+})
+
+const pdfLocationDetails = computed(() => {
+  if (!pdfLocation.value) return undefined
+  const locator = evidence.value?.evidence_locator ?? {}
+  const entries = Object.entries<unknown>(locator).filter(
+    ([key, value]) =>
+      key !== 'page_number' &&
+      !(key === 'fragment' && typeof value === 'string'),
+  )
+  return entries.length ? Object.fromEntries(entries) : undefined
+})
+
+const evidenceFragments = computed(() => {
+  const values: unknown[] = [
+    evidence.value?.evidence_locator?.fragment,
+    evidence.value?.evidence_excerpt,
+  ]
+  return [
+    ...new Set(
+      values.filter(
+        (value): value is string =>
+          typeof value === 'string' &&
+          !!value.trim() &&
+          value !== evidence.value?.claim.raw_value,
+      ),
+    ),
+  ]
+})
+
 const officerDetails = computed(() => {
   const record = evidence.value?.source_record
   if (record?.source_code !== 'icij' || record.record_type !== 'Officer')
@@ -219,12 +253,25 @@ async function download(artifact = evidence.value?.artifact) {
           <div>
             <dt>Место в источнике</dt>
             <dd class="evidence-value">
-              {{ csvLocation ?? display(evidence.evidence_locator) }}
+              {{
+                csvLocation ?? pdfLocation ?? display(evidence.evidence_locator)
+              }}
+              <template v-if="pdfLocationDetails">
+                <br />{{ display(pdfLocationDetails) }}
+              </template>
             </dd>
           </div>
-          <div v-if="evidence.evidence_excerpt">
-            <dt>Фрагмент</dt>
-            <dd class="evidence-value">{{ evidence.evidence_excerpt }}</dd>
+          <div v-if="evidenceFragments.length">
+            <dt>
+              {{ evidenceFragments.length === 1 ? 'Фрагмент' : 'Фрагменты' }}
+            </dt>
+            <dd
+              v-for="fragment in evidenceFragments"
+              :key="fragment"
+              class="evidence-value"
+            >
+              {{ fragment }}
+            </dd>
           </div>
           <div v-for="{ label: title, value } in officerDetails" :key="title">
             <dt>{{ title }}</dt>
@@ -239,8 +286,8 @@ async function download(artifact = evidence.value?.artifact) {
         >
           {{ downloading ? 'Загружаем оригинал…' : 'Скачать оригинал' }}
         </button>
-        <details v-if="otherCopies.length">
-          <summary>Другие сохранённые копии ({{ otherCopies.length }})</summary>
+        <div v-if="downloadError && otherCopies.length">
+          <p>Можно скачать другую копию файла.</p>
           <ul>
             <li v-for="copy in otherCopies" :key="copy.id">
               <button
@@ -253,7 +300,7 @@ async function download(artifact = evidence.value?.artifact) {
               </button>
             </li>
           </ul>
-        </details>
+        </div>
         <details v-if="evidence.source_record.raw_data">
           <summary>Исходные поля</summary>
           <p class="evidence-value">

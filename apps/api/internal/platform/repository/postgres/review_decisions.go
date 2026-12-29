@@ -14,7 +14,6 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/opazdunTeam/GraphX/apps/api/internal/investigations"
-	"github.com/opazdunTeam/GraphX/apps/api/internal/matching"
 )
 
 const reviewDecisionIdempotencyTTL = 24 * time.Hour
@@ -35,7 +34,7 @@ func reviewDecisionIdempotencyScope(reviewID string) string {
 
 func (s *Store) applyAutomaticReviewDecision(
 	ctx context.Context,
-	reviewID, candidateID, entityID string,
+	reviewID, candidateID, entityID, ruleVersion string,
 ) error {
 	if candidateID == "" {
 		return errors.New("automatic candidate id is required")
@@ -78,7 +77,7 @@ func (s *Store) applyAutomaticReviewDecision(
 			actor_id, algorithm_version, created_at
 		) values ($1, $2, $3, $4, $5, $6, 'select_candidate', 'system', $7, $8, clock_timestamp())
 	`, decisionID, reviewID, review.CandidateSetVersion, candidateID, entityID,
-		review.LockVersion, matching.AutoLinkRuleVersion, candidateVersion+"+"+matching.AutoLinkRuleVersion); err != nil {
+		review.LockVersion, ruleVersion, candidateVersion+"+"+ruleVersion); err != nil {
 		return fmt.Errorf("append automatic review decision: %w", err)
 	}
 	root, err := ensureInvestigationMembership(ctx, tx, review, entityID)
@@ -103,7 +102,7 @@ func (s *Store) applyAutomaticReviewDecision(
 			return err
 		}
 	}
-	return nil
+	return bumpReviewProjectionVersions(ctx, tx, review, entityID)
 }
 
 func (s *Store) DecideReview(
@@ -149,82 +148,97 @@ func (s *Store) DecideReview(
 
 	ctx, cancel := context.WithTimeout(ctx, reviewDecisionTransactionTimeout)
 	defer cancel()
-	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{})
-	if err != nil {
-		return nil, fmt.Errorf("begin review decision transaction: %w", err)
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-
-	review, err := lockReviewForDecision(ctx, tx, command.ReviewID)
+	var body []byte
+	var refreshed bool
+	err = s.withinCandidateSnapshot(ctx, func(txStore *Store) error {
+		var err error
+		body, refreshed, err = txStore.decideReview(ctx, command, revert)
+		return err
+	})
 	if err != nil {
 		return nil, err
 	}
+	if refreshed {
+		return nil, investigations.ErrReviewVersionStale
+	}
+	return body, nil
+}
 
-	if _, err := tx.Exec(ctx, `
-		insert into api_idempotency_keys (
-			scope, idempotency_key, request_hash, expires_at
-		) values ($1, $2, $3, now() + ($4::bigint * interval '1 second'))
-		on conflict (scope, idempotency_key) do nothing
-	`, reviewDecisionIdempotencyScope(command.ReviewID), command.IdempotencyKey, command.RequestHash,
-		int64(reviewDecisionIdempotencyTTL/time.Second)); err != nil {
-		return nil, fmt.Errorf("claim review decision idempotency key: %w", err)
+func (s *Store) decideReview(ctx context.Context, command investigations.ReviewDecisionCommand, revert bool) ([]byte, bool, error) {
+	tx := s.db.(pgx.Tx)
+	review, err := lockReviewForDecision(ctx, tx, command.ReviewID)
+	if err != nil {
+		return nil, false, err
 	}
 
+	scope := reviewDecisionIdempotencyScope(command.ReviewID)
 	var requestHash string
 	var responseStatus *int
 	var responseBody []byte
 	var expired bool
-	if err := tx.QueryRow(ctx, `
+	err = tx.QueryRow(ctx, `
 		select request_hash, response_status, response_body, expires_at <= now()
 		from api_idempotency_keys
 		where scope = $1 and idempotency_key = $2
 		for update
-	`, reviewDecisionIdempotencyScope(command.ReviewID), command.IdempotencyKey).Scan(
-		&requestHash, &responseStatus, &responseBody, &expired,
-	); err != nil {
-		return nil, fmt.Errorf("lock review decision idempotency key: %w", err)
+	`, scope, command.IdempotencyKey).Scan(&requestHash, &responseStatus, &responseBody, &expired)
+	keyMissing := errors.Is(err, pgx.ErrNoRows)
+	if err != nil && !keyMissing {
+		return nil, false, fmt.Errorf("lock review decision idempotency key: %w", err)
 	}
-	if expired {
-		if _, err := tx.Exec(ctx, `
-			delete from api_idempotency_keys
-			where scope = $1 and idempotency_key = $2 and expires_at <= now()
-		`, reviewDecisionIdempotencyScope(command.ReviewID), command.IdempotencyKey); err != nil {
-			return nil, fmt.Errorf("remove expired review decision key: %w", err)
+	if !keyMissing && !expired {
+		if requestHash != command.RequestHash {
+			return nil, false, investigations.ErrIdempotencyConflict
 		}
-		if _, err := tx.Exec(ctx, `
-			insert into api_idempotency_keys (
-				scope, idempotency_key, request_hash, expires_at
-			) values ($1, $2, $3, now() + ($4::bigint * interval '1 second'))
-		`, reviewDecisionIdempotencyScope(command.ReviewID), command.IdempotencyKey, command.RequestHash,
-			int64(reviewDecisionIdempotencyTTL/time.Second)); err != nil {
-			return nil, fmt.Errorf("renew review decision idempotency key: %w", err)
+		if responseStatus != nil {
+			return responseBody, false, nil
 		}
-		responseStatus, responseBody = nil, nil
-	} else if requestHash != command.RequestHash {
-		return nil, investigations.ErrIdempotencyConflict
-	} else if responseStatus != nil {
-		if err := tx.Commit(ctx); err != nil {
-			return nil, fmt.Errorf("commit replayed review decision: %w", err)
+		if responseBody != nil {
+			return nil, false, investigations.ErrIdempotencyProgress
 		}
-		return responseBody, nil
-	} else if responseBody != nil {
-		return nil, investigations.ErrIdempotencyProgress
 	}
 
 	if review.LockVersion != command.ExpectedVersion {
-		return nil, investigations.ErrReviewVersionStale
+		return nil, false, investigations.ErrReviewVersionStale
 	}
 	if revert && review.Status != "decided" {
-		return nil, investigations.ErrReviewNotDecided
+		return nil, false, investigations.ErrReviewNotDecided
 	}
 	if !revert && review.Status != "open" {
-		return nil, investigations.ErrReviewAlreadyDecided
+		return nil, false, investigations.ErrReviewAlreadyDecided
 	}
 	if !revert && review.InvestigationStatus != "running" {
-		return nil, investigations.ErrInvestigationClosed
+		return nil, false, investigations.ErrInvestigationClosed
 	}
 	if !revert && !review.SourceActive {
-		return nil, investigations.ErrReviewSourceInactive
+		return nil, false, investigations.ErrReviewSourceInactive
+	}
+
+	if !revert {
+		refreshed, err := s.refreshEvidenceCandidates(ctx, command.ReviewID, review)
+		if err != nil {
+			return nil, false, err
+		}
+		if refreshed {
+			// The request made no decision. Only the refreshed candidate set is committed.
+			return nil, true, nil
+		}
+	}
+
+	if expired {
+		if _, err := tx.Exec(ctx, `
+			delete from api_idempotency_keys where scope = $1 and idempotency_key = $2 and expires_at <= now()
+		`, scope, command.IdempotencyKey); err != nil {
+			return nil, false, fmt.Errorf("remove expired review decision key: %w", err)
+		}
+	}
+	if keyMissing || expired {
+		if _, err := tx.Exec(ctx, `
+			insert into api_idempotency_keys (scope, idempotency_key, request_hash, expires_at)
+			values ($1, $2, $3, now() + ($4::bigint * interval '1 second'))
+		`, scope, command.IdempotencyKey, command.RequestHash, int64(reviewDecisionIdempotencyTTL/time.Second)); err != nil {
+			return nil, false, fmt.Errorf("claim review decision idempotency key: %w", err)
+		}
 	}
 
 	var headID, previousEntityID *string
@@ -237,70 +251,86 @@ func (s *Store) DecideReview(
 			order by expected_lock_version desc limit 1
 		) decision on true
 	`, command.ReviewID).Scan(&headID, &previousEntityID); err != nil {
-		return nil, fmt.Errorf("read current review decision: %w", err)
+		return nil, false, fmt.Errorf("read current review decision: %w", err)
 	}
 
 	var body []byte
 	if revert {
-		if err := appendReviewRevert(ctx, tx, command, review, headID, previousEntityID); err != nil {
-			return nil, err
+		if headID == nil || previousEntityID == nil {
+			return nil, false, errors.New("decided review has no resolution decision")
+		}
+		if err := appendReviewRevert(ctx, tx, command.ReviewID, review, *headID, *previousEntityID, "user", *command.Reason); err != nil {
+			return nil, false, err
+		}
+		if err := s.reconcileEvidenceCopiesAfterRevert(ctx, review, *headID, *previousEntityID); err != nil {
+			return nil, false, err
+		}
+		if _, err := s.refreshEvidenceCandidates(ctx, command.ReviewID, review); err != nil {
+			return nil, false, err
 		}
 		body, err = queryReviewJSON(ctx, tx, reviewDetailSQL, command.ReviewID, nameBlankCharacters)
 	} else {
 		body, err = s.applyManualReviewDecision(ctx, tx, command, review, headID)
 	}
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if _, err := tx.Exec(ctx, `
 		update api_idempotency_keys
 		set response_status = 200, response_body = $3::jsonb
 		where scope = $1 and idempotency_key = $2
-	`, reviewDecisionIdempotencyScope(command.ReviewID), command.IdempotencyKey, string(body)); err != nil {
-		return nil, fmt.Errorf("store review decision replay response: %w", err)
+	`, scope, command.IdempotencyKey, string(body)); err != nil {
+		return nil, false, fmt.Errorf("store review decision replay response: %w", err)
 	}
-	if err := tx.Commit(ctx); err != nil {
-		return nil, fmt.Errorf("commit review decision transaction: %w", err)
-	}
-	return body, nil
+	return body, false, nil
 }
 
 func appendReviewRevert(
 	ctx context.Context,
 	tx pgx.Tx,
-	command investigations.ReviewDecisionCommand,
+	reviewID string,
 	review reviewDecisionContext,
-	headID, entityID *string,
+	headID, entityID, actor, reason string,
 ) error {
-	if headID == nil || entityID == nil {
-		return errors.New("decided review has no resolution decision")
-	}
 	if _, err := tx.Exec(ctx, `
 		insert into match_decisions (
 			id, match_review_id, candidate_set_version, supersedes_decision_id,
 			expected_lock_version, decision, actor_type, reason, created_at
-		) values ($1, $2, $3, $4, $5, 'revert', 'user', $6, clock_timestamp())
-	`, uuid.NewString(), command.ReviewID, review.CandidateSetVersion, *headID,
-		command.ExpectedVersion, command.Reason); err != nil {
+		) values ($1, $2, $3, $4, $5, 'revert', $6, $7, clock_timestamp())
+	`, uuid.NewString(), reviewID, review.CandidateSetVersion, headID,
+		review.LockVersion, actor, reason); err != nil {
 		return fmt.Errorf("append review revert: %w", err)
 	}
-	if err := refreshPersonDisplayName(ctx, tx, *entityID); err != nil {
+	if err := refreshPersonDisplayName(ctx, tx, entityID); err != nil {
 		return err
 	}
-	return bumpReviewProjectionVersions(ctx, tx, review.InvestigationID, *entityID)
+	return bumpReviewProjectionVersions(ctx, tx, review, entityID)
 }
 
-func bumpReviewProjectionVersions(ctx context.Context, tx pgx.Tx, investigationID, entityID string) error {
+func bumpReviewProjectionVersions(ctx context.Context, tx pgx.Tx, review reviewDecisionContext, entityID string) error {
+	// An event can change when its object is mapped, even in a timeline that only contains the subject.
 	if _, err := tx.Exec(ctx, `
-		update entities set resolution_revision = resolution_revision + 1 where id = $1
-	`, entityID); err != nil {
+		with affected as (
+			select entity.id from entities entity
+			where entity.id in (
+				select $1::uuid
+				union
+				select link.entity_id from claims claim
+				join active_resolution_mappings link on link.source_record_id = claim.subject_source_record_id
+				where claim.object_source_record_id = $2 and claim.kind = 'event'
+			)
+			order by entity.id for no key update
+		)
+		update entities entity set resolution_revision = entity.resolution_revision + 1
+		from affected where entity.id = affected.id
+	`, entityID, review.SourceRecordID); err != nil {
 		return fmt.Errorf("advance shared entity projection version: %w", err)
 	}
 	if _, err := tx.Exec(ctx, `
 		update investigations
 		set state_version = state_version + 1, updated_at = greatest(updated_at, clock_timestamp())
 		where id = $1
-	`, investigationID); err != nil {
+	`, review.InvestigationID); err != nil {
 		return fmt.Errorf("advance investigation version after review change: %w", err)
 	}
 	return nil
@@ -332,6 +362,23 @@ func (s *Store) applyManualReviewDecision(
 			return nil, fmt.Errorf("read selected review candidate: %w", err)
 		}
 	} else {
+		if review.SourceCode == investigations.KASESourceCode || review.SourceCode == "icij" {
+			var hasConfirmedCandidate bool
+			if err := tx.QueryRow(ctx, `
+				select exists (
+					select 1 from match_candidates
+					where match_review_id = $1 and candidate_set_version = $2
+						and (features @> '[{"name":"repeated_kase_person"}]'::jsonb
+							or features @> '[{"name":"repeated_icij_officer"}]'::jsonb
+							or features @> '[{"name":"repeated_kase_issuer"}]'::jsonb)
+				)
+			`, command.ReviewID, review.CandidateSetVersion).Scan(&hasConfirmedCandidate); err != nil {
+				return nil, fmt.Errorf("check whether the source evidence is already linked: %w", err)
+			}
+			if hasConfirmedCandidate {
+				return nil, investigations.ErrDecisionInvalid
+			}
+		}
 		entityID = uuid.NewString()
 		algorithmVersion = review.AlgorithmVersion
 		displayName := review.DisplayName
@@ -394,10 +441,8 @@ func (s *Store) applyManualReviewDecision(
 			return nil, err
 		}
 	}
-	if headID != nil {
-		if err := bumpReviewProjectionVersions(ctx, tx, review.InvestigationID, entityID); err != nil {
-			return nil, err
-		}
+	if err := bumpReviewProjectionVersions(ctx, tx, review, entityID); err != nil {
+		return nil, err
 	}
 	return buildReviewDecisionResponse(ctx, tx, command.ReviewID, entityID, enrichmentScheduled)
 }

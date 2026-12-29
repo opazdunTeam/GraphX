@@ -215,9 +215,7 @@ watch(graph, (snapshot) => {
         class="panel graph-notice"
         role="status"
       >
-        <p v-if="graph.incomplete">
-          Часть карточек и связей может отсутствовать.
-        </p>
+        <p v-if="graph.incomplete">Граф показан частично.</p>
         <p v-if="graph.unavailable_sources.length">
           Недоступные источники: {{ graph.unavailable_sources.join(', ') }}
         </p>

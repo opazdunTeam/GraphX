@@ -216,12 +216,12 @@ describe('review flow', () => {
     await flushPromises()
   }
 
-  it('reopens a decided review and keeps its history and source evidence visible', async () => {
+  it('reopens a decided review with refreshed candidates and keeps its history and evidence visible', async () => {
     const saved: ReviewDecisionResult = await decisionResult(candidateId).json()
     const reason = 'Запись относится к другому человеку'
     const reopened: MatchReview = {
       ...detail,
-      lock_version: 9,
+      lock_version: 10,
       decision_history: [
         {
           id: recordId,
@@ -296,6 +296,23 @@ describe('review flow', () => {
     expect(wrapper.find('.revert-form').exists()).toBe(false)
     await wrapper.get('button.secondary-action').trigger('click')
     expect(wrapper.get<HTMLTextAreaElement>('textarea').element.value).toBe('')
+  })
+
+  it('keeps the revert error title when the refreshed review is already open', async () => {
+    const saved: ReviewDecisionResult = await decisionResult(candidateId).json()
+    request
+      .mockResolvedValueOnce(Response.json(saved.review))
+      .mockResolvedValueOnce(problem('STALE_REVIEW_VERSION'))
+      .mockResolvedValueOnce(Response.json({ ...detail, lock_version: 9 }))
+    await open(detailPath)
+    await wrapper.get('button.secondary-action').trigger('click')
+    await wrapper.get('textarea').setValue('Старое решение')
+    await wrapper.get('.revert-form').trigger('submit')
+    await flushPromises()
+    expect(wrapper.get('[role="alert"]').text()).toContain(
+      'Не удалось отменить решение',
+    )
+    expect(wrapper.find('.decision-result').exists()).toBe(false)
   })
 
   it('keeps archive evidence visible without offering a new match', async () => {
@@ -698,8 +715,8 @@ describe('review flow', () => {
     expect(wrapper.text()).not.toContain('GB00012')
     const groups = wrapper.findAll('.review-section')
     expect(groups.map((group) => group.get('h2').text())).toEqual([
-      'Нерешённые проверки',
-      'Решённые проверки',
+      'Ожидают решения',
+      'Решение принято',
     ])
     const openReviews = wrapper.get('[aria-labelledby="reviews-open"]')
     const decidedReviews = wrapper.get('[aria-labelledby="reviews-decided"]')
@@ -742,10 +759,15 @@ describe('review flow', () => {
       'Совпадение имени',
       'Разные даты рождения',
       'Требует ручной проверки',
-      '0.79',
-      'не вероятность совпадения',
+      'Сравнение после нормализации',
     ]) {
       expect(wrapper.text()).toContain(value)
+    }
+    const candidates = wrapper.findAll('.candidate')
+    expect(candidates).toHaveLength(2)
+    for (const candidate of candidates) {
+      expect(candidate.findAll('.matching-signals li')).toHaveLength(1)
+      expect(candidate.text()).not.toContain('0.79')
     }
     expect(wrapper.find('.review-attributes button').text()).toBe(
       'Доказательство',
@@ -762,6 +784,107 @@ describe('review flow', () => {
     expect(
       request.mock.calls.every(([, options]) => options?.method !== 'POST'),
     ).toBe(true)
+  })
+
+  it.each([
+    [claimId, 3, 'Доказательство и основание выбора типа'],
+    ['60000000-0000-4000-8000-000000000038', 4, 'Основание выбора типа'],
+  ])(
+    'shows the ICIJ type basis once for claim %s',
+    async (basisId, count, label) => {
+      request.mockResolvedValueOnce(
+        Response.json({
+          ...detail,
+          source_record: {
+            ...detail.source_record,
+            source_code: 'icij',
+            record_type: 'Officer',
+            confirmed_officer_type: 'person',
+            officer_type_basis_claim_id: basisId,
+          },
+        }),
+      )
+      await open(detailPath)
+      const buttons = wrapper
+        .get('section[aria-labelledby="record-title"]')
+        .findAll('button')
+      expect(buttons).toHaveLength(count)
+      expect(buttons.filter((button) => button.text() === label)).toHaveLength(
+        1,
+      )
+    },
+  )
+
+  it('shows the source name once and keeps its evidence and ticker', async () => {
+    const name = 'АО «Казатомпром»'
+    request.mockResolvedValueOnce(
+      Response.json({
+        ...detail,
+        source_record: {
+          ...detail.source_record,
+          source_code: 'kase',
+          record_type: 'organization',
+          external_id: 'KZAP',
+          display_name: name,
+          attributes: [
+            {
+              predicate: 'name',
+              display_value: name,
+              value: name,
+              claim_id: claimId,
+              evidence_url: `/api/v1/claims/${claimId}/evidence`,
+            },
+          ],
+        },
+        candidates: [
+          {
+            ...detail.candidates[0]!,
+            entity: { ...detail.candidates[0]!.entity, type: 'organization' },
+          },
+        ],
+      }),
+    )
+    await open(detailPath)
+    const source = wrapper.get('section[aria-labelledby="record-title"]')
+    expect(source.text().split(name)).toHaveLength(2)
+    expect(source.text()).toMatch(/KASE\s+· тикер «KZAP»/)
+    expect(source.get('.review-attributes button').text()).toBe(
+      'Доказательство',
+    )
+    expect(wrapper.get('.new-card-choice').text()).toContain(
+      'Уже есть карточка с таким именем.',
+    )
+  })
+
+  it('offers the existing cards for repeated KASE evidence without creating another', async () => {
+    const candidate = detail.candidates[0]!
+    const feature = {
+      code: 'repeated_kase_person',
+      label: 'Тот же фрагмент документа KASE',
+      strength: 'strong',
+      outcome: 'match',
+      explanation: 'repeated_kase_person',
+    }
+    request.mockResolvedValueOnce(
+      Response.json({
+        ...detail,
+        source_record: { ...detail.source_record, source_code: 'kase' },
+        candidates: [
+          { ...candidate, features: [feature] },
+          {
+            ...candidate,
+            id: recordId,
+            entity: { ...candidate.entity, id: recordId },
+            features: [feature],
+          },
+        ],
+      }),
+    )
+    await open(detailPath)
+    expect(wrapper.find('input[value="none_of_above"]').exists()).toBe(false)
+    const links = wrapper.findAll('.candidate-card-link')
+    expect(links).toHaveLength(2)
+    expect(links[0]?.attributes('href')).not.toBe(links[1]?.attributes('href'))
   })
 
   it('returns to the overview without revealing the record that opened the review', async () => {
@@ -895,7 +1018,9 @@ describe('review flow', () => {
     await wrapper.get('input[value="none_of_above"]').setValue()
     await wrapper.get('form').trigger('submit')
     await flushPromises()
-    expect(wrapper.text()).toContain('Выбран кандидат «Возможный кандидат»')
+    expect(wrapper.text()).toContain(
+      'Запись связана с карточкой «Возможный кандидат».',
+    )
     expect(wrapper.get('.decision-result a').text()).toBe('Открыть карточку')
     expect(wrapper.find('button[type="submit"]').exists()).toBe(false)
   })
@@ -1000,7 +1125,7 @@ describe('review flow', () => {
     await open(listPath)
     expect(wrapper.get('nav [aria-disabled=true]').text()).toBe('Карточка')
     expect(wrapper.find('nav a[href*="open=card"]').exists()).toBe(false)
-    expect(wrapper.text()).toContain('Нерешённых проверок нет.')
-    expect(wrapper.text()).toContain('Решённых проверок нет.')
+    expect(wrapper.text()).toContain('Нет проверок, ожидающих решения.')
+    expect(wrapper.text()).toContain('Пока нет принятых решений.')
   })
 })

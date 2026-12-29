@@ -155,6 +155,9 @@ const reviewDetailSQL = `
 									when feature.value->>'name' = 'exact_registration_date' then 'Совпадение даты регистрации'
 									when feature.value->>'name' = 'trigram_name_similarity' then 'Похожее имя'
 									when feature.value->>'name' = 'weak_name_variant_similarity' then 'Похожий вариант имени'
+									when feature.value->>'name' = 'repeated_kase_issuer' then 'Ранее подтверждённая запись KASE'
+									when feature.value->>'name' = 'repeated_kase_person' then 'Тот же фрагмент документа KASE'
+									when feature.value->>'name' = 'repeated_icij_officer' then 'Та же строка снимка ICIJ'
 									else feature.value->>'name'
 								end,
 								'strength', coalesce(feature.value->>'strength', 'weak'),

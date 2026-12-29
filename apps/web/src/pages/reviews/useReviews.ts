@@ -90,7 +90,9 @@ export function useReviewDetail(id: Readonly<Ref<string>>) {
   const investigationClosed = ref(false)
   const selection = ref<string>()
   const loadError = shallowRef<ReturnType<typeof requestError>>()
-  const submitError = shallowRef<ReturnType<typeof requestError>>()
+  const submitError = shallowRef<
+    ReturnType<typeof requestError> & { title: string }
+  >()
   let load = () => {}
   let submit: (
     reason?: string,
@@ -193,6 +195,9 @@ export function useReviewDetail(id: Readonly<Ref<string>>) {
           return result
         } catch (cause) {
           if (lifetime.signal.aborted) return
+          const title = reverting
+            ? 'Не удалось отменить решение'
+            : 'Не удалось сохранить решение'
           if (
             cause instanceof ApiError &&
             ((cause.status === 409 &&
@@ -203,6 +208,7 @@ export function useReviewDetail(id: Readonly<Ref<string>>) {
             investigationClosed.value =
               cause.code === 'INVESTIGATION_NOT_RUNNING'
             submitError.value = {
+              title,
               description: investigationClosed.value
                 ? 'Расследование завершилось. Принять решение больше нельзя.'
                 : cause.code === 'INVALID_DECISION'
@@ -214,12 +220,15 @@ export function useReviewDetail(id: Readonly<Ref<string>>) {
             needsReload.value = true
             await load()
           } else {
-            submitError.value = requestError(
-              cause,
-              reverting
-                ? 'Не удалось подтвердить отмену. Повторите отправку, чтобы уточнить результат.'
-                : 'Не удалось подтвердить сохранение решения. Повторите отправку, чтобы уточнить результат.',
-            )
+            submitError.value = {
+              title,
+              ...requestError(
+                cause,
+                reverting
+                  ? 'Не удалось подтвердить отмену. Повторите отправку, чтобы уточнить результат.'
+                  : 'Не удалось подтвердить сохранение решения. Повторите отправку, чтобы уточнить результат.',
+              ),
+            }
           }
         } finally {
           if (!lifetime.signal.aborted) submitting.value = false

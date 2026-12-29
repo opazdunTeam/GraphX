@@ -382,11 +382,17 @@ class Stack:
             body = json.dumps(data).encode()
             headers = {"Content-Type": "application/json", "Idempotency-Key": str(uuid4())}
         assert path.startswith("/api/v1/"), path
-        with HTTP.open(
-            Request(self.api + path, body, headers, method=method), timeout=15
-        ) as response:
-            assert response.status == expected_status, response.status
-            return response.headers, response.read()
+        try:
+            with HTTP.open(
+                Request(self.api + path, body, headers, method=method), timeout=15
+            ) as response:
+                assert response.status == expected_status, response.status
+                return response.headers, response.read()
+        except HTTPError as error:
+            if error.code != expected_status:
+                raise
+            with error:
+                return error.headers, error.read()
 
     def create(
         self, sources: list[str], case: str = "success", *, name: str = "Ada Fixture"
@@ -720,6 +726,7 @@ async def check_slice(
         assert status["progress"]["active_jobs"] == 0
         assert status["progress"]["terminal_jobs"] == status["progress"]["known_jobs"] == 2
         await asyncio.to_thread(stack.browser, browser, "partial", investigation)
+        stack.sql(f"update sources set enabled = false where code = '{FAILED_SOURCE}';")
 
         print("late result after cancellation", flush=True)
         stack.stop_process(stack.processes["consumer"])
@@ -886,6 +893,27 @@ async def check_kase(
     stack.committed(result, applied=True, status="succeeded")
     _, resolution = stack.http(f"/api/v1/reviews/{UUID(review['id'])}")
     assert json_object(resolution)["decision"]["entity_id"] == entity_id
+    _, decided = stack.http(f"/api/v1/investigations/{investigation}/reviews?status=decided")
+    issuer_reviews = [
+        item
+        for item in json_object(decided)["items"]
+        if item["source_record"]["external_id"] == "KZAP" and item["id"] != review["id"]
+    ]
+    assert len(issuer_reviews) == 1
+    _, repeated_issuer = stack.http(f"/api/v1/reviews/{UUID(issuer_reviews[0]['id'])}")
+    issuer_review = json_object(repeated_issuer)
+    assert issuer_review["decision"]["entity_id"] == entity_id
+    issuer_decision = UUID(issuer_review["decision"]["id"])
+    assert (
+        stack.sql(
+            f"select actor_type, actor_id from match_decisions where id = '{issuer_decision}'"
+        )
+        == "system|graphx-kase-issuer-reuse/1"
+    )
+    assert len(issuer_review["candidates"]) == 1
+    _, pending = stack.http(f"/api/v1/investigations/{investigation}/reviews?status=open")
+    pending_records = [item["source_record"] for item in json_object(pending)["items"]]
+    assert pending_records and all(record["record_type"] == "person" for record in pending_records)
     result_artifacts = {item["local_ref"]: item for item in result["payload"]["artifacts"]}
 
     rows = json.loads(
@@ -990,6 +1018,82 @@ async def check_kase(
             "application/pdf",
         )
     assert not expected
+
+    chair_name = "Alice Example" if synthetic else "Mazhit Sharipov"
+    (chair,) = [
+        item
+        for item in json_object(pending)["items"]
+        if item["source_record"]["display_name"] == chair_name
+    ]
+    chair_review_id = UUID(chair["id"])
+    _, chair_review = stack.http(f"/api/v1/reviews/{chair_review_id}")
+    _, decision = stack.http(
+        f"/api/v1/reviews/{chair_review_id}/decision",
+        data={
+            "decision": "none_of_above",
+            "candidate_id": None,
+            "expected_version": json_object(chair_review)["lock_version"],
+            "reason": None,
+        },
+    )
+    chair_entity_id = json_object(decision)["resolved_entity_id"]
+
+    _, created = stack.http(
+        "/api/v1/investigations",
+        data={"subject": {"type": "organization", "name": "KZAP"}, "limits": {"sources": ["kase"]}},
+        expected_status=202,
+    )
+    repeated = str(UUID(json_object(created)["id"]))
+    _, discovery = await receive(commands)
+    _, result = await receive(results)
+    check_lineage(discovery, result, repeated)
+    stack.committed(result, applied=True, status="succeeded")
+    issuer = stack.review(repeated)
+    (candidate,) = [
+        candidate for candidate in issuer["candidates"] if candidate["entity"]["id"] == entity_id
+    ]
+    stack.http(
+        f"/api/v1/reviews/{UUID(issuer['id'])}/decision",
+        data={
+            "decision": "select_candidate",
+            "candidate_id": candidate["id"],
+            "expected_version": issuer["lock_version"],
+            "reason": None,
+        },
+    )
+    _, enrichment = await receive(commands)
+    _, result = await receive(results)
+    check_lineage(enrichment, result, repeated)
+    stack.committed(result, applied=True, status="succeeded")
+    _, decided = stack.http(f"/api/v1/investigations/{repeated}/reviews?status=decided")
+    (chair,) = [
+        item
+        for item in json_object(decided)["items"]
+        if item["source_record"]["display_name"] == chair_name
+    ]
+    _, repeated_chair = stack.http(f"/api/v1/reviews/{UUID(chair['id'])}")
+    chair_review = json_object(repeated_chair)
+    assert chair_review["decision"]["entity_id"] == chair_entity_id
+    (chair_candidate,) = chair_review["candidates"]
+    assert chair_candidate["features"][0]["code"] == "repeated_kase_person"
+
+    for basis, derived in (
+        (json_object(resolution), issuer_review),
+        (json_object(decision)["review"], chair_review),
+    ):
+        stack.http(
+            f"/api/v1/reviews/{UUID(basis['id'])}/decision/revert",
+            data={"expected_version": basis["lock_version"], "reason": "Fixture correction"},
+        )
+        _, response = stack.http(f"/api/v1/reviews/{UUID(derived['id'])}")
+        reopened = json_object(response)
+        assert reopened["status"] == "open" and reopened["decision"] is None
+        assert reopened["decision_history"][-1]["decision"] == "revert"
+        assert not any(
+            feature["code"] in {"repeated_kase_issuer", "repeated_kase_person"}
+            for candidate in reopened["candidates"]
+            for feature in candidate["features"]
+        )
 
 
 async def check_icij(
@@ -1122,6 +1226,41 @@ async def check_icij(
     status = stack.status(investigation)
     assert status["pending_review_count"] == 0
     assert status["root_entity_id"] == review["decision"]["entity_id"]
+    entity_id = status["root_entity_id"]
+
+    repeated = stack.create(["icij"], name="Ada Fixture")
+    _, repeat_command = await receive(commands)
+    _, repeat_result = await receive(results)
+    check_lineage(repeat_command, repeat_result, repeated)
+    stack.committed(repeat_result, applied=True, status="succeeded")
+    _, graph = stack.http(f"/api/v1/investigations/{repeated}/graph")
+    assert json_object(graph)["incomplete"] is True
+    _, records = stack.http(f"/api/v1/investigations/{repeated}/records?source_code=icij")
+    assert {row["external_id_preview"] for row in json_object(records)["items"]} == {
+        "99000005",
+        "99000006",
+    }
+    (repeated_person,) = [
+        row for row in json_object(records)["items"] if row["external_id_preview"] == "99000005"
+    ]
+    stack.http(
+        f"/api/v1/investigations/{repeated}/records/{UUID(repeated_person['id'])}/officer-type",
+        data={"entity_type": "person", "basis_url": "https://example.test/biography"},
+        method="PUT",
+        expected_status=204,
+    )
+    repeated_review = stack.review(repeated)
+    assert repeated_review["status"] == "decided"
+    assert repeated_review["decision"]["entity_id"] == entity_id
+    (repeated_candidate,) = repeated_review["candidates"]
+    assert repeated_candidate["features"][0]["code"] == "repeated_icij_officer"
+    repeated_status = stack.status(repeated)
+    assert repeated_status["root_entity_id"] == entity_id
+    assert repeated_status["requires_action"] is False
+    _, graph = stack.http(f"/api/v1/investigations/{repeated}/graph")
+    assert json_object(graph)["incomplete"] is False
+    _, timeline = stack.http(f"/api/v1/investigations/{repeated}/timeline")
+    assert json_object(timeline)["items"] == []
 
     investigation = stack.create(["icij"], name="Graphx-fixture Absent")
     _, command = await receive(commands)

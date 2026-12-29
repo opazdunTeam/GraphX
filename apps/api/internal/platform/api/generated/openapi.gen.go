@@ -943,7 +943,7 @@ type InvestigationGraph struct {
 	GeneratedAt  time.Time             `json:"generated_at"`
 	Hypotheses   []HypothesisGraphEdge `json:"hypotheses"`
 
-	// Incomplete Расследование ещё не завершилось успешно, остались задания или проверки либо выдача ограничена параметрами запроса
+	// Incomplete Расследование готовится, отменено или завершилось с ошибками, есть открытые проверки, требуется уточнение типа записи ICIJ, есть незавершённые либо неуспешные задания, либо граф ограничен глубиной или размером
 	Incomplete         bool               `json:"incomplete"`
 	InvestigationId    openapi_types.UUID `json:"investigation_id"`
 	Nodes              []GraphNode        `json:"nodes"`
@@ -1013,7 +1013,7 @@ type InvestigationStatus struct {
 		SucceededJobs int `json:"succeeded_jobs"`
 	} `json:"partial_result"`
 
-	// PendingOfficerRecordId Первая запись ICIJ, чей тип можно уточнить. Поле отсутствует, когда таких записей нет.
+	// PendingOfficerRecordId Первая запись ICIJ, тип которой нужно уточнить при поиске исходного человека. После привязки исходного человека поле отсутствует.
 	PendingOfficerRecordId *openapi_types.UUID `json:"pending_officer_record_id,omitempty"`
 
 	// PendingReviewCount Число открытых проверок действующих записей активного расследования

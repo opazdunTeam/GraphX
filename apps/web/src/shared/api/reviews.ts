@@ -234,7 +234,8 @@ export async function revertReviewDecision(
     !isReadableReview(result, review.id) ||
     result.investigation_id !== review.investigation_id ||
     result.status !== 'open' ||
-    result.lock_version !== json.expected_version + 1 ||
+    (result.lock_version !== json.expected_version + 1 &&
+      result.lock_version !== json.expected_version + 2) ||
     result.decision !== null ||
     entry?.decision !== 'revert' ||
     entry.supersedes_decision_id !== review.decision?.id ||

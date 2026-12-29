@@ -86,6 +86,16 @@ const reviewTitle = computed(() => {
       ? 'Это та же организация?'
       : 'Проверка совпадения'
 })
+const officerTypeBasisClaimId = computed(() => {
+  const record = review.value?.source_record
+  const claimId = record?.officer_type_basis_claim_id
+  return record?.confirmed_officer_type && isUuid(claimId) ? claimId : undefined
+})
+const basisIsAttribute = computed(() =>
+  review.value?.source_record.attributes.some(
+    ({ claim_id }) => claim_id === officerTypeBasisClaimId.value,
+  ),
+)
 const externalBasis = computed(() => {
   const href = review.value?.source_record.officer_type_basis_url
   if (!href) return undefined
@@ -111,12 +121,78 @@ function canSelectType(type: string) {
 
 type ReviewAttribute = MatchReview['source_record']['attributes'][number]
 
+const recordNameFallback = computed(() => {
+  const record = review.value?.source_record
+  const name = record?.display_name?.trim()
+  if (
+    !name ||
+    record?.attributes.some(
+      (attribute) =>
+        attribute.predicate === 'name' &&
+        attributeValue(attribute).trim() === name,
+    )
+  )
+    return undefined
+  return name
+})
+
+const sourceLabel = computed(() => {
+  const record = review.value?.source_record
+  if (record?.source_code === 'icij') return 'ICIJ Offshore Leaks'
+  if (record?.source_code === 'kase') return 'KASE'
+  return record?.source_code
+})
+
+const sourceReference = computed(() => {
+  const record = review.value?.source_record
+  if (!record?.external_id) return undefined
+  return record.source_code === 'kase' && record.record_type === 'organization'
+    ? `тикер «${record.external_id}»`
+    : `запись ${record.external_id}`
+})
+
+const hasExactNameCandidate = computed(() =>
+  review.value?.candidates.some(
+    (candidate) =>
+      canSelectType(candidate.entity.type) &&
+      candidate.features.some(
+        (feature) =>
+          feature.code === 'exact_name' && feature.outcome === 'match',
+      ),
+  ),
+)
+const hasConfirmedEvidenceCandidate = computed(() =>
+  review.value?.candidates.some((candidate) =>
+    candidate.features.some(
+      ({ code, outcome }) =>
+        (code === 'repeated_kase_person' ||
+          code === 'repeated_icij_officer' ||
+          code === 'repeated_kase_issuer') &&
+        outcome === 'match',
+    ),
+  ),
+)
+const candidateNameCounts = computed(() => {
+  const counts = new Map<string, number>()
+  for (const { entity } of review.value?.candidates ?? []) {
+    counts.set(entity.display_name, (counts.get(entity.display_name) ?? 0) + 1)
+  }
+  return counts
+})
+function isSharedName(name: string) {
+  return (candidateNameCounts.value.get(name) ?? 0) > 1
+}
+
 function attributeLabel({ predicate, identifier_type }: ReviewAttribute) {
   if (identifier_type) return `Идентификатор (${identifier_type})`
-  if (predicate === 'name') return 'Имя'
+  if (predicate === 'name')
+    return review.value?.source_record.record_type === 'organization'
+      ? 'Название'
+      : 'Имя'
   if (predicate === 'jurisdiction') return 'Юрисдикция'
   if (predicate === 'date_of_birth') return 'Дата рождения'
   if (predicate === 'registration_date') return 'Дата регистрации'
+  if (predicate === 'expected_organization_role') return 'Ожидаемая должность'
   return predicate
 }
 
@@ -173,9 +249,6 @@ async function undo() {
       <h1 id="page-title">
         {{ reviewTitle }}
       </h1>
-      <p v-if="review?.source_record.display_name">
-        {{ review.source_record.display_name }}
-      </p>
       <template v-if="review" #action>
         <RouterLink
           class="secondary-action"
@@ -205,11 +278,7 @@ async function undo() {
     />
     <ErrorState
       v-if="submitError"
-      :title="
-        review?.status === 'decided'
-          ? 'Не удалось отменить решение'
-          : 'Не удалось сохранить решение'
-      "
+      :title="submitError.title"
       :description="submitError.description"
       :request-id="submitError.requestId"
     />
@@ -225,7 +294,9 @@ async function undo() {
             {{
               review.decision.decision === 'none_of_above'
                 ? 'Создана новая карточка.'
-                : 'Запись связана с выбранной карточкой.'
+                : selectedName
+                  ? `Запись связана с карточкой «${selectedName}».`
+                  : 'Запись связана с выбранной карточкой.'
             }}
           </p>
         </div>
@@ -307,24 +378,21 @@ async function undo() {
       <section class="panel" aria-labelledby="record-title">
         <h2 id="record-title">Исходная запись</h2>
         <dl class="status-details">
-          <div>
-            <dt>Имя записи</dt>
-            <dd>{{ review.source_record.display_name ?? 'Нет данных' }}</dd>
+          <div v-if="recordNameFallback">
+            <dt>
+              {{
+                review.source_record.record_type === 'organization'
+                  ? 'Название'
+                  : 'Имя'
+              }}
+            </dt>
+            <dd class="attribute-value">{{ recordNameFallback }}</dd>
           </div>
           <div>
             <dt>Источник</dt>
             <dd class="technical-value">
-              {{
-                review.source_record.source_code === 'icij'
-                  ? 'ICIJ Offshore Leaks'
-                  : review.source_record.source_code
-              }}
-            </dd>
-          </div>
-          <div>
-            <dt>Идентификатор записи в источнике</dt>
-            <dd class="technical-value">
-              {{ review.source_record.external_id ?? 'Нет данных' }}
+              {{ sourceLabel }}
+              <span v-if="sourceReference"> · {{ sourceReference }} </span>
             </dd>
           </div>
           <div v-if="review.source_record.confirmed_officer_type">
@@ -334,10 +402,14 @@ async function undo() {
                 {{ review.source_record.officer_type_reason }}
               </p>
               <EvidenceView
-                v-if="isUuid(review.source_record.officer_type_basis_claim_id)"
-                :claim-id="review.source_record.officer_type_basis_claim_id"
-                :evidence-url="`/api/v1/claims/${review.source_record.officer_type_basis_claim_id}/evidence`"
-                label="Посмотреть основание"
+                v-if="officerTypeBasisClaimId"
+                :claim-id="officerTypeBasisClaimId"
+                :evidence-url="`/api/v1/claims/${officerTypeBasisClaimId}/evidence`"
+                :label="
+                  basisIsAttribute
+                    ? 'Доказательство и основание выбора типа'
+                    : 'Основание выбора типа'
+                "
               />
               <a
                 v-if="externalBasis"
@@ -370,6 +442,7 @@ async function undo() {
                 Юрисдикция: {{ attribute.jurisdiction }}
               </span>
               <EvidenceView
+                v-if="attribute.claim_id !== officerTypeBasisClaimId"
                 :claim-id="attribute.claim_id"
                 :evidence-url="attribute.evidence_url"
               />
@@ -384,7 +457,21 @@ async function undo() {
       />
       <form class="review-form" @submit.prevent="save">
         <fieldset :disabled="decisionDisabled">
-          <legend>Сравните с существующими карточками</legend>
+          <legend>
+            {{
+              canDecide
+                ? 'К какой карточке относится запись?'
+                : 'Все найденные варианты'
+            }}
+          </legend>
+          <p v-if="canDecide && hasConfirmedEvidenceCandidate">
+            Эта запись источника уже связана с существующими карточками.
+            Выберите карточку, которую нужно использовать в расследовании.
+          </p>
+          <p v-else-if="canDecide && review.candidates.length">
+            Выберите существующую карточку, если запись описывает того же
+            человека или организацию.
+          </p>
           <p v-if="!review.candidates.length">Похожих карточек не найдено.</p>
           <div
             v-for="candidate in review.candidates"
@@ -426,40 +513,34 @@ async function undo() {
                 {{ conflict.explanation }}
               </li>
             </ul>
-            <ul
-              v-if="
-                candidate.features.some(
-                  (feature) => feature.outcome !== 'unknown',
-                )
-              "
-              class="matching-signals"
-            >
-              <li
-                v-for="feature in candidate.features.filter(
-                  (item) => item.outcome !== 'unknown',
-                )"
-                :key="feature.code"
-              >
+            <ul v-if="candidate.features.length" class="matching-signals">
+              <li v-for="feature in candidate.features" :key="feature.code">
                 {{ feature.label }} · {{ outcomeLabels[feature.outcome] }}
+                <span v-if="showExplanation(feature)">
+                  — {{ feature.explanation }}
+                </span>
               </li>
             </ul>
-            <details>
-              <summary>Все признаки и балл</summary>
-              <p>
-                Балл для сравнения карточек: {{ candidate.score }}. Это не
-                вероятность совпадения.
-              </p>
-              <ul v-if="candidate.features.length">
-                <li v-for="feature in candidate.features" :key="feature.code">
-                  {{ feature.label }} · {{ outcomeLabels[feature.outcome] }}
-                  <span v-if="showExplanation(feature)">
-                    — {{ feature.explanation }}
-                  </span>
-                </li>
-              </ul>
-            </details>
+            <RouterLink
+              v-if="isSharedName(candidate.entity.display_name)"
+              class="candidate-card-link"
+              :to="{
+                name: 'entity-detail',
+                params: {
+                  id: review.investigation_id,
+                  entityId: candidate.entity.id,
+                },
+              }"
+              target="_blank"
+              rel="noopener"
+            >
+              Открыть карточку и источники
+            </RouterLink>
           </div>
-          <label v-if="canDecide" class="panel new-card-choice">
+          <label
+            v-if="canDecide && !hasConfirmedEvidenceCandidate"
+            class="panel new-card-choice"
+          >
             <input
               v-model="selection"
               type="radio"
@@ -469,18 +550,14 @@ async function undo() {
             <span>
               <strong>Создать новую карточку</strong>
               <small>
-                Выберите, если среди вариантов нет нужного человека или
-                организации.
+                {{
+                  hasExactNameCandidate
+                    ? 'Уже есть карточка с таким именем. Продолжайте, если это другой человек или организация.'
+                    : 'Добавить в граф отдельного человека или организацию.'
+                }}
               </small>
             </span>
           </label>
-          <p v-if="review.decision" role="status">
-            {{
-              review.decision.decision === 'none_of_above'
-                ? 'Выбрано создание новой карточки.'
-                : `Выбран кандидат «${selectedName ?? review.decision.candidate_id}».`
-            }}
-          </p>
         </fieldset>
         <div
           v-if="review.status === 'open'"
@@ -575,15 +652,11 @@ async function undo() {
 .candidate-selectable:hover {
   border-color: var(--blue);
 }
-.candidate-selectable details {
+.candidate-card-link {
   position: relative;
 }
 .candidate-selected {
   border-color: var(--blue);
-}
-.candidate summary {
-  cursor: pointer;
-  color: var(--blue-dark);
 }
 .matching-signals {
   margin-block: 0.6rem;

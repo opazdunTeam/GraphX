@@ -214,7 +214,7 @@ async function verifyEntityFlow(evaluate, downloads) {
     )
   const review = async () => {
     await click('a[href$="/reviews"]')
-    await click('a[href^="/reviews/"]', 'Ada Fixture')
+    await click('.review-card[href^="/reviews/"] h3', 'Ada Fixture')
   }
   const expectText = (selector, text) =>
     waitFor(text, () =>
@@ -244,13 +244,12 @@ async function verifyEntityFlow(evaluate, downloads) {
   const reviewPath = await evaluate(() => location.pathname)
   if (saving) {
     await verifyEvidence()
-    const scores = await evaluate(() =>
-      Array.from(document.querySelectorAll('.candidate details p'), (item) =>
-        Number(item.textContent.match(/: ([\d.]+)\./)?.[1]),
+    const candidateNames = await evaluate(() =>
+      Array.from(document.querySelectorAll('.candidate h2'), (item) =>
+        item.textContent.trim(),
       ),
     )
-    assert.equal(scores.length, 2)
-    assert.ok(scores[0] > scores[1])
+    assert.deepEqual(candidateNames, ['Ada Fixture', 'Ada Fixtures'])
     await click(
       scenario === 'select-candidate'
         ? '.candidate input[name="candidate"]'

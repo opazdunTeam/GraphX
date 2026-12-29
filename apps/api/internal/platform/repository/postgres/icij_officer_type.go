@@ -70,7 +70,7 @@ func (s *Store) ConfirmOfficerType(ctx context.Context, investigationID, recordI
 			return fmt.Errorf("store Officer type confirmation: %w", err)
 		}
 		if confirmation.EntityType == "person" {
-			reviewID, err := tx.createMatchReview(ctx, recordID.String(), matching.CurrentCandidateConfig(), false)
+			reviewID, err := tx.createMatchReview(ctx, recordID.String(), matching.CurrentCandidateConfig(), reuseConfirmedOfficer)
 			if err != nil {
 				return err
 			}

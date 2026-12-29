@@ -50,6 +50,7 @@ func TestFactualRelationshipsFromIngestionAndReview(t *testing.T) {
 	result.Artifacts[0].PublishedAt = &publication
 	personRef := result.ProcessingRuns[0].Records[0].LocalRef
 	organizationRef := "organization"
+	organizationExternalID := "issuer-for-timeline-test"
 	organizationArtifact := result.Artifacts[0]
 	organizationArtifact.LocalRef = "notice"
 	organizationArtifact.ObjectKey = fmt.Sprintf("artifacts/v1/%s/1/bm90aWNl", jobID)
@@ -58,7 +59,7 @@ func TestFactualRelationshipsFromIngestionAndReview(t *testing.T) {
 	organizationRun.ArtifactLocalRef = organizationArtifact.LocalRef
 	organizationRun.Records = []ingestion.SourceRecord{{
 		LocalRef: organizationRef, ArtifactLocalRef: organizationArtifact.LocalRef,
-		RecordType: "organization", SchemaVersion: "organization/1",
+		RecordType: "organization", SchemaVersion: "organization/1", ExternalID: &organizationExternalID,
 		RawData: map[string]any{"name": "Factual relationship test organization"},
 	}}
 	result.ProcessingRuns = append(result.ProcessingRuns, organizationRun)
@@ -242,6 +243,154 @@ func TestFactualRelationshipsFromIngestionAndReview(t *testing.T) {
 	if err != nil || len(end.Items) != 0 {
 		t.Fatalf("end of timeline = %+v, %v", end, err)
 	}
+
+	t.Run("deduplicates evidence before paging and keeps the resolved event", func(t *testing.T) {
+		tx, err := pool.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = tx.Rollback(ctx) }()
+		repeatedObject, repeatedEvent, repeatedSnapshot, independentEvent := uuid.New(), uuid.New(), uuid.New(), uuid.New()
+		if _, err := tx.Exec(ctx, `
+			insert into source_records (id, processing_run_id, local_ref, external_id, record_type, schema_version, raw_data)
+			select $2, processing_run_id, 'unmatched-issuer-copy', external_id, record_type, schema_version, raw_data
+			from source_records where id = (select object_source_record_id from claims where id = $1)
+		`, timeline.Items[1].Evidence.ClaimID, repeatedObject); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tx.Exec(ctx, `
+			insert into claims (
+				id, subject_source_record_id, object_source_record_id, kind, predicate, raw_value, normalized_value,
+				qualifiers, valid_from, valid_to, valid_from_precision, valid_to_precision, temporal_basis, snapshot_at,
+				evidence_locator, evidence_excerpt, parser_version, mapping_version, normalization_version
+			)
+			select copies.copy_id, claim.subject_source_record_id,
+				coalesce(copies.object_override, claim.object_source_record_id), claim.kind, claim.predicate,
+				claim.raw_value, claim.normalized_value, claim.qualifiers, claim.valid_from, claim.valid_to,
+				claim.valid_from_precision, claim.valid_to_precision, claim.temporal_basis, claim.snapshot_at,
+				claim.evidence_locator || copies.locator_override, claim.evidence_excerpt,
+				claim.parser_version, claim.mapping_version, claim.normalization_version
+			from (values
+				($1::uuid, $2::uuid, $3::uuid, '{}'::jsonb),
+				($4::uuid, $5::uuid, null, '{}'::jsonb),
+				($6::uuid, $2::uuid, null, '{"page_number":3}'::jsonb)
+			) copies(copy_id, claim_id, object_override, locator_override)
+			join claims claim on claim.id = copies.claim_id
+		`, repeatedEvent, timeline.Items[1].Evidence.ClaimID, repeatedObject,
+			repeatedSnapshot, timeline.Items[2].Evidence.ClaimID, independentEvent); err != nil {
+			t.Fatal(err)
+		}
+		rows, err := tx.Query(ctx, timelineItemsSQL, investigation, nil, nil, 50)
+		if err != nil {
+			t.Fatal(err)
+		}
+		items, err := pgx.CollectRows(rows, scanTimelineItem)
+		if err != nil || len(items) != len(timeline.Items)+1 {
+			t.Fatalf("deduplicated timeline: %d items, %v", len(items), err)
+		}
+		seen := make(map[uuid.UUID]analysis.TimelineItem)
+		for _, item := range items {
+			seen[item.Evidence.ClaimID] = item
+		}
+		if _, ok := seen[repeatedEvent]; ok {
+			t.Fatal("event with an unmatched copy of the issuer was shown twice")
+		}
+		if item := seen[timeline.Items[1].Evidence.ClaimID]; item.RelatedEntity == nil ||
+			item.RelatedEntity.ID.String() != organizationID {
+			t.Fatalf("resolved issuer lost from event: %+v", item)
+		}
+		if _, ok := seen[independentEvent]; !ok {
+			t.Fatal("event supported by a different page was discarded")
+		}
+		var withoutExternalID int
+		if _, err := tx.Exec(ctx, `
+			with new_runs as (
+				insert into processing_runs (id, artifact_id, source_job_result_id, processing_scope, status,
+					schema_version, parser_version, mapping_version, normalization_version, active)
+				select gen_random_uuid(), run.artifact_id, run.source_job_result_id, scopes.name, 'succeeded',
+					run.schema_version, run.parser_version, run.mapping_version, run.normalization_version, true
+				from processing_runs run cross join (values ('timeline-copy-1'), ('timeline-copy-2')) scopes(name)
+				where run.id = $1 returning id
+			), new_records as (
+				insert into source_records (id, processing_run_id, local_ref, record_type, schema_version, raw_data)
+				select gen_random_uuid(), new_runs.id, original.local_ref, original.record_type, original.schema_version, original.raw_data
+				from new_runs cross join source_records original where original.id = $2 returning id
+			)
+			insert into claims (id, subject_source_record_id, object_source_record_id, kind, predicate, raw_value,
+				normalized_value, qualifiers, valid_from_precision, valid_to_precision, temporal_basis,
+				evidence_locator, evidence_excerpt, parser_version, mapping_version, normalization_version)
+			select gen_random_uuid(), claim.subject_source_record_id, new_records.id, 'event', 'event_without_external_id',
+				claim.raw_value, claim.normalized_value, claim.qualifiers, 'unknown', 'unknown', claim.temporal_basis,
+				claim.evidence_locator, claim.evidence_excerpt, claim.parser_version, claim.mapping_version, claim.normalization_version
+			from new_records cross join claims claim where claim.id = $3
+		`, organization.runID, organization.recordID, timeline.Items[1].Evidence.ClaimID); err != nil {
+			t.Fatal(err)
+		}
+		if err := tx.QueryRow(ctx, "select count(*) from ("+timelineItemsSQL+") items where predicate = 'event_without_external_id'",
+			investigation, nil, nil, 50).Scan(&withoutExternalID); err != nil || withoutExternalID != 1 {
+			t.Fatalf("duplicate event with target without external ID: %d items, %v", withoutExternalID, err)
+		}
+		repeatedReview := uuid.NewString()
+		outsideOrganization := uuid.NewString()
+		if _, err := tx.Exec(ctx, `insert into match_reviews (id, source_record_id, algorithm_version)
+			values ($1, $2, 'timeline-test/1')`, repeatedReview, repeatedObject); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tx.Exec(ctx, `insert into entities (id, entity_type, display_name)
+			values ($1, 'organization', 'Organization outside this investigation')`, outsideOrganization); err != nil {
+			t.Fatal(err)
+		}
+		decision := uuid.NewString()
+		if _, err := tx.Exec(ctx, `
+			insert into match_decisions (id, match_review_id, candidate_set_version, resolved_entity_id,
+				expected_lock_version, decision, actor_type, algorithm_version)
+			values ($1, $2, 1, $3, 1, 'none_of_above', 'user', 'timeline-test/1')
+		`, decision, repeatedReview, outsideOrganization); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tx.Exec(ctx, `insert into entity_records (id, entity_id, source_record_id, match_decision_id, link_method)
+			values (gen_random_uuid(), $1, $2, $3, 'manual')`, outsideOrganization, repeatedObject, decision); err != nil {
+			t.Fatal(err)
+		}
+		otherInvestigation := uuid.NewString()
+		seedDecisionTestInvestigation(t, ctx, tx, otherInvestigation, "Investigation sharing the timeline subject")
+		if _, err := tx.Exec(ctx, `insert into investigation_entities (investigation_id, entity_id, depth, inclusion_reason)
+			values ($1, $2, 0, 'root')`, otherInvestigation, personID); err != nil {
+			t.Fatal(err)
+		}
+		var priorVersion, newVersion int64
+		const versionSQL = `select state_version from investigation_projection_versions where id = $1`
+		if err := tx.QueryRow(ctx, versionSQL, otherInvestigation).Scan(&priorVersion); err != nil {
+			t.Fatal(err)
+		}
+		review, err := lockReviewForDecision(ctx, tx, repeatedReview)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := bumpReviewProjectionVersions(ctx, tx, review, outsideOrganization); err != nil {
+			t.Fatal(err)
+		}
+		if err := tx.QueryRow(ctx, versionSQL, otherInvestigation).Scan(&newVersion); err != nil || newVersion <= priorVersion {
+			t.Fatalf("shared timeline version after object mapping: %d → %d, %v", priorVersion, newVersion, err)
+		}
+		rows, err = tx.Query(ctx, timelineItemsSQL, investigation, nil, nil, 50)
+		if err != nil {
+			t.Fatal(err)
+		}
+		items, err = pgx.CollectRows(rows, scanTimelineItem)
+		if err != nil || len(items) != len(timeline.Items)+3 {
+			t.Fatalf("events with different resolved organizations: %d items, %v", len(items), err)
+		}
+		for _, item := range items {
+			if item.Evidence.ClaimID == repeatedEvent {
+				if item.RelatedEntity != nil {
+					t.Fatalf("event exposed an organization outside the investigation: %+v", item)
+				}
+				return
+			}
+		}
+		t.Fatal("event related to an organization outside the investigation was discarded")
+	})
 	otherID := uuid.NewString()
 	seedDecisionTestInvestigation(t, ctx, pool, otherID, "Other timeline")
 	other, err := graphStore.ReadTimeline(ctx, uuid.MustParse(otherID), nil, 50)
@@ -532,13 +681,26 @@ func TestCompletedGraphReportsTruncation(t *testing.T) {
 	`, investigation, root, expanded); err != nil {
 		t.Fatal(err)
 	}
+	store := NewInvestigationStore(pool)
+	jobID := uuid.NewString()
+	seedSourceResultJob(t, ctx, pool, jobID, investigation.String(), jobID)
+	result := testSourceResultCommand(jobID, investigation.String(), 1, uuid.NewString())
+	result.Status = ingestion.ResultStatusNotFound
+	result.Claims = nil
+	result.ProcessingRuns = nil
+	if _, err := NewStore(pool).ApplySourceResult(ctx, ingestion.DefaultResultConsumerName, result); err != nil {
+		t.Fatal(err)
+	}
+	finishedWork, err := store.ReadGraph(ctx, investigation, 2, 1)
+	if err != nil || finishedWork.Incomplete || len(finishedWork.Nodes) != 2 {
+		t.Fatalf("graph after jobs finish while investigation is running = %+v, %v", finishedWork, err)
+	}
 	if _, err := pool.Exec(ctx, `
 		update investigations set status = 'completed', stage = 'completed' where id = $1
 	`, investigation); err != nil {
 		t.Fatal(err)
 	}
 
-	store := NewInvestigationStore(pool)
 	full, err := store.ReadGraph(ctx, investigation, 2, 1)
 	if err != nil || full.Incomplete || len(full.Nodes) != 2 {
 		t.Fatalf("complete graph = %+v, %v", full, err)

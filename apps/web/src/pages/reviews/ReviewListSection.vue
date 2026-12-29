@@ -34,7 +34,7 @@ function recordName({
 <template>
   <section class="review-section" :aria-labelledby="`reviews-${status}`">
     <h2 :id="`reviews-${status}`">
-      {{ status === 'open' ? 'Нерешённые проверки' : 'Решённые проверки' }}
+      {{ status === 'open' ? 'Ожидают решения' : 'Решение принято' }}
     </h2>
     <LoadingState v-if="loading && !page" label="Загружаем проверки…" />
     <ErrorState
@@ -47,8 +47,8 @@ function recordName({
     <p v-if="page?.items.length === 0" class="review-section-empty">
       {{
         status === 'open'
-          ? 'Нерешённых проверок нет.'
-          : 'Решённых проверок нет.'
+          ? 'Нет проверок, ожидающих решения.'
+          : 'Пока нет принятых решений.'
       }}
     </p>
     <ul v-if="page?.items.length" class="source-status-list">

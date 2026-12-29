@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -199,7 +200,7 @@ func (s *Store) GenerateMatchReview(
 	var reviewID string
 	err := s.withinCandidateSnapshot(ctx, func(txStore *Store) error {
 		var err error
-		reviewID, err = txStore.createMatchReview(ctx, sourceRecordID, config, false)
+		reviewID, err = txStore.createMatchReview(ctx, sourceRecordID, config, reviewOnly)
 		return err
 	})
 	if err != nil {
@@ -208,11 +209,19 @@ func (s *Store) GenerateMatchReview(
 	return reviewID, nil
 }
 
+type reviewAutomation int
+
+const (
+	reviewOnly reviewAutomation = iota
+	automaticIngestion
+	reuseConfirmedOfficer
+)
+
 func (s *Store) createMatchReview(
 	ctx context.Context,
 	sourceRecordID string,
 	config matching.CandidateConfig,
-	applyAutomaticDecision bool,
+	automation reviewAutomation,
 ) (string, error) {
 	query, names, supported, err := loadMatchingQuery(ctx, s.db, sourceRecordID, config)
 	if err != nil {
@@ -221,9 +230,49 @@ func (s *Store) createMatchReview(
 	if !supported {
 		return "", nil
 	}
-	candidates, err := searchCandidates(ctx, s.db, query, names, config)
+	var confirmedMatches []string
+	var replayFeature, replayRule string
+	switch automation {
+	case reuseConfirmedOfficer:
+		confirmedMatches, err = findPersonEvidenceMatches(
+			ctx, s.db, sourceRecordID, "icij", config.MaxCandidates()+1,
+		)
+		replayFeature, replayRule = "repeated_icij_officer", icijOfficerReuseRule
+	case automaticIngestion:
+		switch query.EntityType {
+		case "organization":
+			var issuerID string
+			issuerID, err = s.findRepeatedKASEIssuer(ctx, sourceRecordID)
+			if issuerID != "" {
+				confirmedMatches = []string{issuerID}
+			}
+			replayFeature, replayRule = "repeated_kase_issuer", kaseIssuerReuseRule
+		case "person":
+			confirmedMatches, err = findPersonEvidenceMatches(
+				ctx, s.db, sourceRecordID, "kase", config.MaxCandidates()+1,
+			)
+			replayFeature, replayRule = "repeated_kase_person", kasePersonReuseRule
+		}
+	}
 	if err != nil {
 		return "", err
+	}
+	var candidates []matching.Candidate
+	automaticRule := matching.AutoLinkRuleVersion
+	var selectedEntityID string
+	if len(confirmedMatches) > 0 {
+		recommendation := "review"
+		if len(confirmedMatches) == 1 {
+			automaticRule, selectedEntityID = replayRule, confirmedMatches[0]
+			recommendation = "auto_link"
+		}
+		confirmedMatches = confirmedMatches[:min(len(confirmedMatches), config.MaxCandidates())]
+		candidates = evidenceMatchCandidates(confirmedMatches, replayFeature, replayRule, recommendation, config)
+	} else {
+		candidates, err = searchCandidates(ctx, s.db, query, names, config)
+		if err != nil {
+			return "", err
+		}
 	}
 
 	reviewID := uuid.NewString()
@@ -233,43 +282,242 @@ func (s *Store) createMatchReview(
 	`, reviewID, sourceRecordID, config.AlgorithmVersion()); err != nil {
 		return "", fmt.Errorf("insert match review: %w", err)
 	}
+	candidateIDs, err := s.insertMatchCandidates(ctx, reviewID, 1, candidates)
+	if err != nil {
+		return "", err
+	}
+	if automation == automaticIngestion && len(confirmedMatches) == 0 {
+		selectedEntityID = matching.SelectAutomaticCandidate(candidates, config)
+	}
+	if selectedEntityID != "" {
+		if err := s.applyAutomaticReviewDecision(
+			ctx,
+			reviewID,
+			candidateIDs[selectedEntityID],
+			selectedEntityID,
+			automaticRule,
+		); err != nil {
+			return "", err
+		}
+	}
+	return reviewID, nil
+}
+
+func evidenceMatchCandidates(ids []string, feature, rule, recommendation string, config matching.CandidateConfig) []matching.Candidate {
+	candidates := make([]matching.Candidate, 0, len(ids))
+	for _, entityID := range ids {
+		candidates = append(candidates, matching.Candidate{
+			EntityID: entityID,
+			Score:    1,
+			Features: []matching.ScoreComponent{{
+				Name: feature, Score: 1, Strength: "strong", Version: rule,
+			}},
+			Conflicts:        []string{},
+			Recommendation:   recommendation,
+			AlgorithmVersion: config.AlgorithmVersion(),
+		})
+	}
+	return candidates
+}
+
+func (s *Store) refreshEvidenceCandidates(ctx context.Context, reviewID string, review reviewDecisionContext) (bool, error) {
+	if !review.SourceActive || review.InvestigationStatus != "running" {
+		return false, nil
+	}
+	config := matching.CurrentCandidateConfig()
+	var feature, rule string
+	var current []string
+	var err error
+	switch {
+	case review.RecordType == "person" && (review.SourceCode == "kase" || review.SourceCode == "icij"):
+		feature, rule = "repeated_kase_person", kasePersonReuseRule
+		if review.SourceCode == "icij" {
+			feature, rule = "repeated_icij_officer", icijOfficerReuseRule
+		}
+		current, err = findPersonEvidenceMatches(ctx, s.db, review.SourceRecordID, review.SourceCode, config.MaxCandidates())
+	case review.RecordType == "organization" && review.SourceCode == "kase" && review.JobPurpose == "enrichment":
+		feature, rule = "repeated_kase_issuer", kaseIssuerReuseRule
+		var issuer string
+		issuer, err = s.findRepeatedKASEIssuer(ctx, review.SourceRecordID)
+		if issuer != "" {
+			current = []string{issuer}
+		}
+	default:
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	var previous []string
+	if err := s.db.QueryRow(ctx, `
+		select coalesce(array_agg(entity_id::text order by candidate_rank), '{}'::text[])
+		from match_candidates
+		where match_review_id = $1 and candidate_set_version = $2
+			and features @> jsonb_build_array(jsonb_build_object('name', $3::text))
+	`, reviewID, review.CandidateSetVersion, feature).Scan(&previous); err != nil {
+		return false, fmt.Errorf("load prior evidence candidates: %w", err)
+	}
+	if slices.Equal(previous, current) {
+		return false, nil
+	}
+	candidates := evidenceMatchCandidates(current, feature, rule, "review", config)
+	if len(current) == 0 {
+		query, names, supported, err := loadMatchingQuery(ctx, s.db, review.SourceRecordID, config)
+		if err != nil {
+			return false, err
+		}
+		if supported {
+			candidates, err = searchCandidates(ctx, s.db, query, names, config)
+			if err != nil {
+				return false, err
+			}
+		}
+	}
+	if _, err := s.db.Exec(ctx, `
+		update match_reviews set candidate_set_version = candidate_set_version + 1,
+			lock_version = lock_version + 1, algorithm_version = $2
+		where id = $1
+	`, reviewID, config.AlgorithmVersion()); err != nil {
+		return false, fmt.Errorf("refresh evidence candidate version: %w", err)
+	}
+	_, err = s.insertMatchCandidates(ctx, reviewID, review.CandidateSetVersion+1, candidates)
+	return err == nil, err
+}
+
+func (s *Store) insertMatchCandidates(ctx context.Context, reviewID string, version int, candidates []matching.Candidate) (map[string]string, error) {
 	candidateIDs := make(map[string]string, len(candidates))
 	for rank, candidate := range candidates {
 		features, err := json.Marshal(candidate.Features)
 		if err != nil {
-			return "", fmt.Errorf("encode match candidate features: %w", err)
+			return nil, fmt.Errorf("encode match candidate features: %w", err)
 		}
 		conflicts, err := json.Marshal(candidate.Conflicts)
 		if err != nil {
-			return "", fmt.Errorf("encode match candidate conflicts: %w", err)
+			return nil, fmt.Errorf("encode match candidate conflicts: %w", err)
 		}
 		candidateID := uuid.NewString()
 		if _, err := s.db.Exec(ctx, `
 			insert into match_candidates (
 				id, match_review_id, candidate_set_version, entity_id,
 				candidate_rank, score, features, conflicts, recommendation, algorithm_version
-			) values ($1, $2, 1, $3, $4, $5, $6::jsonb, $7::jsonb, $8, $9)
+			) values ($1, $2, $10, $3, $4, $5, $6::jsonb, $7::jsonb, $8, $9)
 		`, candidateID, reviewID, candidate.EntityID, rank+1, candidate.Score,
 			string(features), string(conflicts), candidate.Recommendation,
-			candidate.AlgorithmVersion); err != nil {
-			return "", fmt.Errorf("insert match candidate: %w", err)
+			candidate.AlgorithmVersion, version); err != nil {
+			return nil, fmt.Errorf("insert match candidate: %w", err)
 		}
 		candidateIDs[candidate.EntityID] = candidateID
 	}
-	if applyAutomaticDecision {
-		selectedEntityID := matching.SelectAutomaticCandidate(candidates, config)
-		if selectedEntityID != "" {
-			if err := s.applyAutomaticReviewDecision(
-				ctx,
-				reviewID,
-				candidateIDs[selectedEntityID],
-				selectedEntityID,
-			); err != nil {
-				return "", err
-			}
-		}
+	return candidateIDs, nil
+}
+
+const kaseIssuerReuseRule = "graphx-kase-issuer-reuse/1"
+const kasePersonReuseRule = "graphx-kase-person-reuse/1"
+const icijOfficerReuseRule = "graphx-icij-officer-reuse/1"
+
+// The matching records share the same source material and source-native person evidence.
+const personEvidenceRecordsSQL = `
+		select distinct original.id
+		from source_records record
+		join processing_runs run on run.id = record.processing_run_id
+		join artifacts document on document.id = run.artifact_id
+		join sources source on source.id = document.source_id
+		join claims name on name.subject_source_record_id = record.id
+			and name.kind = 'attribute' and name.predicate = 'name'
+		join artifacts copy on copy.source_id = document.source_id
+			and copy.sha256 = document.sha256 and copy.byte_size = document.byte_size
+			and copy.source_uri = document.source_uri and copy.media_type = document.media_type
+		join processing_runs original_run on original_run.artifact_id = copy.id
+		join source_job_results original_result on original_result.id = original_run.source_job_result_id
+			and original_result.applied
+		join source_records original on original.processing_run_id = original_run.id
+			and original.record_type = record.record_type and original.schema_version = record.schema_version
+			and original.raw_data = record.raw_data
+		join claims original_name on original_name.subject_source_record_id = original.id
+			and original_name.kind = name.kind and original_name.predicate = name.predicate
+			and original_name.raw_value = name.raw_value and original_name.evidence_locator = name.evidence_locator
+		where record.id = $1 and source.code = $2
+			and original.id <> record.id
+			and (
+				(source.code = 'kase' and record.record_type = 'person'
+					and record.schema_version = 'kase-kzap/1' and document.media_type = 'application/pdf'
+					and jsonb_typeof(name.evidence_locator->'page_number') = 'number'
+					and coalesce(name.evidence_locator->>'fragment', '') <> '')
+				or (source.code = 'icij' and record.record_type = 'Officer'
+					and record.schema_version = 'icij-officer/1' and document.media_type = 'application/zip'
+					and record.external_id = original.external_id and record.external_id = record.raw_data->>'node_id'
+					and name.evidence_locator->>'csv_file' = 'nodes-officers.csv'
+					and jsonb_typeof(name.evidence_locator->'csv_row') = 'number'
+					and exists (select 1 from icij_officer_type_confirmations confirmation
+						where confirmation.source_record_id = original.id and confirmation.entity_type = 'person'))
+			)
+`
+
+const independentPersonEvidenceSQL = `
+		select distinct link.entity_id
+		from (` + personEvidenceRecordsSQL + `) original
+		join active_resolution_mappings link on link.source_record_id = original.id
+		join match_decisions decision on decision.id = link.match_decision_id
+		join entities entity on entity.id = link.entity_id and entity.status = 'active'
+		where not (decision.actor_type = 'system' and coalesce(decision.actor_id, '') in ($3, $4))
+`
+
+func findPersonEvidenceMatches(ctx context.Context, db DBTX, recordID, sourceCode string, limit int) ([]string, error) {
+	rows, err := db.Query(ctx, `
+		select entity_id::text from (`+independentPersonEvidenceSQL+`) matches
+		order by entity_id::text limit $5
+	`, recordID, sourceCode, kasePersonReuseRule, icijOfficerReuseRule, limit)
+	if err != nil {
+		return nil, fmt.Errorf("find confirmed person by %s evidence: %w", sourceCode, err)
 	}
-	return reviewID, nil
+	ids, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return nil, fmt.Errorf("read confirmed person matches by %s evidence: %w", sourceCode, err)
+	}
+	return ids, nil
+}
+
+func (s *Store) findRepeatedKASEIssuer(ctx context.Context, sourceRecordID string) (string, error) {
+	var entityID string
+	err := s.db.QueryRow(ctx, `
+		select min(link.entity_id::text)
+		from source_records record
+		join processing_runs run on run.id = record.processing_run_id
+		join artifacts document on document.id = run.artifact_id
+		join source_job_results result on result.id = run.source_job_result_id
+		join source_jobs job on job.id = result.source_job_id
+		join sources source on source.id = job.source_id
+		join outbox_messages command on command.aggregate_type = 'source_job' and command.aggregate_id = job.id
+		join entity_records link on link.match_decision_id = case
+			when pg_input_is_valid(command.payload->>'causation_id', 'uuid')
+				then (command.payload->>'causation_id')::uuid end
+		join entities entity on entity.id = link.entity_id and entity.entity_type = 'organization' and entity.status = 'active'
+		join source_records original on original.id = link.source_record_id
+		join processing_runs original_run on original_run.id = original.processing_run_id
+		join artifacts original_document on original_document.id = original_run.artifact_id
+		join source_job_results original_result on original_result.id = original_run.source_job_result_id
+		join source_jobs discovery on discovery.id = original_result.source_job_id
+		where record.id = $1 and job.purpose = 'enrichment' and source.code = 'kase'
+			and record.record_type = 'organization' and record.external_id = 'KZAP'
+			and link.active and original_run.active and original_result.applied
+			and discovery.investigation_id = job.investigation_id and discovery.source_id = job.source_id
+			and discovery.purpose = 'subject_discovery'
+			and original.record_type = record.record_type and original.external_id = record.external_id
+			and original.schema_version = record.schema_version and original.local_ref = record.local_ref
+			and original.raw_data = record.raw_data
+			and original_document.media_type = 'application/pdf' and document.media_type = 'application/pdf'
+			and original_document.source_uri = document.source_uri
+			and original_document.sha256 = document.sha256 and original_document.byte_size = document.byte_size
+		group by record.id
+		having count(distinct link.entity_id) = 1
+	`, sourceRecordID).Scan(&entityID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("find confirmed issuer for KASE enrichment: %w", err)
+	}
+	return entityID, nil
 }
 
 func loadMatchingQuery(

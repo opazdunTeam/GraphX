@@ -78,7 +78,7 @@ func (s *Store) withinTransaction(
 func (s *Store) withinCandidateSnapshot(ctx context.Context, fn func(*Store) error) error {
 	var err error
 	for range 3 {
-		err = s.withinTransaction(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead}, fn)
+		err = s.withinTransaction(ctx, pgx.TxOptions{IsoLevel: pgx.Serializable}, fn)
 		var dbErr *pgconn.PgError
 		if !errors.As(err, &dbErr) || (dbErr.Code != "40001" && dbErr.Code != "40P01") {
 			return err
